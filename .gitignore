@@ -45,3 +45,11 @@ perf-fixtures/
 
 # Demo-content corpus (scripts/demo-content/fetch.ts output) — re-fetchable, ~100MB
 scripts/demo-content/out/
+
+# SwiftPM & Xcode native builds
+.build/
+.swiftpm/
+apps/apple/CookYourBooks.xcodeproj/
+apps/apple/ci-build-*/
+*.xcuserdata/
+DerivedData/

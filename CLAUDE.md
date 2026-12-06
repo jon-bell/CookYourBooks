@@ -1,22 +1,37 @@
 # CookYourBooks
 
-A cross-platform recipe management app. React web + Capacitor mobile (iOS/Android). Supabase backend with offline-first sync.
+A **Swift-first** recipe management app for iOS 17+ and macOS 14+ (native SwiftUI + GRDB.swift WAL SQLite), with a secondary React web client (`apps/web`) and shared Supabase backend.
 
 ## Project structure
 
 ```
 cookyourbooks/
-├── packages/
-│   ├── domain/         # Pure TypeScript domain model (no framework deps)
-│   └── db/             # Supabase repository adapters + generated types
+├── Packages/
+│   └── CookYourBooksKit/  # Cross-platform Swift 6 SwiftPM package (iOS, macOS, Linux CI)
+│       ├── Sources/CookYourBooksDomain/  # Pure Swift domain model & JSONB wire codec
+│       ├── Sources/CookYourBooksData/    # GRDB.swift WAL DatabasePool, FTS5, repositories
+│       ├── Sources/CookYourBooksSearch/  # Hybrid FTS5 + Accelerate/SIMD vector cosine search
+│       └── Sources/CookYourBooksSync/    # MessagePack columnar snapshot, keyset pulls, outbox
 ├── apps/
-│   └── web/            # Vite web app
-├── supabase/           # Migrations, RPC functions, RLS policies, seed data
-├── PLAN.md             # Full product plan, architecture, schema, phases
+│   ├── apple/          # Native multiplatform SwiftUI app (iOS + macOS + Share Extension, XcodeGen)
+│   ├── web/            # Secondary Vite React web client
+│   ├── cli/            # Publishable CLI
+│   └── mobile/         # Legacy Capacitor wrapper (superseded by apps/apple)
+├── packages/
+│   ├── domain/         # Pure TypeScript domain model (web/CLI)
+│   └── db/             # Supabase repository adapters + generated types (web/CLI)
+├── supabase/           # Migrations, RPC functions, RLS policies, Edge Functions
+├── PLAN.md             # Product plan, architecture, schema, phases
 └── CLAUDE.md           # This file
 ```
 
-`packages/ui` and `apps/mobile` are planned but not yet created.
+## Swift-first native data layer (`Packages/CookYourBooksKit`)
+
+- **GRDB.swift WAL `DatabasePool`** (`CookYourBooksData`): Replaces `@vlcn.io/crsqlite-wasm` + IndexedDB on Apple platforms. Uses native POSIX WAL mode with concurrent multi-reader pool (up to CPU count), 256 MB mmap, 32 MB page cache, per-account isolated SQLite files, and drops all `cr-sqlite` CRR machinery (since Postgres is canonical row-level LWW).
+- **Native FTS5 + covering indexes:** `recipes_fts` virtual table synced via SQLite triggers (`unicode61 remove_diacritics 2`) with infix fallback; lightweight `CollectionSummary` and `RecipeCard` projections avoid decoding heavy JSONB bodies for list views.
+- **Hybrid SIMD search (`CookYourBooksSearch`):** Uses `Accelerate` (`cblas_sgemv`) on Apple platforms and `SIMD4<Float>` on Linux over a contiguous `N × 384` Float32 matrix with `gte-small` `adaptiveFloor` (`max(0.78, top - 0.05)`).
+- **Wire-compatible sync (`CookYourBooksSync`):** Zero-dependency RFC MessagePack decoder for `library-snapshot` 2-stage progressive pulls (`meta` → `bodies`), composite `(updated_at, id)` keyset incremental pulls, and FIFO outbox drainer batching 25 recipes per `save_recipes_graph` RPC.
+- **Testing:** `cd Packages/CookYourBooksKit && swift test --configuration release` runs full unit suites + 16,000-recipe WAL SQLite & 16k×384d vector benchmarks on Linux and macOS. CI workflow: `.github/workflows/swift.yml`.
 
 ## Key architecture decisions
 

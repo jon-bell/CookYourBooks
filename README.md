@@ -1,11 +1,11 @@
 # CookYourBooks
 
-A cross-platform, offline-first recipe manager. Photograph the cookbooks you own, let an LLM turn the pages into structured recipes, and cook from any device — web, iOS, or Android — with full offline support and household sharing.
+A **Swift-first**, offline-first recipe manager for **iOS and macOS** (with a secondary React web client). Photograph the cookbooks you own, let an LLM turn the pages into structured recipes, and cook from any device with instant local SQLite storage and household sharing.
 
-- **Web:** React 19 + Vite + Tailwind + Radix UI
-- **Mobile:** Capacitor shell over the same web bundle (no forked UI)
-- **Backend:** Supabase (Postgres + RLS, Auth, Realtime, Storage, a few Edge Functions)
-- **Local store:** cr-sqlite (SQLite in the browser via WASM, persisted to IndexedDB)
+- **Apple Apps (Primary — iOS 17+ & macOS 14+):** Native Swift 6 + SwiftUI multiplatform app (`apps/apple/`) backed by `Packages/CookYourBooksKit`
+- **Native Data Layer:** **GRDB.swift (`DatabasePool` in WAL mode)** with concurrent readers, native SQLite FTS5, per-account isolated DB files, SIMD (`Accelerate`/`vDSP`) vector cosine search, and zero WASM / IndexedDB / cr-sqlite overhead
+- **Backend:** Supabase (Postgres + RLS, Auth, Realtime, Storage, columnar MessagePack `library-snapshot` + Vault-backed Edge Functions)
+- **Web (Secondary):** React 19 + Vite + Tailwind + Radix UI (`apps/web/`) sharing the same Supabase backend and wire contracts
 
 ## Features
 
