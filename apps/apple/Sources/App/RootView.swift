@@ -1,4 +1,5 @@
 import CookYourBooksData
+import CookYourBooksDomain
 import SwiftUI
 
 struct RootView: View {
