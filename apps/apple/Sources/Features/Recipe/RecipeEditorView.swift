@@ -15,6 +15,7 @@ struct RecipeEditorView: View {
     @State private var ingredientsText = ""
     @State private var instructionsText = ""
     @State private var notes = ""
+    @State private var saveError: String?
 
     var body: some View {
         NavigationStack {
@@ -50,6 +51,14 @@ struct RecipeEditorView: View {
                 }
             }
             .onAppear { populate() }
+            .alert("Couldn't save", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
+            }
         }
         .frame(minWidth: 480, minHeight: 540)
     }
@@ -103,7 +112,13 @@ struct RecipeEditorView: View {
             starred: existing?.starred ?? false,
             coverImagePath: existing?.coverImagePath
         )
-        try? repo.saveRecipe(recipe, collectionId: collectionId)
+        do {
+            try repo.saveRecipe(recipe, collectionId: collectionId)
+        } catch {
+            // e.g. read-only household content, or the body is still downloading.
+            saveError = error.localizedDescription
+            return
+        }
         model.refreshOutboxCount()
         dismiss()
     }

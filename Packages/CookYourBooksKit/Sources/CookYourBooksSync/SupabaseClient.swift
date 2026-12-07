@@ -146,9 +146,18 @@ public enum SupabaseError: Error, Sendable, LocalizedError {
 /// Lightweight, Swift-6-native Supabase client covering Auth, PostgREST, RPC,
 /// Edge Functions (including binary MessagePack `library-snapshot`), and Storage.
 public actor SupabaseClient {
+    /// Refresh the access token when it is within this many seconds of expiry.
+    public static let refreshLeewaySeconds: TimeInterval = 60
+
     public let config: SupabaseConfig
     private let transport: any HTTPTransport
     public private(set) var session: AuthSession?
+    /// Single-flight refresh so concurrent requests share one `refresh_token` exchange
+    /// (Supabase rotates refresh tokens, so a second concurrent exchange would fail).
+    private var refreshTask: Task<AuthSession, Error>?
+    /// Invoked after every successful token refresh so the host can persist the
+    /// rotated session (e.g. back to the Keychain).
+    private var onSessionRefreshed: (@Sendable (AuthSession) -> Void)?
 
     public init(config: SupabaseConfig, transport: any HTTPTransport = URLSessionHTTPTransport(), session: AuthSession? = nil) {
         self.config = config
@@ -158,6 +167,19 @@ public actor SupabaseClient {
 
     public func setSession(_ newSession: AuthSession?) {
         self.session = newSession
+    }
+
+    public func setSessionRefreshHandler(_ handler: (@Sendable (AuthSession) -> Void)?) {
+        self.onSessionRefreshed = handler
+    }
+
+    /// Returns a session whose access token is not about to expire, refreshing first if needed.
+    public func validSession() async throws -> AuthSession {
+        guard let current = session else { throw SupabaseError.unauthenticated }
+        if current.expiresAt.timeIntervalSinceNow > Self.refreshLeewaySeconds {
+            return current
+        }
+        return try await refreshSession()
     }
 
     // MARK: - Auth
@@ -187,14 +209,25 @@ public actor SupabaseClient {
     }
 
     public func refreshSession() async throws -> AuthSession {
+        if let inFlight = refreshTask {
+            return try await inFlight.value
+        }
         guard let current = session else { throw SupabaseError.unauthenticated }
+        guard !current.refreshToken.isEmpty else { throw SupabaseError.unauthenticated }
         let url = config.url.appendingPathComponent("auth/v1/token")
         var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         comps.queryItems = [URLQueryItem(name: "grant_type", value: "refresh_token")]
         let body = try JSONSerialization.data(withJSONObject: ["refresh_token": current.refreshToken])
-        let resp = try await send(method: "POST", url: comps.url!, body: body, requireAuth: false)
-        let refreshed = try parseAuthResponse(resp.body)
+        let refreshURL = comps.url!
+        let task = Task<AuthSession, Error> {
+            let resp = try await self.send(method: "POST", url: refreshURL, body: body, requireAuth: false)
+            return try self.parseAuthResponse(resp.body)
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        let refreshed = try await task.value
         self.session = refreshed
+        onSessionRefreshed?(refreshed)
         return refreshed
     }
 
@@ -208,21 +241,55 @@ public actor SupabaseClient {
 
     // MARK: - PostgREST
 
+    /// Builds a PostgREST URL. `URLComponents` leaves `+` unescaped in query values,
+    /// but PostgREST (like any form decoder) reads a literal `+` as a space — which
+    /// mangles timestamp filters such as `updated_at.gt.2026-07-08T12:00:00+00:00`.
+    /// Escape it explicitly, as supabase-swift does.
+    public static func restURL(base: URL, path: String, queryItems: [URLQueryItem]) -> URL {
+        var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !queryItems.isEmpty {
+            comps.queryItems = queryItems
+            comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return comps.url!
+    }
+
     public func restSelect(table: String, queryItems: [URLQueryItem]) async throws -> Data {
-        var comps = URLComponents(url: config.url.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = queryItems
-        let resp = try await send(method: "GET", url: comps.url!, body: nil, requireAuth: true)
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: queryItems)
+        let resp = try await send(method: "GET", url: url, body: nil, requireAuth: true)
         return resp.body
     }
 
-    public func restUpsert(table: String, jsonBody: Data, onConflict: String? = nil) async throws {
-        var comps = URLComponents(url: config.url.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)!
-        if let onConflict {
-            comps.queryItems = [URLQueryItem(name: "on_conflict", value: onConflict)]
+    /// Exact row count for a filtered table (`Prefer: count=exact`, parsed from `Content-Range`).
+    public func restCount(table: String, queryItems: [URLQueryItem]) async throws -> Int {
+        var items = queryItems
+        items.append(URLQueryItem(name: "select", value: "*"))
+        items.append(URLQueryItem(name: "limit", value: "1"))
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: items)
+        let resp = try await send(
+            method: "HEAD",
+            url: url,
+            extraHeaders: ["Prefer": "count=exact"],
+            body: nil,
+            requireAuth: true
+        )
+        guard let range = resp.headers["content-range"],
+              let total = range.split(separator: "/").last.flatMap({ Int($0) })
+        else {
+            throw SupabaseError.invalidResponse("missing Content-Range count for \(table)")
         }
+        return total
+    }
+
+    public func restUpsert(table: String, jsonBody: Data, onConflict: String? = nil) async throws {
+        let url = Self.restURL(
+            base: config.url,
+            path: "rest/v1/\(table)",
+            queryItems: onConflict.map { [URLQueryItem(name: "on_conflict", value: $0)] } ?? []
+        )
         _ = try await send(
             method: "POST",
-            url: comps.url!,
+            url: url,
             extraHeaders: ["Prefer": "resolution=merge-duplicates,return=minimal"],
             body: jsonBody,
             requireAuth: true
@@ -230,11 +297,10 @@ public actor SupabaseClient {
     }
 
     public func restUpdate(table: String, filterQuery: [URLQueryItem], jsonBody: Data) async throws {
-        var comps = URLComponents(url: config.url.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = filterQuery
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: filterQuery)
         _ = try await send(
             method: "PATCH",
-            url: comps.url!,
+            url: url,
             extraHeaders: ["Prefer": "return=minimal"],
             body: jsonBody,
             requireAuth: true
@@ -242,11 +308,10 @@ public actor SupabaseClient {
     }
 
     public func restDelete(table: String, filterQuery: [URLQueryItem]) async throws {
-        var comps = URLComponents(url: config.url.appendingPathComponent("rest/v1/\(table)"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = filterQuery
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: filterQuery)
         _ = try await send(
             method: "DELETE",
-            url: comps.url!,
+            url: url,
             extraHeaders: ["Prefer": "return=minimal"],
             body: nil,
             requireAuth: true
@@ -289,13 +354,27 @@ public actor SupabaseClient {
             "Content-Type": "application/json",
             "x-client-info": "cookyourbooks-swift/1.0",
         ]
-        if requireAuth {
-            guard let token = session?.accessToken else { throw SupabaseError.unauthenticated }
-            headers["Authorization"] = "Bearer \(token)"
-        }
         for (k, v) in extraHeaders { headers[k] = v }
 
-        let req = HTTPRequest(method: method, url: url, headers: headers, body: body)
+        guard requireAuth else {
+            return try await perform(HTTPRequest(method: method, url: url, headers: headers, body: body))
+        }
+
+        // Proactively refresh an expired / about-to-expire access token (e.g. a
+        // Keychain-restored session from hours ago) before spending a request on a 401.
+        var token = try await validSession().accessToken
+        headers["Authorization"] = "Bearer \(token)"
+        do {
+            return try await perform(HTTPRequest(method: method, url: url, headers: headers, body: body))
+        } catch SupabaseError.httpError(statusCode: 401, _) {
+            // Token revoked or clock skew made our expiry estimate wrong: refresh once and retry.
+            token = try await refreshSession().accessToken
+            headers["Authorization"] = "Bearer \(token)"
+            return try await perform(HTTPRequest(method: method, url: url, headers: headers, body: body))
+        }
+    }
+
+    private func perform(_ req: HTTPRequest) async throws -> HTTPResponse {
         let resp = try await transport.send(req)
         guard (200..<300).contains(resp.statusCode) else {
             let msg = String(data: resp.body, encoding: .utf8) ?? ""

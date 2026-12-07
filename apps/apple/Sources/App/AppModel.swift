@@ -49,9 +49,26 @@ public final class AppModel {
 
     public init(config: SupabaseConfig = AppModel.defaultSupabaseConfig()) {
         self.supabaseClient = SupabaseClient(config: config)
+        installSessionRefreshHandler()
         if let restored = KeychainSessionStore.load() {
+            // An expired access token is fine here: the client refreshes it before the
+            // first authenticated request and reports the rotated session back to us.
             Task { await activateSession(restored) }
         }
+    }
+
+    /// Persist every rotated session (Supabase rotates refresh tokens, so a stale
+    /// Keychain copy would fail its next refresh) and keep `session` current.
+    private func installSessionRefreshHandler() {
+        let client = supabaseClient
+        let onRefresh: @Sendable (AuthSession) -> Void = { [weak self] refreshed in
+            KeychainSessionStore.save(refreshed)
+            Task { @MainActor [weak self] in
+                guard let self, self.session?.userId == refreshed.userId else { return }
+                self.session = refreshed
+            }
+        }
+        Task { await client.setSessionRefreshHandler(onRefresh) }
     }
 
     public static func defaultSupabaseConfig() -> SupabaseConfig {
@@ -174,6 +191,9 @@ public final class AppModel {
         do {
             let report = try await syncEngine.syncNow()
             lastSyncReport = report
+            if let pushError = report.pushError {
+                lastSyncError = "Some changes couldn't be uploaded yet: \(pushError)"
+            }
         } catch {
             lastSyncError = error.localizedDescription
         }

@@ -296,6 +296,11 @@ public struct RecipeRecord: Codable, FetchableRecord, PersistableRecord, Sendabl
         )
     }
 
+    /// `false` for a progressive-snapshot card whose `ingredients`/`instructions`
+    /// JSON hasn't arrived yet. Such a row must never be edited or pushed through
+    /// `save_recipes_graph`, which would coalesce the missing arrays to `[]`.
+    public var isBodyLoaded: Bool { ingredients != nil && instructions != nil }
+
     public func toDomain() -> Recipe {
         let servings: Servings? = servingsAmount.flatMap { amt in
             amt > 0 ? Servings(uncheckedAmount: amt, description: servingsDescription, amountMax: servingsAmountMax) : nil
@@ -501,6 +506,40 @@ public struct CookingEventRecord: Codable, FetchableRecord, PersistableRecord, S
         case deleted
     }
 
+    public init(
+        id: String,
+        ownerId: String,
+        recipeId: String? = nil,
+        status: String,
+        eventDate: String,
+        occasionCategory: String? = nil,
+        mealSlot: String? = nil,
+        occasionNote: String? = nil,
+        notes: String? = nil,
+        adjustments: String = "[]",
+        recipeSnapshot: String? = nil,
+        photoPaths: String = "[]",
+        sharedWithHouseholdId: String? = nil,
+        updatedAt: Int64,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.ownerId = ownerId
+        self.recipeId = recipeId
+        self.status = status
+        self.eventDate = eventDate
+        self.occasionCategory = occasionCategory
+        self.mealSlot = mealSlot
+        self.occasionNote = occasionNote
+        self.notes = notes
+        self.adjustments = adjustments
+        self.recipeSnapshot = recipeSnapshot
+        self.photoPaths = photoPaths
+        self.sharedWithHouseholdId = sharedWithHouseholdId
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
     public init(domain: CookingEvent, ownerId: String, updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         let enc = JSONEncoder()
         self.id = domain.id
@@ -609,6 +648,34 @@ public struct CollectionNoteRecord: Codable, FetchableRecord, PersistableRecord,
         case deleted
     }
 
+    public init(
+        id: String,
+        collectionId: String?,
+        ownerId: String,
+        importItemId: String? = nil,
+        title: String,
+        body: String,
+        sourceImageText: String? = nil,
+        pageNumbers: String = "[]",
+        sortOrder: Int = 0,
+        sharedWithHouseholdId: String? = nil,
+        updatedAt: Int64,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.collectionId = collectionId
+        self.ownerId = ownerId
+        self.importItemId = importItemId
+        self.title = title
+        self.body = body
+        self.sourceImageText = sourceImageText
+        self.pageNumbers = pageNumbers
+        self.sortOrder = sortOrder
+        self.sharedWithHouseholdId = sharedWithHouseholdId
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
     public init(domain: CollectionNote, ownerId: String, updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         self.id = domain.id
         self.collectionId = domain.collectionId
@@ -666,6 +733,32 @@ public struct ConversionRuleRecord: Codable, FetchableRecord, PersistableRecord,
         case notes, priority
         case updatedAt = "updated_at"
         case deleted
+    }
+
+    public init(
+        id: String,
+        ownerId: String,
+        recipeId: String? = nil,
+        fromUnit: String,
+        toUnit: String,
+        factor: Double,
+        ingredientName: String? = nil,
+        notes: String? = nil,
+        priority: String = "HOUSE",
+        updatedAt: Int64,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.ownerId = ownerId
+        self.recipeId = recipeId
+        self.fromUnit = fromUnit
+        self.toUnit = toUnit
+        self.factor = factor
+        self.ingredientName = ingredientName
+        self.notes = notes
+        self.priority = priority
+        self.updatedAt = updatedAt
+        self.deleted = deleted
     }
 
     public init(domain: ConversionRule, ownerId: String, recipeId: String? = nil, updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {

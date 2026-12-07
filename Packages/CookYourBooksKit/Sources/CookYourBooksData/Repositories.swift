@@ -25,6 +25,48 @@ public struct RecipeBodyUpdate: Sendable, Hashable {
     }
 }
 
+public enum LibraryRepositoryError: Error, Sendable, Equatable, LocalizedError {
+    /// The target belongs to a household co-member. Co-members' libraries are
+    /// read-only here: RLS rejects the push, and a permanently-failing entry at
+    /// the head of the FIFO outbox would block every later push.
+    case readOnlyHouseholdContent
+    /// The recipe is a progressive-snapshot card whose body hasn't loaded yet.
+    case recipeBodyNotLoaded
+
+    public var errorDescription: String? {
+        switch self {
+        case .readOnlyHouseholdContent: "This recipe belongs to a household member and can't be changed."
+        case .recipeBodyNotLoaded: "This recipe is still downloading. Try again once sync finishes."
+        }
+    }
+}
+
+/// Everything the recipe detail screen needs to decide what is editable.
+public struct RecipeDetail: Sendable {
+    public let recipe: Recipe
+    public let collectionId: String
+    /// The recipe's collection is a co-member's (read-only) household-shared collection.
+    public let isHouseholdShared: Bool
+    /// `false` while the progressive snapshot's bodies stage is still outstanding.
+    public let isBodyLoaded: Bool
+}
+
+/// Scopes of server-mirrored rows that can be reconciled against the server's id set
+/// to drop rows deleted elsewhere (pulls are `updated_at`-keyset and never see deletes).
+public enum ReconcileScope: Sendable, Hashable {
+    case ownCollections(ownerId: String)
+    case ownRecipes(ownerId: String)
+    case ownRecipeTags(ownerId: String)
+    case ownCookingEvents(ownerId: String)
+    case ownCollectionNotes(ownerId: String)
+    case ownConversionRules(ownerId: String)
+    case householdCollections(householdId: String)
+    case householdRecipes(householdId: String)
+    case householdRecipeTags(householdId: String)
+    case householdCookingEvents(householdId: String)
+    case householdCollectionNotes(householdId: String)
+}
+
 /// Primary repository façade over `CookYourBooksDatabase`.
 ///
 /// All reads run concurrently on the GRDB WAL reader pool; writes execute inside
@@ -107,6 +149,7 @@ public final class LibraryRepository: Sendable {
         let now = Self.nowMs()
         let record = CollectionRecord(domain: collection, ownerId: ownerId, updatedAt: now)
         try writer.write { db in
+            try Self.assertCollectionWritable(db, collectionId: record.id)
             try record.save(db)
             try Self.enqueueOutbox(db, kind: .collectionSave, entityId: record.id, collectionId: nil, now: now)
         }
@@ -116,6 +159,7 @@ public final class LibraryRepository: Sendable {
     public func deleteCollection(id: String) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertCollectionWritable(db, collectionId: id)
             try db.execute(
                 sql: "UPDATE recipe_collections SET deleted = 1, updated_at = ? WHERE id = ?",
                 arguments: [now, id]
@@ -190,6 +234,23 @@ public final class LibraryRepository: Sendable {
         }
     }
 
+    public func fetchRecipeDetail(id: String) throws -> RecipeDetail? {
+        try writer.read { db in
+            guard let rec = try RecipeRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM recipes WHERE id = ? AND deleted = 0",
+                arguments: [id]
+            ) else { return nil }
+            let shared = try Self.isHouseholdCollection(db, collectionId: rec.collectionId)
+            return RecipeDetail(
+                recipe: rec.toDomain(),
+                collectionId: rec.collectionId,
+                isHouseholdShared: shared,
+                isBodyLoaded: rec.isBodyLoaded
+            )
+        }
+    }
+
     public func fetchRecipeRecord(id: String) throws -> RecipeRecord? {
         try writer.read { db in
             try RecipeRecord.fetchOne(db, key: id)
@@ -200,6 +261,15 @@ public final class LibraryRepository: Sendable {
     public func saveRecipe(_ recipe: Recipe, collectionId: String, sortOrder: Int? = nil) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertCollectionWritable(db, collectionId: collectionId)
+            if let existing = try RecipeRecord.fetchOne(db, key: recipe.id) {
+                try Self.assertCollectionWritable(db, collectionId: existing.collectionId)
+                // Editing a card whose body hasn't arrived would push `[]` for the
+                // ingredients/instructions and wipe them server-side.
+                if !existing.deleted && !existing.isBodyLoaded {
+                    throw LibraryRepositoryError.recipeBodyNotLoaded
+                }
+            }
             let order: Int
             if let sortOrder {
                 order = sortOrder
@@ -221,6 +291,7 @@ public final class LibraryRepository: Sendable {
             guard var rec = try RecipeRecord.fetchOne(db, key: recipeId), !rec.deleted else {
                 return false
             }
+            try Self.assertCollectionWritable(db, collectionId: rec.collectionId)
             rec.starred.toggle()
             rec.updatedAt = now
             try rec.update(db)
@@ -232,6 +303,7 @@ public final class LibraryRepository: Sendable {
     public func reorderRecipes(collectionId: String, orderedRecipeIds: [String]) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertCollectionWritable(db, collectionId: collectionId)
             for (index, recipeId) in orderedRecipeIds.enumerated() {
                 try db.execute(
                     sql: "UPDATE recipes SET sort_order = ?, updated_at = ? WHERE id = ? AND collection_id = ?",
@@ -246,6 +318,7 @@ public final class LibraryRepository: Sendable {
         let now = Self.nowMs()
         try writer.write { db in
             let collectionId = try String.fetchOne(db, sql: "SELECT collection_id FROM recipes WHERE id = ?", arguments: [id])
+            if let collectionId { try Self.assertCollectionWritable(db, collectionId: collectionId) }
             try db.execute(
                 sql: "UPDATE recipes SET deleted = 1, updated_at = ? WHERE id = ?",
                 arguments: [now, id]
@@ -257,7 +330,12 @@ public final class LibraryRepository: Sendable {
 
     // MARK: - High-Throughput Sync Batch Upserts (No Outbox Enqueue)
 
-    /// Bulk-upsert collections with LWW `updated_at` guard in a single WAL transaction.
+    /// Bulk-upsert pulled collections in a single WAL transaction.
+    ///
+    /// Postgres is canonical, so a pulled row always wins — *unless* the row has an
+    /// unpushed local edit in the outbox. We deliberately don't compare `updated_at`:
+    /// local stamps come from the device clock while pulled ones are server time, so
+    /// a fast device clock would silently discard newer server versions.
     @discardableResult
     public func upsertCollectionsBatch(_ records: [CollectionRecord]) throws -> Int {
         guard !records.isEmpty else { return 0 }
@@ -291,7 +369,11 @@ public final class LibraryRepository: Sendable {
                     shared_with_household_id = excluded.shared_with_household_id,
                     updated_at = excluded.updated_at,
                     deleted = excluded.deleted
-                WHERE excluded.updated_at >= recipe_collections.updated_at
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM outbox o
+                    WHERE o.entity_id = excluded.id
+                      AND o.kind IN ('collection_save', 'collection_delete')
+                )
                 """)
             for r in records {
                 try stmt.execute(arguments: [
@@ -306,7 +388,9 @@ public final class LibraryRepository: Sendable {
         }
     }
 
-    /// Stage 1 of progressive snapshot load: upsert recipe cards (preserving any existing bodies).
+    /// Upsert pulled recipe rows (Stage 1 cards, or full keyset rows), preserving any
+    /// existing body when the incoming row has none. Rows with unpushed local edits
+    /// are skipped (see `upsertCollectionsBatch` for why this isn't an `updated_at` compare).
     @discardableResult
     public func upsertRecipeCardsBatch(_ records: [RecipeRecord]) throws -> Int {
         guard !records.isEmpty else { return 0 }
@@ -344,7 +428,14 @@ public final class LibraryRepository: Sendable {
                     ingredients_text = CASE WHEN excluded.ingredients IS NOT NULL THEN excluded.ingredients_text ELSE recipes.ingredients_text END,
                     updated_at = excluded.updated_at,
                     deleted = excluded.deleted
-                WHERE excluded.updated_at >= recipes.updated_at
+                WHERE \(Self.recipeNotPendingSQL(idExpr: "excluded.id", collectionExpr: "excluded.collection_id"))
+                """)
+            // A pending local edit (e.g. a star toggle) on a card whose body hasn't
+            // loaded still needs the body filled in, or it could never be edited/pushed.
+            let fillBody = try db.makeStatement(sql: """
+                UPDATE recipes
+                SET ingredients = ?, instructions = ?, ingredients_text = ?, has_content = ?
+                WHERE id = ? AND (ingredients IS NULL OR instructions IS NULL)
                 """)
             for r in records {
                 try stmt.execute(arguments: [
@@ -355,12 +446,16 @@ public final class LibraryRepository: Sendable {
                     r.updatedAt, r.deleted,
                 ])
                 applied += db.changesCount
+                if let ing = r.ingredients, let inst = r.instructions {
+                    try fillBody.execute(arguments: [ing, inst, r.ingredientsText, r.hasContent, r.id])
+                }
             }
             return applied
         }
     }
 
     /// Stage 2 of progressive snapshot load: attach folded JSONB bodies + recompute `ingredients_text` & FTS5.
+    /// Never overwrites a body the user edited locally between the two stages (pending outbox entry).
     @discardableResult
     public func updateRecipeBodiesBatch(_ updates: [RecipeBodyUpdate]) throws -> Int {
         guard !updates.isEmpty else { return 0 }
@@ -373,6 +468,10 @@ public final class LibraryRepository: Sendable {
                     ingredients_text = ?,
                     has_content = ?
                 WHERE id = ?
+                  AND (
+                    ingredients IS NULL OR instructions IS NULL
+                    OR \(Self.recipeNotPendingSQL(idExpr: "recipes.id", collectionExpr: "recipes.collection_id"))
+                  )
                 """)
             for u in updates {
                 try stmt.execute(arguments: [
@@ -436,7 +535,7 @@ public final class LibraryRepository: Sendable {
             // If FTS5 found fewer than limit (e.g. infix substring like "berry" in "blueberry"),
             // supplement with fast LIKE scan while deduplicating.
             if hits.count < limit {
-                let pattern = "%\(trimmed.lowercased())%"
+                let pattern = "%\(Self.escapeLike(trimmed.lowercased()))%"
                 let seen = Set(hits.map(\.recipeId))
                 let remaining = limit - hits.count
                 let extra = try RecipeSearchHit.fetchAll(
@@ -458,9 +557,12 @@ public final class LibraryRepository: Sendable {
                         WHERE r.deleted = 0
                           AND c.deleted = 0
                           AND (c.owner_id = ? OR c.shared_with_household_id IS NOT NULL)
-                          AND (LOWER(r.title) LIKE ? OR r.ingredients_text LIKE ?)
+                          AND (
+                            swiftLowercaseString(r.title) LIKE ? ESCAPE '\\'
+                            OR r.ingredients_text LIKE ? ESCAPE '\\'
+                          )
                         ORDER BY
-                            CASE WHEN LOWER(r.title) LIKE ? THEN 0 ELSE 1 END,
+                            CASE WHEN swiftLowercaseString(r.title) LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
                             r.has_content DESC,
                             r.title COLLATE NOCASE ASC
                         LIMIT ?
@@ -524,6 +626,10 @@ public final class LibraryRepository: Sendable {
                     text_hash = excluded.text_hash,
                     model = excluded.model,
                     updated_at = excluded.updated_at
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM outbox o
+                    WHERE o.kind = 'embedding_push' AND o.entity_id = excluded.recipe_id
+                )
                 """)
             for r in records {
                 try stmt.execute(arguments: [r.recipeId, r.embedding, r.textHash, r.model, r.updatedAt])
@@ -579,6 +685,7 @@ public final class LibraryRepository: Sendable {
         let now = Self.nowMs()
         let rec = CookingEventRecord(domain: event, ownerId: ownerId, updatedAt: now)
         try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "cooking_events", id: rec.id)
             try rec.save(db)
             try Self.enqueueOutbox(db, kind: .cookingEventSave, entityId: rec.id, collectionId: nil, now: now)
         }
@@ -587,6 +694,7 @@ public final class LibraryRepository: Sendable {
     public func deleteCookingEvent(id: String) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "cooking_events", id: id)
             try db.execute(sql: "DELETE FROM cooking_events WHERE id = ?", arguments: [id])
             try Self.enqueueOutbox(db, kind: .cookingEventDelete, entityId: id, collectionId: nil, now: now)
         }
@@ -623,6 +731,7 @@ public final class LibraryRepository: Sendable {
     public func removeTag(id: String) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "recipe_tags", id: id)
             try db.execute(sql: "DELETE FROM recipe_tags WHERE id = ?", arguments: [id])
             try Self.enqueueOutbox(db, kind: .recipeTagDelete, entityId: id, collectionId: nil, now: now)
         }
@@ -662,6 +771,8 @@ public final class LibraryRepository: Sendable {
         let now = Self.nowMs()
         let rec = CollectionNoteRecord(domain: note, ownerId: ownerId, updatedAt: now)
         try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "collection_notes", id: rec.id)
+            if let collectionId = rec.collectionId { try Self.assertCollectionWritable(db, collectionId: collectionId) }
             try rec.save(db)
             try Self.enqueueOutbox(db, kind: .collectionNoteSave, entityId: rec.id, collectionId: rec.collectionId, now: now)
         }
@@ -670,6 +781,7 @@ public final class LibraryRepository: Sendable {
     public func deleteCollectionNote(id: String) throws {
         let now = Self.nowMs()
         try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "collection_notes", id: id)
             try db.execute(sql: "DELETE FROM collection_notes WHERE id = ?", arguments: [id])
             try Self.enqueueOutbox(db, kind: .collectionNoteDelete, entityId: id, collectionId: nil, now: now)
         }
@@ -679,7 +791,7 @@ public final class LibraryRepository: Sendable {
         try writer.read { db in
             try ConversionRuleRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM conversion_rules WHERE owner_id = ? AND deleted = 0 ORDER BY ingredient_name ASC, from_unit ASC",
+                sql: "SELECT * FROM conversion_rules WHERE owner_id = ? AND recipe_id IS NULL AND deleted = 0 ORDER BY ingredient_name ASC, from_unit ASC",
                 arguments: [ownerId]
             ).compactMap { $0.toDomain() }
         }
@@ -886,7 +998,302 @@ public final class LibraryRepository: Sendable {
         }
     }
 
+    // MARK: - Pulled Tail Topics (tags, cooking events, notes, conversion rules)
+
+    /// Apply pulled rows for a hard-delete table, skipping rows with an unpushed local
+    /// save/delete or a local delete tombstone (so a stale pull can't resurrect them).
+    private func applyPulled<R: PersistableRecord & Sendable>(
+        _ records: [R],
+        id: (R) -> String,
+        saveKind: OutboxKind,
+        deleteKind: OutboxKind
+    ) throws -> Int {
+        guard !records.isEmpty else { return 0 }
+        let ids = records.map(id)
+        return try writer.write { db in
+            let blocked = try Self.blockedIds(db, ids: ids, saveKind: saveKind, deleteKind: deleteKind)
+            var applied = 0
+            for r in records where !blocked.contains(id(r)) {
+                try r.save(db)
+                applied += 1
+            }
+            return applied
+        }
+    }
+
+    @discardableResult
+    public func applyPulledRecipeTags(_ records: [RecipeTagRecord]) throws -> Int {
+        try applyPulled(records, id: \.id, saveKind: .recipeTagSave, deleteKind: .recipeTagDelete)
+    }
+
+    @discardableResult
+    public func applyPulledCookingEvents(_ records: [CookingEventRecord]) throws -> Int {
+        try applyPulled(records, id: \.id, saveKind: .cookingEventSave, deleteKind: .cookingEventDelete)
+    }
+
+    @discardableResult
+    public func applyPulledCollectionNotes(_ records: [CollectionNoteRecord]) throws -> Int {
+        try applyPulled(records, id: \.id, saveKind: .collectionNoteSave, deleteKind: .collectionNoteDelete)
+    }
+
+    @discardableResult
+    public func applyPulledConversionRules(_ records: [ConversionRuleRecord]) throws -> Int {
+        try applyPulled(records, id: \.id, saveKind: .conversionRuleSave, deleteKind: .conversionRuleDelete)
+    }
+
+    private static func blockedIds(_ db: Database, ids: [String], saveKind: OutboxKind, deleteKind: OutboxKind) throws -> Set<String> {
+        var result: Set<String> = []
+        for start in stride(from: 0, to: ids.count, by: 400) {
+            let slice = Array(ids[start..<min(start + 400, ids.count)])
+            let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            var args: [any DatabaseValueConvertible] = [saveKind.rawValue, deleteKind.rawValue]
+            args.append(contentsOf: slice)
+            args.append(deleteKind.rawValue)
+            args.append(contentsOf: slice)
+            let rows = try String.fetchAll(
+                db,
+                sql: """
+                    SELECT entity_id FROM outbox WHERE kind IN (?, ?) AND entity_id IN (\(ph))
+                    UNION
+                    SELECT entity_id FROM local_delete_tombstones WHERE kind = ? AND entity_id IN (\(ph))
+                    """,
+                arguments: StatementArguments(args)
+            )
+            result.formUnion(rows)
+        }
+        return result
+    }
+
+    // MARK: - Household Cache Eviction
+
+    /// Drop cached household content the viewer can no longer read (left/switched
+    /// households, or a co-member stopped sharing). Keeps only marked rows that belong
+    /// to `householdId` AND to a member currently sharing into it; `nil` drops them all.
+    /// Local-only cache eviction — never enqueues a server delete. Mirrors the web's
+    /// `purgeUnreadableHouseholdContent`. Returns the number of collections purged.
+    @discardableResult
+    public func purgeUnreadableHouseholdContent(householdId: String?, sharingOwnerIds: [String]) throws -> Int {
+        var keepSql = ""
+        var keepArgs: [any DatabaseValueConvertible] = []
+        if let householdId, !sharingOwnerIds.isEmpty {
+            let ph = Array(repeating: "?", count: sharingOwnerIds.count).joined(separator: ",")
+            keepSql = " AND NOT (shared_with_household_id = ? AND owner_id IN (\(ph)))"
+            keepArgs.append(householdId)
+            keepArgs.append(contentsOf: sharingOwnerIds)
+        }
+        let whereSql = "shared_with_household_id IS NOT NULL\(keepSql)"
+        return try writer.write { db in
+            let staleCollections = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM recipe_collections WHERE \(whereSql)",
+                arguments: StatementArguments(keepArgs)
+            )
+            try Self.hardDeleteRecipes(db, inCollections: staleCollections)
+            for table in ["recipe_collections", "cooking_events", "recipe_tags", "collection_notes"] {
+                try db.execute(sql: "DELETE FROM \(table) WHERE \(whereSql)", arguments: StatementArguments(keepArgs))
+            }
+            return staleCollections.count
+        }
+    }
+
+    // MARK: - Delete Reconciliation
+
+    /// Number of locally-mirrored, non-deleted rows in `scope`.
+    public func countLocalRows(_ scope: ReconcileScope) throws -> Int {
+        let q = Self.reconcileQuery(scope)
+        return try writer.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (\(q.idsSql))", arguments: q.args) ?? 0
+        }
+    }
+
+    /// Hard-deletes local rows in `scope` that are absent from `serverIds` and have no
+    /// unpushed local edit. Local-only (no outbox): the server already deleted them.
+    /// Returns the number of rows removed.
+    @discardableResult
+    public func removeRowsMissingOnServer(_ scope: ReconcileScope, serverIds: Set<String>) throws -> Int {
+        let q = Self.reconcileQuery(scope)
+        return try writer.write { db in
+            let localIds = try String.fetchAll(db, sql: q.idsSql, arguments: q.args)
+            let missing = localIds.filter { !serverIds.contains($0) }
+            guard !missing.isEmpty else { return 0 }
+            let pending = try Set(String.fetchAll(
+                db,
+                sql: "SELECT entity_id FROM outbox WHERE kind IN (\(q.pendingKinds.map { "'\($0.rawValue)'" }.joined(separator: ",")))"
+            ))
+            let zombies = missing.filter { !pending.contains($0) }
+            guard !zombies.isEmpty else { return 0 }
+            switch q.table {
+            case "recipe_collections":
+                try Self.hardDeleteRecipes(db, inCollections: zombies)
+                try Self.deleteIds(db, table: "recipe_collections", ids: zombies)
+            case "recipes":
+                try Self.hardDeleteRecipes(db, ids: zombies)
+            default:
+                try Self.deleteIds(db, table: q.table, ids: zombies)
+            }
+            return zombies.count
+        }
+    }
+
+    private struct ReconcileQuery {
+        let table: String
+        let idsSql: String
+        let args: StatementArguments
+        let pendingKinds: [OutboxKind]
+    }
+
+    private static func reconcileQuery(_ scope: ReconcileScope) -> ReconcileQuery {
+        let ownCollections = "SELECT id FROM recipe_collections WHERE owner_id = ? AND shared_with_household_id IS NULL"
+        let hhCollections = "SELECT id FROM recipe_collections WHERE shared_with_household_id = ?"
+        switch scope {
+        case .ownCollections(let ownerId):
+            return ReconcileQuery(
+                table: "recipe_collections",
+                idsSql: "\(ownCollections) AND deleted = 0",
+                args: [ownerId],
+                pendingKinds: [.collectionSave, .collectionDelete]
+            )
+        case .householdCollections(let householdId):
+            return ReconcileQuery(
+                table: "recipe_collections",
+                idsSql: "\(hhCollections) AND deleted = 0",
+                args: [householdId],
+                pendingKinds: [.collectionSave, .collectionDelete]
+            )
+        case .ownRecipes(let ownerId):
+            return ReconcileQuery(
+                table: "recipes",
+                idsSql: "SELECT id FROM recipes WHERE deleted = 0 AND collection_id IN (\(ownCollections))",
+                args: [ownerId],
+                pendingKinds: [.recipeSave, .recipeDelete, .recipeReorder]
+            )
+        case .householdRecipes(let householdId):
+            return ReconcileQuery(
+                table: "recipes",
+                idsSql: "SELECT id FROM recipes WHERE deleted = 0 AND collection_id IN (\(hhCollections))",
+                args: [householdId],
+                pendingKinds: [.recipeSave, .recipeDelete, .recipeReorder]
+            )
+        case .ownRecipeTags(let ownerId):
+            return ownTable("recipe_tags", ownerId, [.recipeTagSave, .recipeTagDelete])
+        case .ownCookingEvents(let ownerId):
+            return ownTable("cooking_events", ownerId, [.cookingEventSave, .cookingEventDelete])
+        case .ownCollectionNotes(let ownerId):
+            return ownTable("collection_notes", ownerId, [.collectionNoteSave, .collectionNoteDelete])
+        case .ownConversionRules(let ownerId):
+            return ReconcileQuery(
+                table: "conversion_rules",
+                idsSql: "SELECT id FROM conversion_rules WHERE owner_id = ? AND deleted = 0",
+                args: [ownerId],
+                pendingKinds: [.conversionRuleSave, .conversionRuleDelete]
+            )
+        case .householdRecipeTags(let householdId):
+            return householdTable("recipe_tags", householdId)
+        case .householdCookingEvents(let householdId):
+            return householdTable("cooking_events", householdId)
+        case .householdCollectionNotes(let householdId):
+            return householdTable("collection_notes", householdId)
+        }
+    }
+
+    private static func ownTable(_ table: String, _ ownerId: String, _ kinds: [OutboxKind]) -> ReconcileQuery {
+        ReconcileQuery(
+            table: table,
+            idsSql: "SELECT id FROM \(table) WHERE owner_id = ? AND shared_with_household_id IS NULL AND deleted = 0",
+            args: [ownerId],
+            pendingKinds: kinds
+        )
+    }
+
+    private static func householdTable(_ table: String, _ householdId: String) -> ReconcileQuery {
+        ReconcileQuery(
+            table: table,
+            idsSql: "SELECT id FROM \(table) WHERE shared_with_household_id = ? AND deleted = 0",
+            args: [householdId],
+            pendingKinds: []
+        )
+    }
+
+    private static func deleteIds(_ db: Database, table: String, ids: [String]) throws {
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let slice = Array(ids[start..<min(start + 500, ids.count)])
+            let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            try db.execute(sql: "DELETE FROM \(table) WHERE id IN (\(ph))", arguments: StatementArguments(slice))
+        }
+    }
+
+    private static func hardDeleteRecipes(_ db: Database, ids: [String]) throws {
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let slice = Array(ids[start..<min(start + 500, ids.count)])
+            let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let args = StatementArguments(slice)
+            try db.execute(sql: "DELETE FROM recipe_embeddings WHERE recipe_id IN (\(ph))", arguments: args)
+            try db.execute(sql: "DELETE FROM recipe_tags WHERE recipe_id IN (\(ph))", arguments: args)
+            try db.execute(sql: "DELETE FROM recipes WHERE id IN (\(ph))", arguments: args)
+        }
+    }
+
+    private static func hardDeleteRecipes(_ db: Database, inCollections collectionIds: [String]) throws {
+        guard !collectionIds.isEmpty else { return }
+        var recipeIds: [String] = []
+        for start in stride(from: 0, to: collectionIds.count, by: 500) {
+            let slice = Array(collectionIds[start..<min(start + 500, collectionIds.count)])
+            let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            recipeIds += try String.fetchAll(
+                db,
+                sql: "SELECT id FROM recipes WHERE collection_id IN (\(ph))",
+                arguments: StatementArguments(slice)
+            )
+        }
+        try hardDeleteRecipes(db, ids: recipeIds)
+    }
+
     // MARK: - Internal Helpers
+
+    /// SQL predicate: the recipe has no unpushed local edit (its own save/delete/reorder,
+    /// or a pending delete of its collection, which soft-deletes the recipes locally).
+    private static func recipeNotPendingSQL(idExpr: String, collectionExpr: String) -> String {
+        """
+        NOT EXISTS (
+            SELECT 1 FROM outbox o
+            WHERE (o.entity_id = \(idExpr) AND o.kind IN ('recipe_save', 'recipe_delete', 'recipe_reorder'))
+               OR (o.entity_id = \(collectionExpr) AND o.kind = 'collection_delete')
+        )
+        """
+    }
+
+    private static func isHouseholdCollection(_ db: Database, collectionId: String) throws -> Bool {
+        try Bool.fetchOne(
+            db,
+            sql: "SELECT shared_with_household_id IS NOT NULL FROM recipe_collections WHERE id = ?",
+            arguments: [collectionId]
+        ) ?? false
+    }
+
+    /// Co-members' cooking events / tags / notes are mirrored with the household marker
+    /// and are read-only (RLS would reject the push).
+    private static func assertNotHouseholdRow(_ db: Database, table: String, id: String) throws {
+        let shared = try Bool.fetchOne(
+            db,
+            sql: "SELECT shared_with_household_id IS NOT NULL FROM \(table) WHERE id = ?",
+            arguments: [id]
+        ) ?? false
+        if shared { throw LibraryRepositoryError.readOnlyHouseholdContent }
+    }
+
+    private static func assertCollectionWritable(_ db: Database, collectionId: String) throws {
+        if try isHouseholdCollection(db, collectionId: collectionId) {
+            throw LibraryRepositoryError.readOnlyHouseholdContent
+        }
+    }
+
+    /// Escapes LIKE wildcards so user input matches literally (use with `ESCAPE '\\'`).
+    static func escapeLike(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+    }
 
     private static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)

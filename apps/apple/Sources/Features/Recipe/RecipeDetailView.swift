@@ -16,6 +16,13 @@ struct RecipeDetailView: View {
     @State private var houseRules: [ConversionRule] = []
     @State private var showingCookMode = false
     @State private var showingEditor = false
+    /// Co-member's recipe (household sharing): read-only.
+    @State private var isHouseholdShared = false
+    /// `false` while the first-load snapshot's bodies stage is still downloading.
+    @State private var isBodyLoaded = true
+    @State private var actionError: String?
+
+    private var canEdit: Bool { !isHouseholdShared && isBodyLoaded }
 
     private var displayedRecipe: Recipe? {
         guard var r = baseRecipe else { return nil }
@@ -34,6 +41,15 @@ struct RecipeDetailView: View {
             if let recipe = displayedRecipe {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        if isHouseholdShared {
+                            Label("Shared by a household member — read-only", systemImage: "person.2.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if !isBodyLoaded {
+                            Label("Still downloading ingredients and steps…", systemImage: "arrow.down.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         headerSection(recipe)
                         controlsSection
                         tagsSection
@@ -57,6 +73,7 @@ struct RecipeDetailView: View {
                             Image(systemName: recipe.starred ? "heart.fill" : "heart")
                                 .foregroundStyle(recipe.starred ? .pink : .primary)
                         }
+                        .disabled(isHouseholdShared)
                         Button {
                             showingCookMode = true
                         } label: {
@@ -64,7 +81,9 @@ struct RecipeDetailView: View {
                         }
                         Menu {
                             Button("Edit Recipe") { showingEditor = true }
+                                .disabled(!canEdit)
                             Button("Create Adaptation") { adaptAndSave(recipe) }
+                                .disabled(!canEdit)
                             Button(model.selectedShoppingRecipeIds.contains(recipe.id) ? "Remove from Shopping List" : "Add to Shopping List") {
                                 if model.selectedShoppingRecipeIds.contains(recipe.id) {
                                     model.selectedShoppingRecipeIds.remove(recipe.id)
@@ -85,6 +104,14 @@ struct RecipeDetailView: View {
                 }
                 .sheet(isPresented: $showingEditor, onDismiss: load) {
                     RecipeEditorView(collectionId: collectionId, existing: baseRecipe)
+                }
+                .alert("Couldn't save", isPresented: Binding(
+                    get: { actionError != nil },
+                    set: { if !$0 { actionError = nil } }
+                )) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(actionError ?? "")
                 }
             } else {
                 ProgressView()
@@ -156,13 +183,15 @@ struct RecipeDetailView: View {
                 ForEach(tags) { tag in
                     HStack(spacing: 4) {
                         Text("#\(tag.label)").font(.caption.weight(.medium))
-                        Button {
-                            try? model.repository?.removeTag(id: tag.id)
-                            load()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                        // Only our own tags can be removed (co-members' tags are read-only).
+                        if tag.ownerId == model.currentOwnerId {
+                            Button {
+                                perform { _ = try model.repository?.removeTag(id: tag.id) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.caption2)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
@@ -260,31 +289,41 @@ struct RecipeDetailView: View {
 
     private func load() {
         guard let repo = model.repository else { return }
-        if let result = try? repo.fetchRecipe(id: recipeId) {
-            baseRecipe = result.recipe
-            collectionId = result.collectionId
+        if let detail = try? repo.fetchRecipeDetail(id: recipeId) {
+            baseRecipe = detail.recipe
+            collectionId = detail.collectionId
+            isHouseholdShared = detail.isHouseholdShared
+            isBodyLoaded = detail.isBodyLoaded
         }
         tags = (try? repo.listTags(forRecipeId: recipeId)) ?? []
         houseRules = (try? repo.listHouseConversionRules(ownerId: model.currentOwnerId)) ?? []
     }
 
-    private func toggleStarred() {
-        _ = try? model.repository?.toggleStarred(recipeId: recipeId)
+    /// Runs a local write, surfacing repository refusals (read-only household content,
+    /// body still downloading) instead of silently swallowing them.
+    private func perform(_ write: () throws -> Void) {
+        do {
+            try write()
+        } catch {
+            actionError = error.localizedDescription
+        }
         model.refreshOutboxCount()
         load()
+    }
+
+    private func toggleStarred() {
+        perform { _ = try model.repository?.toggleStarred(recipeId: recipeId) }
     }
 
     private func addTag() {
         guard let repo = model.repository, !newTagText.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        _ = try? repo.addTag(recipeId: recipeId, label: newTagText, ownerId: model.currentOwnerId)
+        let label = newTagText
         newTagText = ""
-        model.refreshOutboxCount()
-        load()
+        perform { _ = try repo.addTag(recipeId: recipeId, label: label, ownerId: model.currentOwnerId) }
     }
 
     private func adaptAndSave(_ recipe: Recipe) {
         let adapted = recipe.adapted()
-        try? model.repository?.saveRecipe(adapted, collectionId: collectionId)
-        model.refreshOutboxCount()
+        perform { _ = try model.repository?.saveRecipe(adapted, collectionId: collectionId) }
     }
 }

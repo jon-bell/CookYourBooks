@@ -11,6 +11,41 @@ public struct SyncCycleReport: Sendable, Hashable {
     public let outboxPushed: Int
     public let bytesPulled: Int
     public let durationMs: Double
+    /// Rows pulled for the tail topics (tags, cooking events, notes, conversion rules, embeddings).
+    public let auxiliaryRowsPulled: Int
+    /// Local rows removed because they were deleted on the server (or became unreadable).
+    public let rowsRemoved: Int
+    /// The outbox push stopped on this error. The cycle still pulled; the failed
+    /// entry stays at the head of the FIFO and is retried next cycle.
+    public let pushError: String?
+    /// Non-fatal problems (e.g. a skipped delete reconciliation).
+    public let warnings: [String]
+
+    public init(
+        usedSnapshot: Bool,
+        collectionsPulled: Int,
+        recipesPulled: Int,
+        bodiesPulled: Int,
+        outboxPushed: Int,
+        bytesPulled: Int,
+        durationMs: Double,
+        auxiliaryRowsPulled: Int = 0,
+        rowsRemoved: Int = 0,
+        pushError: String? = nil,
+        warnings: [String] = []
+    ) {
+        self.usedSnapshot = usedSnapshot
+        self.collectionsPulled = collectionsPulled
+        self.recipesPulled = recipesPulled
+        self.bodiesPulled = bodiesPulled
+        self.outboxPushed = outboxPushed
+        self.bytesPulled = bytesPulled
+        self.durationMs = durationMs
+        self.auxiliaryRowsPulled = auxiliaryRowsPulled
+        self.rowsRemoved = rowsRemoved
+        self.pushError = pushError
+        self.warnings = warnings
+    }
 }
 
 public enum SyncPhase: String, Sendable {
@@ -19,142 +54,339 @@ public enum SyncPhase: String, Sendable {
     case pullingSnapshotMeta
     case pullingSnapshotBodies
     case pullingIncremental
+    case pullingAuxiliary
     case pullingHousehold
+    case reconcilingDeletes
     case completed
     case failed
 }
 
 /// High-performance Swift sync engine matching the Supabase wire protocol.
 ///
-/// Replaces the 4,000-line cr-sqlite/IndexedDB web sync engine with:
 /// - Progressive 2-stage `library-snapshot` (columnar MessagePack: `meta` -> `bodies`)
-/// - Composite `(updated_at, id)` keyset incremental pulls (immune to shared-timestamp loops)
+/// - Composite `(updated_at, id)` keyset incremental pulls for every synced table
 /// - Transactional FIFO outbox pusher batching 25 recipes per `save_recipes_graph` RPC
-/// - Zero CRDT / CRR suppression overhead
+/// - Household co-member content: snapshot on first load, keyset afterwards, and
+///   eviction of content the viewer can no longer read
+/// - Delete reconciliation (count probe, then id-set diff on mismatch), since
+///   `updated_at` keyset pulls never observe server-side deletes
 public actor SyncEngine {
     public static let recipeSaveChunkSize = 25
     public static let keysetPageSize = 500
+    public static let idPageSize = 1000
+    /// Default minimum spacing between delete reconciliations.
+    public static let defaultReconcileIntervalMs: Int64 = 5 * 60 * 1000
 
     private let client: SupabaseClient
     private let repository: LibraryRepository
     private let searchEngine: HybridSearchEngine?
+    private let reconcileIntervalMs: Int64
     public private(set) var phase: SyncPhase = .idle
+
+    private struct PullTally {
+        var collections = 0
+        var recipes = 0
+        var bodies = 0
+        var auxiliary = 0
+        var bytes = 0
+        var removed = 0
+        var usedSnapshot = false
+        var warnings: [String] = []
+    }
 
     public init(
         client: SupabaseClient,
         repository: LibraryRepository,
-        searchEngine: HybridSearchEngine? = nil
+        searchEngine: HybridSearchEngine? = nil,
+        reconcileIntervalMs: Int64 = SyncEngine.defaultReconcileIntervalMs
     ) {
         self.client = client
         self.repository = repository
         self.searchEngine = searchEngine
+        self.reconcileIntervalMs = reconcileIntervalMs
     }
 
-    /// Execute one full sync cycle: prune tombstones -> drain outbox -> pull own -> pull household.
+    /// Execute one full sync cycle: prune tombstones -> drain outbox -> pull own ->
+    /// pull tail topics -> pull household -> reconcile deletes.
+    ///
+    /// A push failure does not abort the cycle: pulls still run (pending local edits
+    /// are protected from being overwritten by the repository's outbox guard) and the
+    /// failure is reported in `SyncCycleReport.pushError`.
     public func syncNow(
-        onMetaHydrated: (@Sendable () -> Void)? = nil
+        onMetaHydrated: (@Sendable () -> Void)? = nil,
+        forceReconcile: Bool = false
     ) async throws -> SyncCycleReport {
-        guard let session = await client.session else {
-            throw SupabaseError.unauthenticated
-        }
+        // Refreshes an expired access token up front, so the household claim we read is current.
+        let session = try await client.validSession()
         let ownerId = session.userId
         let start = ContinuousClock.now
+        var tally = PullTally()
 
-        try repository.pruneDeleteTombstones()
+        do {
+            try repository.pruneDeleteTombstones()
 
-        // 1. Drain local outbox first so pending edits land before pulling.
-        phase = .pushingOutbox
-        let pushed = try await pushOutbox(ownerId: ownerId)
+            // 1. Drain local outbox first so pending edits land before pulling.
+            phase = .pushingOutbox
+            let push = await drainOutbox(ownerId: ownerId)
 
-        // 2. Pull own library: first-load snapshot if no recipe cursor yet, else incremental keyset.
-        let ownRecipeTopic = "recipes:\(ownerId)"
-        let cursor = try repository.getSyncState(topic: ownRecipeTopic)
+            // 2. Own library: first-load snapshot if no recipe cursor yet, else incremental keyset.
+            try await pullOwnLibrary(ownerId: ownerId, onMetaHydrated: onMetaHydrated, tally: &tally)
 
-        var usedSnapshot = false
-        var collectionsPulled = 0
-        var recipesPulled = 0
-        var bodiesPulled = 0
-        var bytesPulled = 0
+            // 3. Own tail topics.
+            phase = .pullingAuxiliary
+            try await pullOwnAuxiliary(ownerId: ownerId, tally: &tally)
+
+            // 4. Household shared content (JWT `household_id` claim).
+            phase = .pullingHousehold
+            let household = try await pullHousehold(ownerId: ownerId, householdId: session.householdId, tally: &tally)
+
+            // 5. Drop rows deleted elsewhere (best-effort; throttled).
+            try await reconcileIfDue(ownerId: ownerId, household: household, force: forceReconcile, tally: &tally)
+
+            if tally.recipes > 0 || tally.bodies > 0 || tally.auxiliary > 0 || tally.removed > 0 {
+                await searchEngine?.invalidateVectors()
+            }
+
+            phase = .completed
+            let dur = start.duration(to: .now)
+            let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
+            return SyncCycleReport(
+                usedSnapshot: tally.usedSnapshot,
+                collectionsPulled: tally.collections,
+                recipesPulled: tally.recipes,
+                bodiesPulled: tally.bodies,
+                outboxPushed: push.pushed,
+                bytesPulled: tally.bytes,
+                durationMs: ms,
+                auxiliaryRowsPulled: tally.auxiliary,
+                rowsRemoved: tally.removed,
+                pushError: push.error.map { $0.localizedDescription },
+                warnings: tally.warnings
+            )
+        } catch {
+            phase = .failed
+            throw error
+        }
+    }
+
+    // MARK: - Own Library
+
+    private func pullOwnLibrary(
+        ownerId: String,
+        onMetaHydrated: (@Sendable () -> Void)?,
+        tally: inout PullTally
+    ) async throws {
+        let recipeTopic = "recipes:\(ownerId)"
+        let collectionTopic = "collections:\(ownerId)"
+        let cursor = try repository.getSyncState(topic: recipeTopic)
 
         if cursor.highWaterTs.isEmpty {
             do {
                 let snap = try await pullFullSnapshot(
                     scope: "own",
-                    ownerId: ownerId,
                     householdId: nil,
                     coMemberIds: nil,
-                    recipeTopic: ownRecipeTopic,
+                    sharedHouseholdId: nil,
+                    collectionTopic: collectionTopic,
+                    recipeTopic: recipeTopic,
                     onMetaHydrated: onMetaHydrated
                 )
-                usedSnapshot = true
-                collectionsPulled += snap.collections
-                recipesPulled += snap.recipes
-                bodiesPulled += snap.bodies
-                bytesPulled += snap.bytes
+                tally.usedSnapshot = true
+                tally.collections += snap.collections
+                tally.recipes += snap.recipes
+                tally.bodies += snap.bodies
+                tally.bytes += snap.bytes
+                return
             } catch {
-                // Automatic fallback to paginated keyset pull (matches web sync contract).
-                let fallback = try await pullIncrementalOwn(ownerId: ownerId, recipeTopic: ownRecipeTopic)
-                collectionsPulled += fallback.collections
-                recipesPulled += fallback.recipes
-                bytesPulled += fallback.bytes
-                onMetaHydrated?()
+                // Fall back to the paginated keyset pull (matches the web sync contract).
+                // Any cards the meta stage already wrote get their bodies from the full rows.
             }
-        } else {
-            phase = .pullingIncremental
-            let inc = try await pullIncrementalOwn(ownerId: ownerId, recipeTopic: ownRecipeTopic)
-            collectionsPulled += inc.collections
-            recipesPulled += inc.recipes
-            bytesPulled += inc.bytes
-            onMetaHydrated?()
         }
 
-        // 3. Household shared content (when user's JWT carries a `household_id` claim).
-        if let householdId = session.householdId, !householdId.isEmpty {
-            phase = .pullingHousehold
-            let hhTopic = "household_recipes:\(ownerId):\(householdId)"
-            let hhCursor = try repository.getSyncState(topic: hhTopic)
-            if hhCursor.highWaterTs.isEmpty {
-                if let snap = try? await pullFullSnapshot(
+        phase = .pullingIncremental
+        let ownFilter = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
+        tally.collections += try await pullCollections(filters: ownFilter, topic: collectionTopic, sharedHouseholdId: nil, tally: &tally)
+        tally.recipes += try await pullRecipes(filters: ownFilter, topic: recipeTopic, tally: &tally)
+        onMetaHydrated?()
+    }
+
+    private func pullOwnAuxiliary(ownerId: String, tally: inout PullTally) async throws {
+        let f = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
+        tally.auxiliary += try await pullRecipeTags(filters: f, topic: "recipe_tags:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
+        tally.auxiliary += try await pullCookingEvents(filters: f, topic: "cooking_events:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
+        tally.auxiliary += try await pullCollectionNotes(filters: f, topic: "collection_notes:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
+        tally.auxiliary += try await pullConversionRules(ownerId: ownerId, tally: &tally)
+        tally.auxiliary += try await pullEmbeddings(filters: f, topic: "recipe_embeddings:\(ownerId)", tally: &tally)
+    }
+
+    // MARK: - Household
+
+    private struct HouseholdContext {
+        let householdId: String
+        let coMemberIds: [String]
+        var filters: [URLQueryItem] {
+            [
+                URLQueryItem(name: "household_id", value: "eq.\(householdId)"),
+                URLQueryItem(name: "owner_id", value: "in.(\(coMemberIds.joined(separator: ",")))"),
+            ]
+        }
+    }
+
+    /// Pulls co-members' shared content. Returns the context used (nil when the user is
+    /// in no household or nobody else is sharing), so reconciliation can reuse it.
+    private func pullHousehold(
+        ownerId: String,
+        householdId rawHouseholdId: String?,
+        tally: inout PullTally
+    ) async throws -> HouseholdContext? {
+        guard let householdId = rawHouseholdId, !householdId.isEmpty else {
+            // Not in a household (left, or never joined): evict any cached shared content.
+            let purged = try repository.purgeUnreadableHouseholdContent(householdId: nil, sharingOwnerIds: [])
+            tally.removed += purged
+            return nil
+        }
+
+        let coMemberIds = try await fetchSharingCoMemberIds(ownerId: ownerId, householdId: householdId)
+        // Evict content from a previous household or a member who stopped sharing.
+        tally.removed += try repository.purgeUnreadableHouseholdContent(householdId: householdId, sharingOwnerIds: coMemberIds)
+        guard !coMemberIds.isEmpty else { return nil }
+        let ctx = HouseholdContext(householdId: householdId, coMemberIds: coMemberIds)
+
+        let collectionTopic = "household_collections:\(ownerId):\(householdId)"
+        let recipeTopic = "household_recipes:\(ownerId):\(householdId)"
+        var snapshotDone = false
+        if try repository.getSyncState(topic: recipeTopic).highWaterTs.isEmpty {
+            do {
+                let snap = try await pullFullSnapshot(
                     scope: "household",
-                    ownerId: ownerId,
                     householdId: householdId,
-                    coMemberIds: nil,
-                    recipeTopic: hhTopic,
+                    coMemberIds: coMemberIds,
+                    sharedHouseholdId: householdId,
+                    collectionTopic: collectionTopic,
+                    recipeTopic: recipeTopic,
                     onMetaHydrated: nil
-                ) {
-                    collectionsPulled += snap.collections
-                    recipesPulled += snap.recipes
-                    bodiesPulled += snap.bodies
-                    bytesPulled += snap.bytes
-                }
+                )
+                tally.collections += snap.collections
+                tally.recipes += snap.recipes
+                tally.bodies += snap.bodies
+                tally.bytes += snap.bytes
+                snapshotDone = true
+            } catch {
+                tally.warnings.append("household snapshot failed; used keyset pull: \(error.localizedDescription)")
             }
         }
-
-        if recipesPulled > 0 || bodiesPulled > 0 {
-            await searchEngine?.invalidateVectors()
+        if !snapshotDone {
+            phase = .pullingHousehold
+            tally.collections += try await pullCollections(filters: ctx.filters, topic: collectionTopic, sharedHouseholdId: householdId, tally: &tally)
+            tally.recipes += try await pullRecipes(filters: ctx.filters, topic: recipeTopic, tally: &tally)
         }
 
-        phase = .completed
-        let dur = start.duration(to: .now)
-        let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
-        return SyncCycleReport(
-            usedSnapshot: usedSnapshot,
-            collectionsPulled: collectionsPulled,
-            recipesPulled: recipesPulled,
-            bodiesPulled: bodiesPulled,
-            outboxPushed: pushed,
-            bytesPulled: bytesPulled,
-            durationMs: ms
-        )
+        let suffix = "\(ownerId):\(householdId)"
+        tally.auxiliary += try await pullRecipeTags(filters: ctx.filters, topic: "household_recipe_tags:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
+        tally.auxiliary += try await pullCookingEvents(filters: ctx.filters, topic: "household_cooking_events:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
+        tally.auxiliary += try await pullCollectionNotes(filters: ctx.filters, topic: "household_collection_notes:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
+        tally.auxiliary += try await pullEmbeddings(filters: ctx.filters, topic: "household_embeddings:\(suffix)", tally: &tally)
+        return ctx
+    }
+
+    private func fetchSharingCoMemberIds(ownerId: String, householdId: String) async throws -> [String] {
+        let data = try await client.restSelect(table: "household_members", queryItems: [
+            URLQueryItem(name: "select", value: "user_id,library_shared"),
+            URLQueryItem(name: "household_id", value: "eq.\(householdId)"),
+            URLQueryItem(name: "left_at", value: "is.null"),
+        ])
+        let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+        return rows.compactMap { row in
+            guard let uid = row["user_id"] as? String, uid != ownerId,
+                  (row["library_shared"] as? Bool) ?? false
+            else { return nil }
+            return uid
+        }.sorted()
+    }
+
+    // MARK: - Delete Reconciliation
+
+    private func reconcileIfDue(
+        ownerId: String,
+        household: HouseholdContext?,
+        force: Bool,
+        tally: inout PullTally
+    ) async throws {
+        let topic = "reconcile:\(ownerId)"
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let last = try repository.getSyncState(topic: topic).highWaterMark
+        guard force || now - last >= reconcileIntervalMs else { return }
+
+        phase = .reconcilingDeletes
+        let own = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
+        var specs: [(ReconcileScope, String, String, [URLQueryItem])] = [
+            (.ownCollections(ownerId: ownerId), "recipe_collections", "id", own),
+            (.ownRecipes(ownerId: ownerId), "recipes", "id", own),
+            (.ownRecipeTags(ownerId: ownerId), "recipe_tags", "id", own),
+            (.ownCookingEvents(ownerId: ownerId), "cooking_events", "id", own),
+            (.ownCollectionNotes(ownerId: ownerId), "collection_notes", "id", own),
+            (.ownConversionRules(ownerId: ownerId), "conversion_rules", "id", own),
+        ]
+        if let household {
+            let hh = household.householdId
+            specs += [
+                (.householdCollections(householdId: hh), "recipe_collections", "id", household.filters),
+                (.householdRecipes(householdId: hh), "recipes", "id", household.filters),
+                (.householdRecipeTags(householdId: hh), "recipe_tags", "id", household.filters),
+                (.householdCookingEvents(householdId: hh), "cooking_events", "id", household.filters),
+                (.householdCollectionNotes(householdId: hh), "collection_notes", "id", household.filters),
+            ]
+        }
+
+        var allOk = true
+        for (scope, table, idColumn, filters) in specs {
+            do {
+                tally.removed += try await reconcile(scope: scope, table: table, idColumn: idColumn, filters: filters)
+            } catch {
+                allOk = false
+                tally.warnings.append("delete reconciliation skipped for \(table): \(error.localizedDescription)")
+            }
+        }
+        if allOk {
+            try repository.saveSyncState(SyncStateRecord(topic: topic, highWaterMark: now))
+        }
+    }
+
+    /// Cheap path: compare the server's exact row count with the local mirror. After an
+    /// incremental pull local ⊇ server, so equal counts mean no zombies. Only on a
+    /// mismatch do we page the server id set and drop locals missing from it.
+    private func reconcile(scope: ReconcileScope, table: String, idColumn: String, filters: [URLQueryItem]) async throws -> Int {
+        let serverCount = try await client.restCount(table: table, queryItems: filters)
+        let localCount = try repository.countLocalRows(scope)
+        guard serverCount != localCount else { return 0 }
+
+        var ids = Set<String>()
+        var lastId = ""
+        while true {
+            var q = filters
+            q.append(URLQueryItem(name: "select", value: idColumn))
+            q.append(URLQueryItem(name: "order", value: "\(idColumn).asc"))
+            q.append(URLQueryItem(name: "limit", value: String(Self.idPageSize)))
+            if !lastId.isEmpty { q.append(URLQueryItem(name: idColumn, value: "gt.\(lastId)")) }
+            let data = try await client.restSelect(table: table, queryItems: q)
+            guard let rows = (try JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+                throw SupabaseError.invalidResponse("id page for \(table) is not an array")
+            }
+            for row in rows { if let id = row[idColumn] as? String { ids.insert(id) } }
+            guard rows.count == Self.idPageSize, let next = rows.last?[idColumn] as? String else { break }
+            lastId = next
+        }
+        return try repository.removeRowsMissingOnServer(scope, serverIds: ids)
     }
 
     // MARK: - Progressive 2-Stage Columnar MessagePack Snapshot
 
     private func pullFullSnapshot(
         scope: String,
-        ownerId: String,
         householdId: String?,
         coMemberIds: [String]?,
+        sharedHouseholdId: String?,
+        collectionTopic: String,
         recipeTopic: String,
         onMetaHydrated: (@Sendable () -> Void)?
     ) async throws -> (collections: Int, recipes: Int, bodies: Int, bytes: Int) {
@@ -173,14 +405,14 @@ public actor SyncEngine {
         let colRows = ColumnarTable(from: metaMap["collections"])?.decodedRows() ?? []
         let recRows = ColumnarTable(from: metaMap["recipes"])?.decodedRows() ?? []
 
-        let sharedTag = (scope == "household") ? householdId : nil
-        let collections = colRows.compactMap { Self.collectionRecord(from: $0, sharedHouseholdId: sharedTag) }
+        let collections = colRows.compactMap { Self.collectionRecord(from: $0, sharedHouseholdId: sharedHouseholdId) }
         let (recipeCards, maxCursor) = Self.recipeCards(from: recRows)
 
         try repository.upsertCollectionsBatch(collections)
         try repository.upsertRecipeCardsBatch(recipeCards)
 
-        // Progressive first-load: UI can render the library grid immediately!
+        // Progressive first-load: UI can render the library grid immediately.
+        // (Cards without bodies are read-only until stage 2 lands — see RecipeRecord.isBodyLoaded.)
         onMetaHydrated?()
 
         // Stage 2: recipe bodies (ingredients + instructions JSONB)
@@ -200,113 +432,149 @@ public actor SyncEngine {
         let bodyUpdates = bodyRows.compactMap { Self.recipeBodyUpdate(from: $0) }
         try repository.updateRecipeBodiesBatch(bodyUpdates)
 
-        // Advance composite keyset cursor so subsequent pulls are incremental.
+        // Advance both keyset cursors so subsequent pulls are incremental.
+        let colCursor = Self.maxCursor(colRows.map { ($0["updated_at"]?.stringValue ?? "", $0["id"]?.stringValue ?? "") })
+        if let colCursor {
+            try saveCursor(topic: collectionTopic, ts: colCursor.ts, id: colCursor.id)
+        }
         if let maxCursor {
-            let state = SyncStateRecord(
-                topic: recipeTopic,
-                highWaterMark: Self.parseTimestampMs(maxCursor.ts),
-                highWaterTs: maxCursor.ts,
-                highWaterId: maxCursor.id
-            )
-            try repository.saveSyncState(state)
+            try saveCursor(topic: recipeTopic, ts: maxCursor.ts, id: maxCursor.id)
         } else if let generatedAt = metaMap["generatedAt"]?.stringValue {
-            let state = SyncStateRecord(
-                topic: recipeTopic,
-                highWaterMark: Self.parseTimestampMs(generatedAt),
-                highWaterTs: generatedAt,
-                highWaterId: ""
-            )
-            try repository.saveSyncState(state)
+            try saveCursor(topic: recipeTopic, ts: generatedAt, id: "")
         }
 
         return (collections.count, recipeCards.count, bodyUpdates.count, metaData.count + bodiesData.count)
     }
 
-    // MARK: - Composite (updated_at, id) Keyset Incremental Pull
+    // MARK: - Composite (updated_at, id) Keyset Pulls
 
-    private func pullIncrementalOwn(
-        ownerId: String,
-        recipeTopic: String
-    ) async throws -> (collections: Int, recipes: Int, bytes: Int) {
-        var totalBytes = 0
-
-        // Collections incremental pull
-        let colTopic = "collections:\(ownerId)"
-        let colState = try repository.getSyncState(topic: colTopic)
-        var colQuery: [URLQueryItem] = [
-            URLQueryItem(name: "select", value: "*"),
-            URLQueryItem(name: "owner_id", value: "eq.\(ownerId)"),
-            URLQueryItem(name: "order", value: "updated_at.asc,id.asc"),
-        ]
-        if !colState.highWaterTs.isEmpty {
-            colQuery.append(URLQueryItem(name: "updated_at", value: "gte.\(colState.highWaterTs)"))
-        }
-        let colData = try await client.restSelect(table: "recipe_collections", queryItems: colQuery)
-        totalBytes += colData.count
-        let colJson = (try? JSONSerialization.jsonObject(with: colData)) as? [[String: Any]] ?? []
-        let colRecords = colJson.compactMap { Self.collectionRecord(fromJSON: $0, sharedHouseholdId: nil) }
-        try repository.upsertCollectionsBatch(colRecords)
-        if let lastTs = colJson.last?["updated_at"] as? String {
-            try repository.saveSyncState(SyncStateRecord(
-                topic: colTopic,
-                highWaterMark: Self.parseTimestampMs(lastTs),
-                highWaterTs: lastTs,
-                highWaterId: (colJson.last?["id"] as? String) ?? ""
-            ))
-        }
-
-        // Recipes composite keyset pull
-        var state = try repository.getSyncState(topic: recipeTopic)
-        var totalRecipes = 0
+    /// Pages `table` ordered by `(updated_at, idColumn)` strictly after the topic's cursor,
+    /// applying each page before advancing (so a failed write resumes from the same point).
+    /// Returns the number of rows fetched.
+    private func keysetPull(
+        table: String,
+        filters: [URLQueryItem],
+        topic: String,
+        idColumn: String = "id",
+        tally: inout PullTally,
+        apply: ([[String: Any]]) throws -> Void
+    ) async throws -> Int {
+        var state = try repository.getSyncState(topic: topic)
+        var total = 0
         while true {
-            var q: [URLQueryItem] = [
-                URLQueryItem(name: "select", value: "*"),
-                URLQueryItem(name: "owner_id", value: "eq.\(ownerId)"),
-                URLQueryItem(name: "order", value: "updated_at.asc,id.asc"),
-                URLQueryItem(name: "limit", value: String(Self.keysetPageSize)),
-            ]
+            var q = filters
+            q.append(URLQueryItem(name: "select", value: "*"))
+            q.append(URLQueryItem(name: "order", value: "updated_at.asc,\(idColumn).asc"))
+            q.append(URLQueryItem(name: "limit", value: String(Self.keysetPageSize)))
             if !state.highWaterTs.isEmpty {
+                let ts = Self.tsForFilter(state.highWaterTs)
                 if !state.highWaterId.isEmpty {
                     q.append(URLQueryItem(
                         name: "or",
-                        value: "(updated_at.gt.\(state.highWaterTs),and(updated_at.eq.\(state.highWaterTs),id.gt.\(state.highWaterId)))"
+                        value: "(updated_at.gt.\(ts),and(updated_at.eq.\(ts),\(idColumn).gt.\(state.highWaterId)))"
                     ))
                 } else {
-                    q.append(URLQueryItem(name: "updated_at", value: "gt.\(state.highWaterTs)"))
+                    q.append(URLQueryItem(name: "updated_at", value: "gte.\(ts)"))
                 }
             }
-            let data = try await client.restSelect(table: "recipes", queryItems: q)
-            totalBytes += data.count
-            let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
-            if rows.isEmpty { break }
-
-            let records = rows.compactMap { Self.recipeRecord(fromJSON: $0) }
-            try repository.upsertRecipeCardsBatch(records)
-            totalRecipes += records.count
-
-            if let last = rows.last,
-               let ts = last["updated_at"] as? String,
-               let id = last["id"] as? String
-            {
-                state = SyncStateRecord(
-                    topic: recipeTopic,
-                    highWaterMark: Self.parseTimestampMs(ts),
-                    highWaterTs: ts,
-                    highWaterId: id
-                )
-                try repository.saveSyncState(state)
+            let data = try await client.restSelect(table: table, queryItems: q)
+            tally.bytes += data.count
+            guard let rows = (try JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+                throw SupabaseError.invalidResponse("\(table) page is not an array")
             }
+            if rows.isEmpty { break }
+            try apply(rows)
+            total += rows.count
+
+            guard let last = rows.last,
+                  let ts = last["updated_at"] as? String,
+                  let id = last[idColumn] as? String
+            else { break }
+            if ts == state.highWaterTs && id == state.highWaterId { break } // no progress guard
+            state = SyncStateRecord(topic: topic, highWaterMark: Self.parseTimestampMs(ts), highWaterTs: ts, highWaterId: id)
+            try repository.saveSyncState(state)
             if rows.count < Self.keysetPageSize { break }
         }
+        return total
+    }
 
-        return (colRecords.count, totalRecipes, totalBytes)
+    private func saveCursor(topic: String, ts: String, id: String) throws {
+        try repository.saveSyncState(SyncStateRecord(
+            topic: topic,
+            highWaterMark: Self.parseTimestampMs(ts),
+            highWaterTs: ts,
+            highWaterId: id
+        ))
+    }
+
+    private func pullCollections(filters: [URLQueryItem], topic: String, sharedHouseholdId: String?, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "recipe_collections", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.upsertCollectionsBatch(rows.compactMap { Self.collectionRecord(fromJSON: $0, sharedHouseholdId: sharedHouseholdId) })
+        }
+    }
+
+    private func pullRecipes(filters: [URLQueryItem], topic: String, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "recipes", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.upsertRecipeCardsBatch(rows.compactMap { Self.recipeRecord(fromJSON: $0) })
+        }
+    }
+
+    private func pullRecipeTags(filters: [URLQueryItem], topic: String, sharedHouseholdId: String?, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "recipe_tags", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.applyPulledRecipeTags(rows.compactMap { Self.recipeTagRecord(fromJSON: $0, sharedHouseholdId: sharedHouseholdId) })
+        }
+    }
+
+    private func pullCookingEvents(filters: [URLQueryItem], topic: String, sharedHouseholdId: String?, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "cooking_events", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.applyPulledCookingEvents(rows.compactMap { Self.cookingEventRecord(fromJSON: $0, sharedHouseholdId: sharedHouseholdId) })
+        }
+    }
+
+    private func pullCollectionNotes(filters: [URLQueryItem], topic: String, sharedHouseholdId: String?, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "collection_notes", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.applyPulledCollectionNotes(rows.compactMap { Self.collectionNoteRecord(fromJSON: $0, sharedHouseholdId: sharedHouseholdId) })
+        }
+    }
+
+    private func pullConversionRules(ownerId: String, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        let f = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
+        return try await keysetPull(table: "conversion_rules", filters: f, topic: "conversion_rules:\(ownerId)", tally: &tally) { rows in
+            try repo.applyPulledConversionRules(rows.compactMap { Self.conversionRuleRecord(fromJSON: $0) })
+        }
+    }
+
+    private func pullEmbeddings(filters: [URLQueryItem], topic: String, tally: inout PullTally) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "recipe_embeddings", filters: filters, topic: topic, idColumn: "recipe_id", tally: &tally) { rows in
+            try repo.upsertEmbeddingsBatch(rows.compactMap { Self.embeddingRecord(fromJSON: $0) })
+        }
     }
 
     // MARK: - FIFO Outbox Push (with 25-item save_recipes_graph batching)
 
+    /// Drains the outbox in FIFO order, stopping at the first failure (the failed entry
+    /// stays at the head and is retried next cycle). Throws that failure.
     public func pushOutbox(ownerId: String) async throws -> Int {
-        let pending = try repository.listPendingOutbox()
-        guard !pending.isEmpty else { return 0 }
+        let result = await drainOutbox(ownerId: ownerId)
+        if let error = result.error { throw error }
+        return result.pushed
+    }
+
+    private func drainOutbox(ownerId: String) async -> (pushed: Int, error: Error?) {
+        let pending: [OutboxRecord]
+        do {
+            pending = try repository.listPendingOutbox()
+        } catch {
+            return (0, error)
+        }
+        guard !pending.isEmpty else { return (0, nil) }
 
         var pushed = 0
         var idx = 0
@@ -333,7 +601,7 @@ public actor SyncEngine {
                     if let firstId = run.first?.id {
                         try? repository.markOutboxFailed(id: firstId, error: error.localizedDescription)
                     }
-                    throw error
+                    return (pushed, error)
                 }
                 continue
             }
@@ -344,32 +612,43 @@ public actor SyncEngine {
                 pushed += 1
             } catch {
                 try? repository.markOutboxFailed(id: id, error: error.localizedDescription)
-                throw error
+                return (pushed, error)
             }
             idx += 1
         }
-        return pushed
+        return (pushed, nil)
     }
 
     private func pushRecipeSaveBatch(_ run: [OutboxRecord]) async throws {
-        var graphItems: [[String: Any]] = []
+        var graphRecords: [RecipeRecord] = []
         for entry in run {
             guard let rec = try repository.fetchRecipeRecord(id: entry.entityId) else { continue }
             if rec.deleted {
-                if !graphItems.isEmpty {
-                    let rpcBody = try JSONSerialization.data(withJSONObject: ["p_recipes": graphItems])
-                    try await client.rpc("save_recipes_graph", jsonBody: rpcBody)
-                    graphItems.removeAll()
-                }
+                try await saveRecipesGraph(graphRecords)
+                graphRecords.removeAll()
                 try await client.restDelete(table: "recipes", filterQuery: [URLQueryItem(name: "id", value: "eq.\(rec.id)")])
                 continue
             }
-            graphItems.append(["recipe": Self.recipeRPCPayload(rec)])
+            if !rec.isBodyLoaded {
+                // A metadata-only edit (e.g. a star toggle) on a snapshot card whose body
+                // hasn't arrived. `save_recipes_graph` would coalesce the missing arrays to
+                // `[]` and wipe the server copy, so PATCH just the card columns instead.
+                try await saveRecipesGraph(graphRecords)
+                graphRecords.removeAll()
+                let body = try JSONSerialization.data(withJSONObject: Self.recipeCardPatchPayload(rec))
+                try await client.restUpdate(table: "recipes", filterQuery: [URLQueryItem(name: "id", value: "eq.\(rec.id)")], jsonBody: body)
+                continue
+            }
+            graphRecords.append(rec)
         }
-        if !graphItems.isEmpty {
-            let rpcBody = try JSONSerialization.data(withJSONObject: ["p_recipes": graphItems])
-            try await client.rpc("save_recipes_graph", jsonBody: rpcBody)
-        }
+        try await saveRecipesGraph(graphRecords)
+    }
+
+    private func saveRecipesGraph(_ records: [RecipeRecord]) async throws {
+        guard !records.isEmpty else { return }
+        let items = records.map { ["recipe": Self.recipeRPCPayload($0)] }
+        let rpcBody = try JSONSerialization.data(withJSONObject: ["p_recipes": items])
+        try await client.rpc("save_recipes_graph", jsonBody: rpcBody)
     }
 
     private func pushSingleEntry(_ entry: OutboxRecord, kind: OutboxKind, ownerId: String) async throws {
@@ -380,24 +659,27 @@ public actor SyncEngine {
                 try await client.restDelete(table: "recipe_collections", filterQuery: [URLQueryItem(name: "id", value: "eq.\(rec.id)")])
                 return
             }
-            var payload: [String: Any] = [
+            // Every column is sent (nil → JSON null): a merge-duplicates upsert only
+            // touches columns present in the payload, so omitting a cleared field
+            // would leave the old server value in place.
+            let payload: [String: Any] = [
                 "id": rec.id,
                 "owner_id": ownerId,
                 "title": rec.title,
                 "source_type": rec.sourceType,
                 "is_public": rec.isPublic,
+                "author": Self.orNull(rec.author),
+                "isbn": Self.orNull(rec.isbn),
+                "publisher": Self.orNull(rec.publisher),
+                "publication_year": Self.orNull(rec.publicationYear),
+                "description": Self.orNull(rec.description),
+                "notes": Self.orNull(rec.notes),
+                "source_url": Self.orNull(rec.sourceUrl),
+                "date_accessed": Self.orNull(rec.dateAccessed),
+                "site_name": Self.orNull(rec.siteName),
+                "forked_from": Self.orNull(rec.forkedFrom),
+                "cover_image_path": Self.orNull(rec.coverImagePath),
             ]
-            if let v = rec.author { payload["author"] = v }
-            if let v = rec.isbn { payload["isbn"] = v }
-            if let v = rec.publisher { payload["publisher"] = v }
-            if let v = rec.publicationYear { payload["publication_year"] = v }
-            if let v = rec.description { payload["description"] = v }
-            if let v = rec.notes { payload["notes"] = v }
-            if let v = rec.sourceUrl { payload["source_url"] = v }
-            if let v = rec.dateAccessed { payload["date_accessed"] = v }
-            if let v = rec.siteName { payload["site_name"] = v }
-            if let v = rec.forkedFrom { payload["forked_from"] = v }
-            if let v = rec.coverImagePath { payload["cover_image_path"] = v }
             let body = try JSONSerialization.data(withJSONObject: payload)
             try await client.restUpsert(table: "recipe_collections", jsonBody: body, onConflict: "id")
 
@@ -431,37 +713,36 @@ public actor SyncEngine {
         case .conversionRuleSave:
             let rules = try repository.listHouseConversionRules(ownerId: ownerId)
             guard let rule = rules.first(where: { $0.id == entry.entityId }) else { return }
-            var params: [String: Any] = [
+            let params: [String: Any] = [
                 "p_id": rule.id,
                 "p_from_unit": rule.fromUnit,
                 "p_to_unit": rule.toUnit,
                 "p_factor": rule.factor,
+                "p_ingredient_name": Self.orNull(rule.ingredientName),
+                "p_notes": Self.orNull(rule.notes),
             ]
-            if let name = rule.ingredientName { params["p_ingredient_name"] = name }
-            if let notes = rule.notes { params["p_notes"] = notes }
             let rpcBody = try JSONSerialization.data(withJSONObject: params)
             try await client.rpc("house_conversion_upsert", jsonBody: rpcBody)
 
         case .cookingEventSave:
-            let events = try repository.listCookingEvents(ownerId: ownerId)
-            guard let ev = events.first(where: { $0.id == entry.entityId }) else { return }
-            let rec = CookingEventRecord(domain: ev, ownerId: ownerId)
-            var payload: [String: Any] = [
+            let rec = try await repository.database.writer.read { db in
+                try CookingEventRecord.fetchOne(db, key: entry.entityId)
+            }
+            guard let rec, rec.ownerId == ownerId else { return }
+            let payload: [String: Any] = [
                 "id": rec.id,
                 "owner_id": ownerId,
                 "status": rec.status,
                 "event_date": rec.eventDate,
                 "adjustments": Self.parseJSONValue(rec.adjustments) ?? [],
                 "photo_paths": Self.parseJSONValue(rec.photoPaths) ?? [],
+                "recipe_id": Self.orNull(rec.recipeId),
+                "occasion_category": Self.orNull(rec.occasionCategory),
+                "meal_slot": Self.orNull(rec.mealSlot),
+                "occasion_note": Self.orNull(rec.occasionNote),
+                "notes": Self.orNull(rec.notes),
+                "recipe_snapshot": rec.recipeSnapshot.flatMap { Self.parseJSONValue($0) } ?? NSNull(),
             ]
-            payload["recipe_id"] = rec.recipeId ?? NSNull()
-            if let v = rec.occasionCategory { payload["occasion_category"] = v }
-            if let v = rec.mealSlot { payload["meal_slot"] = v }
-            if let v = rec.occasionNote { payload["occasion_note"] = v }
-            if let v = rec.notes { payload["notes"] = v }
-            if let snap = rec.recipeSnapshot, let parsed = Self.parseJSONValue(snap) {
-                payload["recipe_snapshot"] = parsed
-            }
             let body = try JSONSerialization.data(withJSONObject: payload)
             try await client.restUpsert(table: "cooking_events", jsonBody: body, onConflict: "id")
 
@@ -484,14 +765,16 @@ public actor SyncEngine {
                 try CollectionNoteRecord.fetchOne(db, key: entry.entityId)
             }
             guard let n = noteRec else { return }
-            var payload: [String: Any] = [
+            let payload: [String: Any] = [
                 "id": n.id,
                 "owner_id": ownerId,
                 "title": n.title,
                 "body": n.body,
                 "sort_order": n.sortOrder,
+                "collection_id": Self.orNull(n.collectionId),
+                "source_image_text": Self.orNull(n.sourceImageText),
+                "page_numbers": Self.parseJSONValue(n.pageNumbers) ?? [],
             ]
-            payload["collection_id"] = n.collectionId ?? NSNull()
             let body = try JSONSerialization.data(withJSONObject: payload)
             try await client.restUpsert(table: "collection_notes", jsonBody: body, onConflict: "id")
 
@@ -516,6 +799,33 @@ public actor SyncEngine {
 
     // MARK: - Wire Payload Mapping
 
+    private static func orNull(_ v: Any?) -> Any { v ?? NSNull() }
+
+    /// Card columns only (no ingredients/instructions) for a PATCH of a body-less row.
+    private static func recipeCardPatchPayload(_ rec: RecipeRecord) -> [String: Any] {
+        [
+            "collection_id": rec.collectionId,
+            "title": rec.title,
+            "sort_order": rec.sortOrder,
+            "starred": rec.starred,
+            "servings_amount": orNull(rec.servingsAmount),
+            "servings_description": orNull(rec.servingsDescription),
+            "servings_amount_max": orNull(rec.servingsAmountMax),
+            "notes": orNull(rec.notes),
+            "parent_recipe_id": orNull(rec.parentRecipeId),
+            "description": orNull(rec.description),
+            "time_estimate": orNull(rec.timeEstimate),
+            "equipment": parseJSONValue(rec.equipment) ?? NSNull(),
+            "book_title": orNull(rec.bookTitle),
+            "page_numbers": parseJSONValue(rec.pageNumbers) ?? NSNull(),
+            "source_image_text": orNull(rec.sourceImageText),
+            "source_url": orNull(rec.sourceUrl),
+            "cover_image_path": orNull(rec.coverImagePath),
+        ]
+    }
+
+    /// `save_recipes_graph` reads items via `jsonb_populate_recordset`, so an omitted key
+    /// already lands as NULL (clearing works). Must only be called with a loaded body.
     private static func recipeRPCPayload(_ rec: RecipeRecord) -> [String: Any] {
         var payload: [String: Any] = [
             "id": rec.id,
@@ -578,7 +888,8 @@ public actor SyncEngine {
         for row in rows {
             guard let id = row["id"]?.stringValue, !id.isEmpty else { continue }
             let ts = row["updated_at"]?.stringValue ?? ""
-            if ts > maxTs || (ts == maxTs && id > maxId) {
+            let cmp = maxTs.isEmpty ? 1 : compareTimestamps(ts, maxTs)
+            if !ts.isEmpty && (cmp > 0 || (cmp == 0 && id > maxId)) {
                 maxTs = ts
                 maxId = id
             }
@@ -641,7 +952,7 @@ public actor SyncEngine {
             author: row["author"] as? String,
             isbn: row["isbn"] as? String,
             publisher: row["publisher"] as? String,
-            publicationYear: row["publication_year"] as? Int,
+            publicationYear: intValue(row["publication_year"]),
             description: row["description"] as? String,
             notes: row["notes"] as? String,
             sourceUrl: row["source_url"] as? String,
@@ -673,10 +984,10 @@ public actor SyncEngine {
             id: id,
             collectionId: (row["collection_id"] as? String) ?? "",
             title: (row["title"] as? String) ?? "",
-            servingsAmount: row["servings_amount"] as? Double,
+            servingsAmount: doubleValue(row["servings_amount"]),
             servingsDescription: row["servings_description"] as? String,
-            servingsAmountMax: row["servings_amount_max"] as? Double,
-            sortOrder: (row["sort_order"] as? Int) ?? 0,
+            servingsAmountMax: doubleValue(row["servings_amount_max"]),
+            sortOrder: intValue(row["sort_order"]) ?? 0,
             notes: row["notes"] as? String,
             parentRecipeId: row["parent_recipe_id"] as? String,
             description: row["description"] as? String,
@@ -697,6 +1008,147 @@ public actor SyncEngine {
         )
     }
 
+    private static func maxCursor(_ pairs: [(String, String)]) -> (ts: String, id: String)? {
+        var best: (ts: String, id: String)?
+        for (ts, id) in pairs where !ts.isEmpty && !id.isEmpty {
+            if let b = best {
+                let cmp = compareTimestamps(ts, b.ts)
+                if cmp > 0 || (cmp == 0 && id > b.id) { best = (ts, id) }
+            } else {
+                best = (ts, id)
+            }
+        }
+        return best
+    }
+
+    /// Orders two server timestamps by instant (falls back to string order when unparseable).
+    private static func compareTimestamps(_ a: String, _ b: String) -> Int {
+        if let ma = parseTimestampMicros(a), let mb = parseTimestampMicros(b) {
+            return ma == mb ? 0 : (ma < mb ? -1 : 1)
+        }
+        return a == b ? 0 : (a < b ? -1 : 1)
+    }
+
+    private static func recipeTagRecord(fromJSON row: [String: Any], sharedHouseholdId: String?) -> RecipeTagRecord? {
+        guard let id = row["id"] as? String, let recipeId = row["recipe_id"] as? String else { return nil }
+        return RecipeTagRecord(
+            id: id,
+            ownerId: (row["owner_id"] as? String) ?? "",
+            recipeId: recipeId,
+            label: (row["label"] as? String) ?? "",
+            sharedWithHouseholdId: sharedHouseholdId,
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    private static func cookingEventRecord(fromJSON row: [String: Any], sharedHouseholdId: String?) -> CookingEventRecord? {
+        guard let id = row["id"] as? String else { return nil }
+        return CookingEventRecord(
+            id: id,
+            ownerId: (row["owner_id"] as? String) ?? "",
+            recipeId: row["recipe_id"] as? String,
+            status: (row["status"] as? String) ?? "PLANNED",
+            eventDate: (row["event_date"] as? String) ?? "",
+            occasionCategory: row["occasion_category"] as? String,
+            mealSlot: row["meal_slot"] as? String,
+            occasionNote: row["occasion_note"] as? String,
+            notes: row["notes"] as? String,
+            adjustments: stringifyJSONField(row["adjustments"]) ?? "[]",
+            recipeSnapshot: stringifyJSONField(row["recipe_snapshot"]),
+            photoPaths: stringifyJSONField(row["photo_paths"]) ?? "[]",
+            sharedWithHouseholdId: sharedHouseholdId,
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    private static func collectionNoteRecord(fromJSON row: [String: Any], sharedHouseholdId: String?) -> CollectionNoteRecord? {
+        guard let id = row["id"] as? String else { return nil }
+        return CollectionNoteRecord(
+            id: id,
+            collectionId: row["collection_id"] as? String,
+            ownerId: (row["owner_id"] as? String) ?? "",
+            importItemId: row["import_item_id"] as? String,
+            title: (row["title"] as? String) ?? "",
+            body: (row["body"] as? String) ?? "",
+            sourceImageText: row["source_image_text"] as? String,
+            pageNumbers: stringifyJSONField(row["page_numbers"]) ?? "[]",
+            sortOrder: intValue(row["sort_order"]) ?? 0,
+            sharedWithHouseholdId: sharedHouseholdId,
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    private static func conversionRuleRecord(fromJSON row: [String: Any]) -> ConversionRuleRecord? {
+        guard let id = row["id"] as? String,
+              let from = row["from_unit"] as? String,
+              let to = row["to_unit"] as? String,
+              let factor = doubleValue(row["factor"])
+        else { return nil }
+        return ConversionRuleRecord(
+            id: id,
+            ownerId: (row["owner_id"] as? String) ?? "",
+            recipeId: row["recipe_id"] as? String,
+            fromUnit: from,
+            toUnit: to,
+            factor: factor,
+            ingredientName: row["ingredient_name"] as? String,
+            notes: row["notes"] as? String,
+            priority: (row["priority"] as? String) ?? "HOUSE",
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    private static func embeddingRecord(fromJSON row: [String: Any]) -> RecipeEmbeddingRecord? {
+        guard let recipeId = row["recipe_id"] as? String,
+              let vector = decodeVector(row["embedding"]), !vector.isEmpty
+        else { return nil }
+        return RecipeEmbeddingRecord(
+            recipeId: recipeId,
+            vector: vector,
+            textHash: (row["text_hash"] as? String) ?? "",
+            model: (row["model"] as? String) ?? EmbeddingModel.storedModel,
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    /// pgvector arrives from PostgREST as its text form (`"[0.1,0.2,…]"`) or a JSON array.
+    static func decodeVector(_ raw: Any?) -> [Float]? {
+        if let arr = raw as? [Any] {
+            let floats = arr.compactMap { doubleValue($0).map(Float.init) }
+            return floats.count == arr.count ? floats : nil
+        }
+        guard let s = raw as? String else { return nil }
+        let trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: "[] \n\t"))
+        guard !trimmed.isEmpty else { return nil }
+        var out: [Float] = []
+        for part in trimmed.split(separator: ",") {
+            guard let f = Float(part.trimmingCharacters(in: .whitespaces)) else { return nil }
+            out.append(f)
+        }
+        return out
+    }
+
+    /// JSON numbers decode as `Int` or `Double` depending on platform/literal; accept both
+    /// (and numeric strings, e.g. Postgres `numeric`).
+    static func doubleValue(_ v: Any?) -> Double? {
+        switch v {
+        case let d as Double: d
+        case let i as Int: Double(i)
+        case let n as NSNumber: n.doubleValue
+        case let s as String: Double(s)
+        default: nil
+        }
+    }
+
+    static func intValue(_ v: Any?) -> Int? {
+        switch v {
+        case let i as Int: i
+        case let d as Double: Int(exactly: d)
+        case let n as NSNumber: n.intValue
+        default: nil
+        }
+    }
+
     private static func stringifyJSONField(_ value: Any?) -> String? {
         guard let value, !(value is NSNull) else { return nil }
         if let s = value as? String { return s }
@@ -711,14 +1163,98 @@ public actor SyncEngine {
         return try? JSONSerialization.jsonObject(with: data)
     }
 
+    /// PostgREST filter value for a stored cursor timestamp. Postgres compares by instant,
+    /// so `+00:00` → `Z` is semantically identical and avoids `+` in the query string
+    /// (which `SupabaseClient.restURL` also escapes, for non-UTC offsets).
+    static func tsForFilter(_ ts: String) -> String {
+        ts.hasSuffix("+00:00") ? String(ts.dropLast(6)) + "Z" : ts
+    }
+
     public static func parseTimestampMs(_ iso: String?) -> Int64 {
-        guard let iso, !iso.isEmpty else { return 0 }
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: iso) { return Int64(d.timeIntervalSince1970 * 1000) }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        if let d = f2.date(from: iso) { return Int64(d.timeIntervalSince1970 * 1000) }
-        return 0
+        guard let iso, let micros = parseTimestampMicros(iso) else { return 0 }
+        return micros >= 0 ? micros / 1000 : -((-micros + 999) / 1000)
+    }
+
+    /// Parses Postgres/ISO-8601 timestamps without Foundation formatters (whose
+    /// fractional-second support differs between Darwin and swift-corelibs):
+    /// `YYYY-MM-DD[T| ]HH:MM[:SS[.ffffff]][Z|±HH[:MM]|±HHMM]`, any number of fraction digits.
+    /// Returns microseconds since the Unix epoch.
+    public static func parseTimestampMicros(_ s: String) -> Int64? {
+        let b = Array(s.utf8)
+        var i = 0
+        func digits(_ n: Int) -> Int? {
+            guard i + n <= b.count else { return nil }
+            var v = 0
+            for k in 0..<n {
+                let c = b[i + k]
+                guard c >= 48 && c <= 57 else { return nil }
+                v = v * 10 + Int(c - 48)
+            }
+            i += n
+            return v
+        }
+        func expect(_ c: UInt8) -> Bool {
+            guard i < b.count, b[i] == c else { return false }
+            i += 1
+            return true
+        }
+        guard let year = digits(4), expect(45), let month = digits(2), expect(45), let day = digits(2) else { return nil }
+        guard (1...12).contains(month), (1...31).contains(day) else { return nil }
+        var hour = 0, minute = 0, second = 0
+        var fracMicros: Int64 = 0
+        if i < b.count, b[i] == 84 || b[i] == 116 || b[i] == 32 { // T, t, space
+            i += 1
+            guard let h = digits(2), expect(58), let m = digits(2) else { return nil }
+            hour = h
+            minute = m
+            if expect(58) {
+                guard let sec = digits(2) else { return nil }
+                second = sec
+                if expect(46) {
+                    var scale: Int64 = 100_000
+                    var any = false
+                    while i < b.count, b[i] >= 48 && b[i] <= 57 {
+                        fracMicros += Int64(b[i] - 48) * scale
+                        scale /= 10
+                        i += 1
+                        any = true
+                    }
+                    guard any else { return nil }
+                }
+            }
+        }
+        guard hour <= 24, minute <= 59, second <= 60 else { return nil }
+        var offsetSeconds = 0
+        if i < b.count {
+            if b[i] == 90 || b[i] == 122 { // Z, z
+                i += 1
+            } else if b[i] == 43 || b[i] == 45 { // +, -
+                let sign = b[i] == 45 ? -1 : 1
+                i += 1
+                guard let oh = digits(2) else { return nil }
+                var om = 0
+                if expect(58) {
+                    guard let m = digits(2) else { return nil }
+                    om = m
+                } else if let m = digits(2) {
+                    om = m
+                }
+                offsetSeconds = sign * (oh * 3600 + om * 60)
+            } else {
+                return nil
+            }
+        }
+        guard i == b.count else { return nil }
+
+        // Days from civil (Howard Hinnant's algorithm), proleptic Gregorian.
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = (month + 9) % 12
+        let doy = (153 * mp + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = Int64(era * 146_097 + doe - 719_468)
+        let secs = days * 86_400 + Int64(hour * 3600 + minute * 60 + second) - Int64(offsetSeconds)
+        return secs * 1_000_000 + fracMicros
     }
 }

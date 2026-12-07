@@ -24,8 +24,11 @@ struct CookingTrackerView: View {
                                 }
                             }
                             Spacer()
-                            Button("Mark Cooked") { markCooked(event) }
-                                .buttonStyle(.bordered)
+                            // Co-members' plans are read-only (household sharing).
+                            if event.sharedWithHouseholdId == nil {
+                                Button("Mark Cooked") { markCooked(event) }
+                                    .buttonStyle(.bordered)
+                            }
                         }
                     }
                 }

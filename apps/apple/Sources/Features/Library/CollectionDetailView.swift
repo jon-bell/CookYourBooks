@@ -13,6 +13,9 @@ struct CollectionDetailView: View {
     @State private var starredOnly = false
     @State private var showingEditor = false
 
+    /// A co-member's household-shared collection is read-only.
+    private var isReadOnly: Bool { collection?.sharedWithHouseholdId != nil }
+
     private var visibleCards: [RecipeCard] {
         cards.filter { card in
             if starredOnly && !card.starred { return false }
@@ -41,6 +44,7 @@ struct CollectionDetailView: View {
                     } label: {
                         RecipeCardRow(card: card)
                     }
+                    .moveDisabled(isReadOnly)
                 }
                 .onMove { source, destination in
                     var ids = cards.map(\.id)
@@ -64,6 +68,7 @@ struct CollectionDetailView: View {
                 } label: {
                     Label("Add Recipe", systemImage: "plus")
                 }
+                .disabled(isReadOnly)
             }
         }
         .sheet(isPresented: $showingEditor, onDismiss: load) {
