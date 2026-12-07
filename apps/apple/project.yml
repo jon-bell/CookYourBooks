@@ -1,0 +1,110 @@
+name: CookYourBooks
+options:
+  bundleIdPrefix: app.cookyourbooks
+  deploymentTarget:
+    iOS: '17.0'
+    macOS: '14.0'
+  xcodeVersion: '16.0'
+  createIntermediateGroups: true
+
+packages:
+  CookYourBooksKit:
+    path: ../../Packages/CookYourBooksKit
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: YNDYJ3A9CQ
+    SWIFT_VERSION: '6.0'
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: '2.0.0'
+    CURRENT_PROJECT_VERSION: '1'
+
+targets:
+  CookYourBooks:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: CookYourBooks
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleURLName: app.cookyourbooks
+            CFBundleURLSchemes:
+              - cookyourbooks
+        NSCameraUsageDescription: Photograph cookbook pages and barcodes to import recipes.
+        NSPhotoLibraryUsageDescription: Select cookbook photos to import recipes.
+        NSPhotoLibraryAddUsageDescription: Save exported recipe images to your photo library.
+        SUPABASE_URL: $(SUPABASE_URL)
+        SUPABASE_ANON_KEY: $(SUPABASE_ANON_KEY)
+        UILaunchScreen: {}
+    entitlements:
+      path: Resources/CookYourBooks.entitlements
+      properties:
+        com.apple.developer.applesignin:
+          - Default
+        com.apple.security.application-groups:
+          - group.app.cookyourbooks
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.files.user-selected.read-write: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.cookyourbooks
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.food-and-drink
+        ENABLE_PREVIEWS: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - package: CookYourBooksKit
+        product: CookYourBooksDomain
+      - package: CookYourBooksKit
+        product: CookYourBooksData
+      - package: CookYourBooksKit
+        product: CookYourBooksSearch
+      - package: CookYourBooksKit
+        product: CookYourBooksSync
+      - target: ShareToCookYourBooks
+        destinationFilters: [iOS]
+
+  ShareToCookYourBooks:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: '17.0'
+    sources:
+      - path: ShareExtension
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: CookYourBooks
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsImageWithMaxCount: 10
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+    entitlements:
+      path: ShareExtension/ShareToCookYourBooks.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.cookyourbooks
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.cookyourbooks.ShareExtension
+
+schemes:
+  CookYourBooks:
+    build:
+      targets:
+        CookYourBooks: all
+    run:
+      config: Debug
+    archive:
+      config: Release
