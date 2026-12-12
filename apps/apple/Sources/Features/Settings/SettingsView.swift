@@ -1,71 +1,136 @@
-import CookYourBooksDomain
+import CookYourBooksSync
 import SwiftUI
 
+/// Settings hub. Mirrors the web settings tabs + account nav: account,
+/// appearance, household, AI/OCR, conversions, sync, usage & reports, legal,
+/// and the danger zone.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @State private var rules: [ConversionRule] = []
-    @State private var checkpointMessage: String?
+    @State private var showInviteHousehold = false
+
+    enum SettingsRoute: Hashable {
+        case household
+        case llm
+        case conversions
+        case usage
+        case feedback
+        case legal
+        case dangerZone
+    }
 
     var body: some View {
+        @Bindable var bindable = model
         Form {
             Section("Account") {
-                LabeledContent("User ID", value: model.currentOwnerId)
                 if let email = model.session?.email {
                     LabeledContent("Email", value: email)
                 }
-                if let hh = model.session?.householdId {
-                    LabeledContent("Household", value: hh)
+                NavigationLink(value: SettingsRoute.household) {
+                    LabeledContent("Household") {
+                        Text(model.session?.householdId == nil ? "Not in a household" : "Member")
+                    }
                 }
                 Button("Sign Out", role: .destructive) {
                     Task { await model.signOut() }
                 }
             }
 
-            Section("Native SQLite Data Layer (GRDB WAL)") {
-                LabeledContent("Engine", value: "GRDB.swift DatabasePool (WAL + FTS5)")
-                LabeledContent("Pending Outbox Writes", value: "\(model.pendingOutboxCount)")
-                if let report = model.lastSyncReport {
-                    LabeledContent("Last Sync Mode", value: report.usedSnapshot ? "Columnar MessagePack Snapshot" : "Composite Keyset Incremental")
-                    LabeledContent("Last Sync Duration", value: String(format: "%.1f ms", report.durationMs))
-                    LabeledContent("Rows Pulled", value: "\(report.collectionsPulled) collections, \(report.recipesPulled) recipes")
-                    LabeledContent("Bytes Pulled", value: ByteCountFormatter.string(fromByteCount: Int64(report.bytesPulled), countStyle: .file))
-                }
-                Button("Sync Now") {
-                    Task { await model.syncNow() }
-                }
-                .disabled(model.isSyncing)
-
-                Button("Checkpoint WAL") {
-                    do {
-                        try model.database?.checkpoint()
-                        checkpointMessage = "WAL checkpoint complete."
-                    } catch {
-                        checkpointMessage = error.localizedDescription
+            Section("Appearance") {
+                Picker("Theme", selection: $bindable.appearanceMode) {
+                    ForEach(AppModel.AppearanceMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
                     }
                 }
-                if let checkpointMessage {
-                    Text(checkpointMessage).font(.caption).foregroundStyle(.secondary)
+                .pickerStyle(.segmented)
+            }
+
+            Section {
+                NavigationLink(value: SettingsRoute.household) {
+                    Label("Household Sharing", systemImage: "person.2")
+                }
+                NavigationLink(value: SettingsRoute.llm) {
+                    Label("AI / OCR Settings", systemImage: "sparkles")
+                }
+                NavigationLink(value: SettingsRoute.conversions) {
+                    Label("Unit Conversions", systemImage: "arrow.left.arrow.right")
+                }
+            } header: {
+                Text("Library")
+            }
+
+            Section {
+                LabeledContent("Status") {
+                    if model.isSyncing {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Syncing…")
+                        }
+                    } else {
+                        Text(model.lastSyncError == nil ? "Up to date" : "Needs attention")
+                    }
+                }
+                LabeledContent("Pending uploads", value: "\(model.pendingOutboxCount)")
+                if let report = model.lastSyncReport {
+                    LabeledContent("Last sync", value: report.usedSnapshot ? "Full snapshot" : "Incremental")
+                    LabeledContent("Duration", value: String(format: "%.0f ms", report.durationMs))
+                    LabeledContent("Rows pulled", value: "\(report.collectionsPulled) collections · \(report.recipesPulled) recipes")
+                    LabeledContent("Data pulled", value: SettingsFormat.bytes(Int64(report.bytesPulled)))
+                    if report.outboxPushed > 0 {
+                        LabeledContent("Changes uploaded", value: "\(report.outboxPushed)")
+                    }
+                }
+                if let err = model.lastSyncError {
+                    SettingsMessage(text: err)
+                }
+                Button {
+                    Task { await model.syncNow() }
+                } label: {
+                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(model.isSyncing || model.session?.accessToken.isEmpty != false)
+            } header: {
+                Text("Sync & Storage")
+            }
+
+            Section("Usage & Reports") {
+                NavigationLink(value: SettingsRoute.usage) {
+                    Label("LLM Cost & Data Usage", systemImage: "chart.bar")
+                }
+                NavigationLink(value: SettingsRoute.feedback) {
+                    Label("Send Feedback", systemImage: "envelope")
                 }
             }
 
-            Section("House Conversion Rules (\(rules.count))") {
-                if rules.isEmpty {
-                    Text("No custom house overrides yet.").foregroundStyle(.secondary)
-                } else {
-                    ForEach(rules) { rule in
-                        HStack {
-                            Text(rule.ingredientName ?? "Any ingredient")
-                            Spacer()
-                            Text("1 \(rule.fromUnit) = \(Quantity.formatNumber(rule.factor)) \(rule.toUnit)")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+            Section("Legal & Data") {
+                NavigationLink(value: SettingsRoute.legal) {
+                    Label("Legal Documents", systemImage: "doc.text")
+                }
+                NavigationLink(value: SettingsRoute.dangerZone) {
+                    Label("Data, Privacy & Danger Zone", systemImage: "exclamationmark.shield")
+                        .foregroundStyle(.red)
                 }
             }
         }
+        .formStyle(.grouped)
         .navigationTitle("Settings")
-        .task {
-            rules = (try? model.repository?.listHouseConversionRules(ownerId: model.currentOwnerId)) ?? []
+        .navigationDestination(for: SettingsRoute.self) { route in
+            switch route {
+            case .household: HouseholdView()
+            case .llm: LlmSettingsView()
+            case .conversions: ConversionsSettingsView()
+            case .usage: CostAndDataUsageView()
+            case .feedback: FeedbackView()
+            case .legal: LegalDocsView()
+            case .dangerZone: DangerZoneView()
+            }
+        }
+        .navigationDestination(isPresented: $showInviteHousehold) {
+            HouseholdView()
+        }
+        // Auto-open the household screen when an invite deep link arrives; the
+        // household screen consumes (clears) the token once it has prefilled it.
+        .onChange(of: model.pendingHouseholdInviteToken, initial: true) { _, token in
+            if token != nil { showInviteHousehold = true }
         }
     }
 }
