@@ -29,32 +29,98 @@ public final class AppModel {
     public var pendingOutboxCount = 0
 
     public var selectedSidebarItem: SidebarItem? = .library
-    public var selectedShoppingRecipeIds: Set<String> = []
+    public var selectedIOSTab: IOSTab = .library
+    public var selectedShoppingRecipeIds: Set<String> = [] {
+        didSet { persistShoppingRecipeIds() }
+    }
     public var pendingSharedURL: URL?
+    public var pendingSharePayload: SharePayload?
+    public var pendingHouseholdInviteToken: String?
+    public var appearanceMode: AppearanceMode = AppearanceMode.load() {
+        didSet { appearanceMode.save() }
+    }
 
     private var observationTask: Task<Void, Never>?
+
+    public enum IOSTab: Hashable, Sendable {
+        case library
+        case search
+        case importHub
+        case cook
+        case settings
+    }
+
+    public enum AppearanceMode: String, CaseIterable, Hashable, Sendable {
+        case system
+        case light
+        case dark
+
+        public var label: String {
+            switch self {
+            case .system: "System"
+            case .light: "Light"
+            case .dark: "Dark"
+            }
+        }
+
+        private static let defaultsKey = "cookyourbooks.appearanceMode"
+        static func load() -> AppearanceMode {
+            guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+                  let mode = AppearanceMode(rawValue: raw) else { return .system }
+            return mode
+        }
+        func save() {
+            UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+        }
+    }
+
+    public struct SharePayload: Equatable, Sendable {
+        public enum Kind: String, Sendable {
+            case link
+            case text
+            case pdf
+            case images
+        }
+        public let kind: Kind
+        public let value: String
+        public let fileURLs: [URL]
+
+        public init(kind: Kind, value: String, fileURLs: [URL] = []) {
+            self.kind = kind
+            self.value = value
+            self.fileURLs = fileURLs
+        }
+    }
 
     public enum SidebarItem: Hashable, Sendable {
         case library
         case allRecipes
         case starred
         case recentlyViewed
+        case tags
+        case discover
         case search
         case shoppingList
         case cookingTracker
         case importHub
+        case household
         case settings
         case collection(String)
     }
 
     public init(config: SupabaseConfig = AppModel.defaultSupabaseConfig()) {
         self.supabaseClient = SupabaseClient(config: config)
+        self.selectedShoppingRecipeIds = Set(UserDefaults.standard.stringArray(forKey: "cookyourbooks.shoppingRecipeIds") ?? [])
         installSessionRefreshHandler()
         if let restored = KeychainSessionStore.load() {
             // An expired access token is fine here: the client refreshes it before the
             // first authenticated request and reports the rotated session back to us.
             Task { await activateSession(restored) }
         }
+    }
+
+    private func persistShoppingRecipeIds() {
+        UserDefaults.standard.set(Array(selectedShoppingRecipeIds), forKey: "cookyourbooks.shoppingRecipeIds")
     }
 
     /// Persist every rotated session (Supabase rotates refresh tokens, so a stale
@@ -93,6 +159,25 @@ public final class AppModel {
     public func signIn(email: String, password: String) async throws {
         let newSession = try await supabaseClient.signInWithPassword(email: email, password: password)
         await activateSession(newSession)
+    }
+
+    /// Returns `true` if signed in immediately, `false` if email confirmation is required.
+    public func signUp(email: String, password: String) async throws -> Bool {
+        if let newSession = try await supabaseClient.signUp(email: email, password: password) {
+            await activateSession(newSession)
+            return true
+        }
+        return false
+    }
+
+    public func resetPassword(email: String) async throws {
+        try await supabaseClient.resetPasswordForEmail(email)
+    }
+
+    public func refreshSession() async throws {
+        let refreshed = try await supabaseClient.refreshSession()
+        self.session = refreshed
+        KeychainSessionStore.save(refreshed)
     }
 
     public func signInWithApple(idToken: String, nonce: String?) async throws {
@@ -201,8 +286,42 @@ public final class AppModel {
 
     public func handleDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "cookyourbooks" else { return }
+        let host = url.host?.lowercased() ?? ""
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryItems = comps?.queryItems ?? []
+
+        if host == "household" || url.path.lowercased().contains("/household/join") {
+            if let token = queryItems.first(where: { $0.name == "token" || $0.name == "code" })?.value, !token.isEmpty {
+                pendingHouseholdInviteToken = token
+                selectedSidebarItem = .household
+                selectedIOSTab = .settings
+                return
+            }
+        }
+
+        if host == "share" {
+            let mimeType = queryItems.first(where: { $0.name == "type" })?.value ?? "text/plain"
+            let rawValues = queryItems.filter { $0.name == "url" }.compactMap(\.value)
+            let primary = rawValues.first ?? ""
+            if mimeType == "application/pdf", let fileURL = URL(string: primary) {
+                pendingSharePayload = SharePayload(kind: .pdf, value: primary, fileURLs: [fileURL])
+            } else if mimeType.hasPrefix("image/") {
+                let urls = rawValues.compactMap { URL(string: $0) }
+                pendingSharePayload = SharePayload(kind: .images, value: primary, fileURLs: urls)
+            } else if primary.lowercased().hasPrefix("http://") || primary.lowercased().hasPrefix("https://") {
+                pendingSharePayload = SharePayload(kind: .link, value: primary)
+                pendingSharedURL = URL(string: primary)
+            } else if !primary.isEmpty {
+                pendingSharePayload = SharePayload(kind: .text, value: primary)
+            }
+            selectedSidebarItem = .importHub
+            selectedIOSTab = .importHub
+            return
+        }
+
         pendingSharedURL = url
         selectedSidebarItem = .importHub
+        selectedIOSTab = .importHub
     }
 }
 

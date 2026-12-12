@@ -17,6 +17,15 @@ struct RootView: View {
                 #endif
             }
         }
+        .preferredColorScheme(preferredColorScheme)
+    }
+
+    private var preferredColorScheme: ColorScheme? {
+        switch model.appearanceMode {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
     }
 }
 
@@ -37,6 +46,10 @@ private struct MacSplitShell: View {
                         .tag(AppModel.SidebarItem.starred)
                     Label("Recently Viewed", systemImage: "clock")
                         .tag(AppModel.SidebarItem.recentlyViewed)
+                    Label("Tags", systemImage: "tag")
+                        .tag(AppModel.SidebarItem.tags)
+                    Label("Discover", systemImage: "safari")
+                        .tag(AppModel.SidebarItem.discover)
                     Label("Search", systemImage: "magnifyingglass")
                         .tag(AppModel.SidebarItem.search)
                 }
@@ -66,6 +79,8 @@ private struct MacSplitShell: View {
                 }
 
                 Section {
+                    Label("Household", systemImage: "person.2")
+                        .tag(AppModel.SidebarItem.household)
                     Label("Settings & Sync", systemImage: "gearshape")
                         .tag(AppModel.SidebarItem.settings)
                 }
@@ -100,10 +115,13 @@ private struct MacSplitShell: View {
         case .allRecipes: AllRecipesView(starredOnly: false)
         case .starred: AllRecipesView(starredOnly: true)
         case .recentlyViewed: RecentlyViewedView()
+        case .tags: TagBrowseView()
+        case .discover: DiscoverView()
         case .search: SearchView()
         case .shoppingList: ShoppingListView()
         case .cookingTracker: CookingTrackerView()
         case .importHub: ImportHubView()
+        case .household: HouseholdView()
         case .settings: SettingsView()
         case .collection(let id): CollectionDetailView(collectionId: id)
         }
@@ -122,31 +140,37 @@ private struct IOSShell: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        TabView {
+        @Bindable var bindable = model
+        TabView(selection: $bindable.selectedIOSTab) {
             NavigationStack {
                 LibraryView()
             }
             .tabItem { Label("Library", systemImage: "books.vertical") }
+            .tag(AppModel.IOSTab.library)
 
             NavigationStack {
                 SearchView()
             }
             .tabItem { Label("Search", systemImage: "magnifyingglass") }
+            .tag(AppModel.IOSTab.search)
 
             NavigationStack {
                 ImportHubView()
             }
             .tabItem { Label("Import", systemImage: "camera.viewfinder") }
+            .tag(AppModel.IOSTab.importHub)
 
             NavigationStack {
                 CookingTrackerView()
             }
             .tabItem { Label("Cook", systemImage: "flame") }
+            .tag(AppModel.IOSTab.cook)
 
             NavigationStack {
                 SettingsView()
             }
             .tabItem { Label("Settings", systemImage: "gearshape") }
+            .tag(AppModel.IOSTab.settings)
         }
     }
 }

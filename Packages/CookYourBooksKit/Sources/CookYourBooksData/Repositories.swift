@@ -78,7 +78,7 @@ public final class LibraryRepository: Sendable {
         self.database = database
     }
 
-    private var writer: any DatabaseWriter { database.writer }
+    var writer: any DatabaseWriter { database.writer }
 
     // MARK: - Collections
 
@@ -1272,7 +1272,7 @@ public final class LibraryRepository: Sendable {
 
     /// Co-members' cooking events / tags / notes are mirrored with the household marker
     /// and are read-only (RLS would reject the push).
-    private static func assertNotHouseholdRow(_ db: Database, table: String, id: String) throws {
+    static func assertNotHouseholdRow(_ db: Database, table: String, id: String) throws {
         let shared = try Bool.fetchOne(
             db,
             sql: "SELECT shared_with_household_id IS NOT NULL FROM \(table) WHERE id = ?",
@@ -1281,7 +1281,7 @@ public final class LibraryRepository: Sendable {
         if shared { throw LibraryRepositoryError.readOnlyHouseholdContent }
     }
 
-    private static func assertCollectionWritable(_ db: Database, collectionId: String) throws {
+    static func assertCollectionWritable(_ db: Database, collectionId: String) throws {
         if try isHouseholdCollection(db, collectionId: collectionId) {
             throw LibraryRepositoryError.readOnlyHouseholdContent
         }
@@ -1295,11 +1295,11 @@ public final class LibraryRepository: Sendable {
             .replacingOccurrences(of: "_", with: "\\_")
     }
 
-    private static func nowMs() -> Int64 {
+    static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
-    private static func enqueueOutbox(
+    static func enqueueOutbox(
         _ db: Database,
         kind: OutboxKind,
         entityId: String,

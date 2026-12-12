@@ -1,23 +1,63 @@
 import CookYourBooksData
 import CookYourBooksDomain
+import CookYourBooksSync
 import SwiftUI
+
+enum LibrarySort: String, CaseIterable, Identifiable {
+    case titleAscending
+    case recentlyUpdated
+    case mostRecipes
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .titleAscending: "Title A–Z"
+        case .recentlyUpdated: "Recently Updated"
+        case .mostRecipes: "Most Recipes"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .titleAscending: "textformat.abc"
+        case .recentlyUpdated: "clock.arrow.circlepath"
+        case .mostRecipes: "number"
+        }
+    }
+
+    func sorted(_ items: [CollectionSummary]) -> [CollectionSummary] {
+        switch self {
+        case .titleAscending:
+            items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .recentlyUpdated:
+            items.sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .mostRecipes:
+            items.sorted { $0.recipeCount != $1.recipeCount ? $0.recipeCount > $1.recipeCount : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
+    }
+}
 
 struct LibraryView: View {
     @Environment(AppModel.self) private var model
     @State private var filterText = ""
     @State private var selectedSourceType: SourceType?
     @State private var showingNewCollection = false
+    @AppStorage("cookyourbooks.library.sort") private var sortRaw = LibrarySort.titleAscending.rawValue
+
+    private var sort: LibrarySort { LibrarySort(rawValue: sortRaw) ?? .titleAscending }
 
     private var filtered: [CollectionSummary] {
-        model.collectionSummaries.filter { item in
+        let matches = model.collectionSummaries.filter { item in
             if let type = selectedSourceType, item.typedSourceType != type { return false }
             if filterText.isEmpty { return true }
             return item.title.localizedCaseInsensitiveContains(filterText)
                 || (item.author?.localizedCaseInsensitiveContains(filterText) ?? false)
         }
+        return sort.sorted(matches)
     }
 
-    private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
+    private let columns = [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 16)]
 
     var body: some View {
         ScrollView {
@@ -29,6 +69,8 @@ struct LibraryView: View {
                         .padding(.horizontal)
                 }
 
+                QuickAccessStrip()
+
                 Picker("Type", selection: $selectedSourceType) {
                     Text("All").tag(Optional<SourceType>.none)
                     Text("Cookbooks").tag(Optional(SourceType.publishedBook))
@@ -39,12 +81,21 @@ struct LibraryView: View {
                 .padding(.horizontal)
 
                 if filtered.isEmpty {
-                    ContentUnavailableView(
-                        "No Collections Yet",
-                        systemImage: "books.vertical",
-                        description: Text("Add a cookbook or personal collection to start building your library.")
-                    )
-                    .padding(.top, 48)
+                    if model.collectionSummaries.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Collections Yet", systemImage: "books.vertical")
+                        } description: {
+                            Text("Add a cookbook or personal collection to start building your library, or fork one from Discover.")
+                        } actions: {
+                            Button("New Collection") { showingNewCollection = true }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                        }
+                        .padding(.top, 32)
+                    } else {
+                        ContentUnavailableView.search(text: filterText)
+                            .padding(.top, 32)
+                    }
                 } else {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(filtered) { summary in
@@ -63,12 +114,25 @@ struct LibraryView: View {
         }
         .navigationTitle("Library")
         .searchable(text: $filterText, prompt: "Filter collections")
+        .refreshable { await model.syncNow() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     showingNewCollection = true
                 } label: {
                     Label("New Collection", systemImage: "plus")
+                }
+            }
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Picker("Sort", selection: $sortRaw) {
+                        ForEach(LibrarySort.allCases) { option in
+                            Label(option.label, systemImage: option.systemImage).tag(option.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("Sort", systemImage: "arrow.up.arrow.down")
                 }
             }
             ToolbarItem(placement: .automatic) {
@@ -88,6 +152,55 @@ struct LibraryView: View {
         }
     }
 }
+
+// MARK: - Quick access
+
+private struct QuickAccessStrip: View {
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                tile("All Recipes", "fork.knife", .orange) { AllRecipesView(starredOnly: false) }
+                tile("Favorites", "heart.fill", .pink) { AllRecipesView(starredOnly: true) }
+                tile("Recently Viewed", "clock", .blue) { RecentlyViewedView() }
+                tile("Tags", "tag", .purple) { TagBrowseView() }
+                tile("Shopping List", "cart", .green) { ShoppingListView() }
+                tile("Discover", "globe", .teal) { DiscoverView() }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func tile<Destination: View>(
+        _ title: String,
+        _ systemImage: String,
+        _ tint: Color,
+        @ViewBuilder destination: @escaping () -> Destination
+    ) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.title3)
+                    .foregroundStyle(tint)
+                    .frame(width: 40, height: 40)
+                    .background(tint.opacity(0.14), in: Circle())
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 84)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 6)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+}
+
+// MARK: - Collection card
 
 private struct CollectionCardView: View {
     @Environment(AppModel.self) private var model
@@ -117,13 +230,22 @@ private struct CollectionCardView: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                if summary.isHouseholdShared {
-                    Image(systemName: "person.2.fill")
-                        .font(.caption2)
-                        .padding(6)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .padding(8)
+                HStack(spacing: 4) {
+                    if summary.isPublic {
+                        Image(systemName: "globe")
+                    }
+                    if summary.isHouseholdShared {
+                        Image(systemName: "person.2.fill")
+                    }
                 }
+                .font(.caption2)
+                .padding(summary.isPublic || summary.isHouseholdShared ? 6 : 0)
+                .background {
+                    if summary.isPublic || summary.isHouseholdShared {
+                        Capsule().fill(.ultraThinMaterial)
+                    }
+                }
+                .padding(8)
             }
 
             Text(summary.title)
@@ -138,7 +260,7 @@ private struct CollectionCardView: View {
             }
 
             HStack(spacing: 8) {
-                Text("\(summary.recipeCount) recipes")
+                Text("\(summary.recipeCount) \(summary.recipeCount == 1 ? "recipe" : "recipes")")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 if summary.starredCount > 0 {
@@ -161,84 +283,310 @@ private struct CollectionCardView: View {
     }
 }
 
+// MARK: - New collection
+
 struct NewCollectionSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    @State private var collectionId = UUID().uuidString.lowercased()
     @State private var title = ""
     @State private var sourceType: SourceType = .publishedBook
     @State private var author = ""
     @State private var isbn = ""
+    @State private var publisher = ""
+    @State private var publicationYear = ""
     @State private var description = ""
     @State private var sourceUrl = ""
+
+    @State private var stagedCover: PreparedCover?
+    @State private var removeCover = false
+    @State private var catalogCoverPath: String?
+
+    @State private var catalogQuery = ""
+    @State private var catalogResults: [GlobalCookbookSummary] = []
+    @State private var isSearchingCatalog = false
+    @State private var catalogMessage: String?
+    @State private var selectedCatalogBook: GlobalCookbookSummary?
+    @State private var tocEntries: [GlobalTocEntry] = []
+    @State private var seedToc = true
+
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var isOnline: Bool { !(model.session?.accessToken.isEmpty ?? true) }
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Title", text: $title)
-                Picker("Kind", selection: $sourceType) {
-                    Text("Cookbook").tag(SourceType.publishedBook)
-                    Text("Personal").tag(SourceType.personal)
-                    Text("Website").tag(SourceType.website)
+                Section {
+                    Picker("Kind", selection: $sourceType) {
+                        Text("Cookbook").tag(SourceType.publishedBook)
+                        Text("Personal").tag(SourceType.personal)
+                        Text("Website").tag(SourceType.website)
+                    }
                 }
 
-                switch sourceType {
-                case .publishedBook:
-                    TextField("Author", text: $author)
-                    TextField("ISBN", text: $isbn)
-                case .personal:
-                    TextField("Description", text: $description)
-                case .website:
-                    TextField("Source URL", text: $sourceUrl)
+                if sourceType == .publishedBook && isOnline {
+                    catalogSection
+                }
+
+                Section("Details") {
+                    TextField("Title", text: $title)
+                    switch sourceType {
+                    case .publishedBook:
+                        TextField("Author", text: $author)
+                        HStack {
+                            TextField("ISBN", text: $isbn)
+                                #if os(iOS)
+                                .keyboardType(.numbersAndPunctuation)
+                                #endif
+                            if isOnline, SupabaseClient.normalizeIsbn(isbn) != nil {
+                                Button("Look Up") { lookUpIsbn() }
+                                    .buttonStyle(.borderless)
+                                    .disabled(isSearchingCatalog)
+                            }
+                        }
+                        TextField("Publisher", text: $publisher)
+                        TextField("Year", text: $publicationYear)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                    case .personal:
+                        TextField("Description", text: $description, axis: .vertical)
+                            .lineLimit(2...5)
+                    case .website:
+                        TextField("Source URL", text: $sourceUrl)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            #endif
+                    }
+                }
+
+                Section("Cover") {
+                    CoverImagePickerRow(
+                        existingPath: catalogCoverPath,
+                        staged: $stagedCover,
+                        removeExisting: $removeCover
+                    )
+                }
+
+                if sourceType == .publishedBook, !tocEntries.isEmpty {
+                    Section {
+                        Toggle(
+                            "Seed \(tocEntries.count) placeholder \(tocEntries.count == 1 ? "recipe" : "recipes") from the table of contents",
+                            isOn: $seedToc
+                        )
+                    } footer: {
+                        Text("Placeholders appear as TOC entries you can fill in later by importing or typing the recipe.")
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                    }
                 }
             }
+            .formStyle(.grouped)
             .navigationTitle("New Collection")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { createCollection() }
-                        .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("Create") { createCollection() }
+                            .disabled(trimmedTitle.isEmpty)
+                    }
                 }
             }
         }
-        .frame(minWidth: 360, minHeight: 280)
+        .frame(minWidth: 420, minHeight: 520)
+    }
+
+    private var catalogSection: some View {
+        Section {
+            HStack {
+                TextField("Search title, author, or ISBN", text: $catalogQuery)
+                    .autocorrectionDisabled()
+                    .onSubmit { searchCatalog() }
+                if isSearchingCatalog {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Search") { searchCatalog() }
+                        .buttonStyle(.borderless)
+                        .disabled(catalogQuery.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            if let catalogMessage {
+                Text(catalogMessage).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(catalogResults) { book in
+                Button {
+                    apply(book)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(book.title).font(.subheadline.weight(.medium))
+                            Text([book.author, book.publicationYear.map(String.init), book.isbn].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if selectedCatalogBook?.id == book.id {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.orange)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text("Find in Cookbook Catalog")
+        } footer: {
+            Text("Pick a known cookbook to fill in its details and seed its table of contents.")
+        }
+    }
+
+    private func searchCatalog() {
+        let query = catalogQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        isSearchingCatalog = true
+        catalogMessage = nil
+        Task {
+            defer { isSearchingCatalog = false }
+            do {
+                catalogResults = try await model.supabaseClient.lookupGlobalCookbooks(query: query)
+                if catalogResults.isEmpty { catalogMessage = "No catalog matches. You can still fill in the details yourself." }
+            } catch {
+                catalogMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func lookUpIsbn() {
+        isSearchingCatalog = true
+        catalogMessage = nil
+        let raw = isbn
+        Task {
+            defer { isSearchingCatalog = false }
+            do {
+                if let book = try await model.supabaseClient.findGlobalCookbook(isbn: raw) {
+                    catalogResults = [book]
+                    apply(book)
+                } else {
+                    catalogMessage = "That ISBN isn't in the catalog yet."
+                }
+            } catch {
+                catalogMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func apply(_ book: GlobalCookbookSummary) {
+        selectedCatalogBook = book
+        title = book.title
+        author = book.author ?? ""
+        isbn = book.isbn ?? isbn
+        publisher = book.publisher ?? ""
+        publicationYear = book.publicationYear.map(String.init) ?? ""
+        if stagedCover == nil, let cover = book.coverImagePath, !cover.isEmpty {
+            catalogCoverPath = cover
+            removeCover = false
+        }
+        tocEntries = []
+        Task {
+            let entries = (try? await model.supabaseClient.listGlobalTocEntries(cookbookId: book.id)) ?? []
+            if selectedCatalogBook?.id == book.id { tocEntries = entries }
+        }
     }
 
     private func createCollection() {
-        guard let repo = model.repository else { return }
-        let owner = model.currentOwnerId
-        let trimmed = title.trimmingCharacters(in: .whitespaces)
-        let col: RecipeCollection
-        switch sourceType {
-        case .publishedBook:
-            col = .cookbook(ownerId: owner, title: trimmed, author: author.nilIfEmpty, isbn: isbn.nilIfEmpty)
-        case .personal:
-            col = .personal(ownerId: owner, title: trimmed, description: description.nilIfEmpty)
-        case .website:
-            col = .web(ownerId: owner, title: trimmed, sourceUrl: sourceUrl.nilIfEmpty)
+        guard let repo = model.repository, !trimmedTitle.isEmpty else { return }
+        isSaving = true
+        errorMessage = nil
+        Task {
+            defer { isSaving = false }
+            do {
+                let owner = model.currentOwnerId
+                let cover = try await model.resolveCoverPath(
+                    entityId: collectionId,
+                    existing: catalogCoverPath,
+                    staged: stagedCover,
+                    removeExisting: removeCover
+                )
+                let col: RecipeCollection
+                switch sourceType {
+                case .publishedBook:
+                    let normalizedIsbn = isbn.nilIfEmpty.map { SupabaseClient.normalizeIsbn($0) ?? $0 }
+                    col = .cookbook(
+                        id: collectionId,
+                        ownerId: owner,
+                        title: trimmedTitle,
+                        author: author.nilIfEmpty,
+                        isbn: normalizedIsbn,
+                        publisher: publisher.nilIfEmpty,
+                        publicationYear: Int(publicationYear.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil },
+                        coverImagePath: cover
+                    )
+                case .personal:
+                    col = .personal(id: collectionId, ownerId: owner, title: trimmedTitle, description: description.nilIfEmpty, coverImagePath: cover)
+                case .website:
+                    col = .web(id: collectionId, ownerId: owner, title: trimmedTitle, sourceUrl: sourceUrl.nilIfEmpty, coverImagePath: cover)
+                }
+                try repo.saveCollection(col, ownerId: owner)
+                if sourceType == .publishedBook, seedToc, !tocEntries.isEmpty {
+                    try repo.seedPlaceholderRecipes(
+                        collectionId: col.id,
+                        entries: tocEntries.map { ($0.title, $0.pageNumber) }
+                    )
+                }
+                model.refreshOutboxCount()
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
-        try? repo.saveCollection(col, ownerId: owner)
-        model.refreshOutboxCount()
-        dismiss()
     }
 }
+
+// MARK: - Recipe lists
 
 struct AllRecipesView: View {
     @Environment(AppModel.self) private var model
     let starredOnly: Bool
     @State private var cards: [RecipeCard] = []
+    @State private var filterText = ""
+
+    private var visible: [RecipeCard] {
+        filterText.isEmpty ? cards : cards.filter { $0.title.localizedCaseInsensitiveContains(filterText) }
+    }
 
     var body: some View {
-        List(cards) { card in
+        List(visible) { card in
             NavigationLink {
                 RecipeDetailView(recipeId: card.id)
             } label: {
                 RecipeCardRow(card: card)
             }
         }
+        .overlay {
+            if cards.isEmpty {
+                ContentUnavailableView(
+                    starredOnly ? "No Favorites Yet" : "No Recipes Yet",
+                    systemImage: starredOnly ? "heart" : "fork.knife",
+                    description: Text(starredOnly ? "Tap the heart on any recipe to save it here." : "Recipes you add or import appear here.")
+                )
+            }
+        }
         .navigationTitle(starredOnly ? "Favorites" : "All Recipes")
+        .searchable(text: $filterText, prompt: "Filter recipes")
         .task { load() }
     }
 
@@ -258,6 +606,11 @@ struct RecentlyViewedView: View {
                 RecipeDetailView(recipeId: card.id)
             } label: {
                 RecipeCardRow(card: card)
+            }
+        }
+        .overlay {
+            if cards.isEmpty {
+                ContentUnavailableView("Nothing Viewed Yet", systemImage: "clock", description: Text("Recipes you open show up here."))
             }
         }
         .navigationTitle("Recently Viewed")

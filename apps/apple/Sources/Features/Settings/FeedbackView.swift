@@ -1,0 +1,236 @@
+import CookYourBooksSync
+import Foundation
+import SwiftUI
+
+/// Send feedback / bug reports and review your own reports — native port of
+/// `FeedbackDialog` + `FeedbackReportList`. The durable row is written via the
+/// `feedback_submit` RPC with device + sync diagnostics attached as `payload`.
+struct FeedbackView: View {
+    @Environment(AppModel.self) private var model
+
+    @State private var kind: FeedbackKind = .bug
+    @State private var title = ""
+    @State private var message = ""
+    @State private var includeDiagnostics = true
+    @State private var showDiagnostics = false
+    @State private var submitting = false
+    @State private var error: String?
+    @State private var notice: String?
+
+    @State private var reports: [FeedbackReport] = []
+    @State private var loadingReports = false
+
+    private var isOffline: Bool { model.session?.accessToken.isEmpty != false }
+
+    private var canSubmit: Bool {
+        !submitting && !isOffline
+            && !(title + message).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        Form {
+            if isOffline {
+                Section {
+                    SettingsMessage(text: "Sign in to send feedback — reports are tied to your account so we can follow up.", kind: .info)
+                }
+            }
+
+            Section {
+                Picker("Type", selection: $kind) {
+                    ForEach(FeedbackKind.allCases) { k in Text(k.label).tag(k) }
+                }
+                .pickerStyle(.segmented)
+                TextField(kind == .bug ? "What went wrong?" : "What would you like?", text: $title)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(kind == .bug ? "Steps to reproduce, what you expected, what happened" : "Details")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $message)
+                        .frame(minHeight: 140)
+                }
+            } header: {
+                Text("New report")
+            }
+
+            Section {
+                Toggle("Attach diagnostics", isOn: $includeDiagnostics)
+                if includeDiagnostics {
+                    DisclosureGroup("What's included", isExpanded: $showDiagnostics) {
+                        Text(diagnosticsPreview)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("Diagnostics include the app version, OS, sync status and the last sync summary. No recipe content is sent.")
+            }
+
+            if let error { Section { SettingsMessage(text: error) } }
+            if let notice { Section { SettingsMessage(text: notice, kind: .success) } }
+
+            Section {
+                Button {
+                    Task { await submit() }
+                } label: {
+                    HStack {
+                        Spacer()
+                        if submitting { ProgressView().controlSize(.small) }
+                        Text(submitting ? "Sending…" : "Send Report")
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+            }
+
+            if !isOffline {
+                Section {
+                    if loadingReports && reports.isEmpty {
+                        ProgressView()
+                    } else if reports.isEmpty {
+                        Text("You haven't sent any reports yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(reports) { report in
+                        reportRow(report)
+                    }
+                } header: {
+                    Text("Your reports")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Send Feedback")
+        .settingsInlineTitle()
+        .task { await loadReports() }
+        .refreshable { await loadReports() }
+    }
+
+    private func reportRow(_ report: FeedbackReport) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Image(systemName: report.kind == .bug ? "ladybug" : "lightbulb")
+                    .foregroundStyle(.secondary)
+                Text(report.body.split(separator: "\n").first.map(String.init) ?? report.body)
+                    .lineLimit(2)
+                Spacer()
+                statusBadge(report.status)
+            }
+            Text("\(report.kind.label) · \(SettingsFormat.timestamp(report.createdAt))")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func statusBadge(_ status: FeedbackStatus) -> some View {
+        let label: String
+        let color: Color
+        switch status {
+        case .new:
+            label = "New"
+            color = .blue
+        case .triaged:
+            label = "Triaged"
+            color = .orange
+        case .closed:
+            label = "Closed"
+            color = .green
+        }
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    // MARK: - Diagnostics
+
+    private var diagnostics: JSONValue {
+        var device: [String: JSONValue] = [
+            "release": .string(AppBuildInfo.release),
+            "platform": .string(AppBuildInfo.platform),
+            "os": .string(ProcessInfo.processInfo.operatingSystemVersionString),
+            "language": .string(Locale.current.identifier),
+            "timeZone": .string(TimeZone.current.identifier),
+            "localTime": .string(supabaseTimestampString(Date())),
+        ]
+        #if os(iOS)
+        device["idiom"] = "ios"
+        #elseif os(macOS)
+        device["idiom"] = "macos"
+        #endif
+        var sync: [String: JSONValue] = [
+            "pendingOutbox": .number(Double(model.pendingOutboxCount)),
+            "isSyncing": .bool(model.isSyncing),
+            "householdClaim": model.session?.householdId.map(JSONValue.string) ?? .null,
+            "lastError": model.lastSyncError.map(JSONValue.string) ?? .null,
+        ]
+        if let r = model.lastSyncReport {
+            sync["lastReport"] = .object([
+                "usedSnapshot": .bool(r.usedSnapshot),
+                "collectionsPulled": .number(Double(r.collectionsPulled)),
+                "recipesPulled": .number(Double(r.recipesPulled)),
+                "bodiesPulled": .number(Double(r.bodiesPulled)),
+                "auxiliaryRowsPulled": .number(Double(r.auxiliaryRowsPulled)),
+                "rowsRemoved": .number(Double(r.rowsRemoved)),
+                "outboxPushed": .number(Double(r.outboxPushed)),
+                "bytesPulled": .number(Double(r.bytesPulled)),
+                "durationMs": .number(r.durationMs.rounded()),
+                "pushError": r.pushError.map(JSONValue.string) ?? .null,
+                "warnings": .array(r.warnings.prefix(20).map(JSONValue.string)),
+            ])
+        }
+        return .object([
+            "device": .object(device),
+            "sync": .object(sync),
+            "breadcrumbs": .array([]),
+            "syncLog": .array([]),
+            "consoleTail": .array([]),
+        ])
+    }
+
+    private var diagnosticsPreview: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(diagnostics), let s = String(data: data, encoding: .utf8) else { return "" }
+        return s
+    }
+
+    // MARK: - Actions
+
+    private func submit() async {
+        submitting = true
+        error = nil
+        notice = nil
+        defer { submitting = false }
+        do {
+            try await model.supabaseClient.submitFeedback(
+                category: kind,
+                title: title,
+                description: message,
+                diagnostics: includeDiagnostics ? diagnostics : nil,
+                release: AppBuildInfo.release,
+                platform: AppBuildInfo.platform,
+                route: "settings/feedback"
+            )
+            title = ""
+            message = ""
+            notice = "Thanks! Your report was sent."
+            await loadReports()
+        } catch {
+            self.error = supabaseUserMessage(error)
+        }
+    }
+
+    private func loadReports() async {
+        guard !isOffline else { return }
+        loadingReports = true
+        defer { loadingReports = false }
+        do {
+            reports = try await model.supabaseClient.listMyFeedbackReports()
+        } catch {
+            // The list is secondary; surface the error without blocking submit.
+            self.error = supabaseUserMessage(error)
+        }
+    }
+}

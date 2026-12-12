@@ -1,20 +1,22 @@
 name: Mobile
 
 on:
-  # Push to main: fire on every change. The iOS app embeds apps/web/dist,
-  # so any web change is effectively a mobile change — users on
-  # TestFlight don't see new web code until a new IPA ships. Cheaper to
-  # auto-ship than to remember to dispatch manually.
+  # Push to main: ship the native Swift app (apps/apple) to TestFlight.
+  # The native app doesn't embed apps/web anymore, so web-only pushes no
+  # longer need a new IPA — only native app / data-layer changes ship.
   push:
     branches: [main]
-  # PRs: only fire the smoke build when the native wrapper or its
-  # immediate web bridge changes. Web-only PRs are covered by ci.yml.
+    paths:
+      - 'apps/apple/**'
+      - 'Packages/CookYourBooksKit/**'
+      - '.github/workflows/mobile.yml'
+  # PRs: unsigned iOS Simulator build of the native app as a sanity check
+  # (plus the legacy Capacitor sync check when its wrapper changes).
   pull_request:
     paths:
+      - 'apps/apple/**'
+      - 'Packages/CookYourBooksKit/**'
       - 'apps/mobile/**'
-      - 'apps/web/src/import/camera.ts'
-      - 'apps/web/src/share/share.ts'
-      - 'apps/web/src/pages/CookModePage.tsx'
       - '.github/workflows/mobile.yml'
   workflow_dispatch:
     inputs:
@@ -23,7 +25,7 @@ on:
         required: true
         default: sync
         type: choice
-        options: [sync, ios, ios-release, ios-screenshots, android]
+        options: [sync, ios, ios-beta, ios-release, ios-screenshots, android]
       upload_screenshots:
         description: 'ios-screenshots only: also upload to App Store Connect'
         required: false
@@ -78,47 +80,45 @@ jobs:
         run: pnpm --filter @cookyourbooks/mobile exec cap sync
 
   ios:
-    name: Build iOS (signed, ship to TestFlight on push to main)
-    # Runs on:
-    #   - PRs touching mobile code  → unsigned simulator build (sanity check)
-    #   - push to main              → fastlane beta (auto-ship to TestFlight)
-    #   - workflow_dispatch=ios     → same as PR (unsigned simulator)
+    name: Native iOS app (apps/apple) — simulator check / TestFlight / App Store
+    # Builds the native Swift app in apps/apple (XcodeGen + fastlane). The
+    # legacy Capacitor project in apps/mobile/ios no longer ships.
+    #   - PRs touching apps/apple / CookYourBooksKit → unsigned simulator build
+    #   - push to main                → fastlane beta (auto-ship to TestFlight)
+    #   - workflow_dispatch=ios       → same as PR (unsigned simulator)
+    #   - workflow_dispatch=ios-beta  → fastlane beta (manual TestFlight ship)
     #   - workflow_dispatch=ios-release → fastlane release (App Store submit)
     if: |
       github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'ios-release'))
+      (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'ios-beta' || inputs.platform == 'ios-release'))
     runs-on: [self-hosted, macOS, X64, cyb-mac]
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       LANG: en_US.UTF-8
+      # True for the two signed paths (TestFlight on push to main, App Store
+      # on dispatch=ios-release); false for the unsigned simulator check.
+      SHIP: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios-beta' || inputs.platform == 'ios-release')) }}
       # Fastlane secrets — see .github/RUNNERS.md for how these are stored.
-      # Pod/fastlane steps below prefix commands with `env -u GEM_PATH -u
-      # GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME -u IRBRC -u rvm_path` to
-      # strip RVM pollution that breaks brew-installed cocoapods/fastlane.
-      # We can't blank these at the job level (empty string ≠ unset; an
-      # empty GEM_PATH stops Ruby from finding minitest under cocoapods).
+      # Bundler/fastlane steps below prefix commands with `env -u GEM_PATH
+      # -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME -u IRBRC -u rvm_path` to
+      # strip RVM pollution that breaks brew-installed Ruby/fastlane. We
+      # can't blank these at the job level (empty string ≠ unset).
       MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
       # Sentry dSYM upload. Org + project slugs aren't sensitive — only
-      # the auth token is. Org is `cyb`, the iOS/Capacitor project is
-      # `cyb-capacitor` (these match the Fastfile defaults; set here
+      # the auth token is (these match the Fastfile defaults; set here
       # explicitly so the env is self-documenting).
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: cyb
       SENTRY_PROJECT_MOBILE: cyb-capacitor
-      # The web build feeding `cap sync` ships inside the IPA, and its JS
-      # errors report to the Capacitor project — so its source maps must
-      # upload there too, not to the web project. @sentry/vite-plugin
-      # reads SENTRY_PROJECT; point it at the Capacitor project for this
-      # build. (Native dSYMs use SENTRY_PROJECT_MOBILE above — same slug.)
-      SENTRY_PROJECT: cyb-capacitor
-      # Tag both the uploaded maps and the runtime JS events with the
-      # commit SHA so they line up by release as well as by Debug ID.
-      VITE_SENTRY_RELEASE: ${{ github.sha }}
       CYB_ASC_KEY_ID: ${{ secrets.CYB_ASC_KEY_ID }}
       CYB_ASC_ISSUER_ID: ${{ secrets.CYB_ASC_ISSUER_ID }}
-      VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-      VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+      # Hosted Supabase project the shipped app talks to. `fastlane
+      # generate_project` writes these verbatim into the generated
+      # Info.plist with PlistBuddy; `beta`/`release` refuse to run if
+      # they're missing or point at localhost.
+      SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
       # Login password for the cyb-mac runner user. The launchd-spawned
       # actions runner can't read this from the local keychain (different
       # security domain than the user's GUI session), so we surface it as
@@ -146,7 +146,7 @@ jobs:
         run: |
           set +e
           find ~/Library/Developer/Xcode/DerivedData -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +
-          find /Users/jon/actions-runner/_work/CookYourBooks/CookYourBooks/apps/mobile/ios/build -mindepth 1 -mtime +2 -exec rm -rf {} + 2>/dev/null
+          find "$GITHUB_WORKSPACE/apps/apple/build" -mindepth 1 -mtime +2 -exec rm -rf {} + 2>/dev/null
           # Shut down any simulators left booted by a previous job /
           # local dev session. A booted sim keeps its mediaanalysisd
           # alive, which on a busy day pegs 5-6 cores indexing the sim's
@@ -157,30 +157,21 @@ jobs:
           # LaunchAgent at scripts/runner/app.cookyourbooks.unlock-keychain.plist
           # should keep it unlocked across reboots; this surfaces a clear
           # error if it isn't (instead of an opaque codesign failure later).
-          if ! security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | grep -q 'Apple Distribution'; then
+          if [ "$SHIP" = "true" ] && ! security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | grep -q 'Apple Distribution'; then
             echo "::warning::Apple Distribution identity not visible in login keychain. Run scripts/runner/install-launch-agents.sh."
           fi
           df -h / | tail -1
           true
 
-      # The runner Mac has nvm under /usr/local/opt/nvm (Homebrew). pnpm
-      # comes from corepack which is bundled with Node 20.
-      - name: Activate Node 20 + pnpm
+      - name: Ensure XcodeGen is installed
         run: |
-          export NVM_DIR="/usr/local/opt/nvm"
-          . "$NVM_DIR/nvm.sh"
-          nvm use 20 --delete-prefix >/dev/null
-          echo "$(dirname "$(which node)")" >> "$GITHUB_PATH"
-
-      - name: Write .env.local with Supabase config
-        # Mobile builds bake the hosted Supabase creds into the bundle.
-        run: |
-          cat > apps/web/.env.local <<EOF
-          VITE_SUPABASE_URL=${VITE_SUPABASE_URL}
-          VITE_SUPABASE_ANON_KEY=${VITE_SUPABASE_ANON_KEY}
-          EOF
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Decode App Store Connect API key (.p8)
+        if: env.SHIP == 'true'
         # The .p8 PEM file can't be stored directly as a secret (newlines
         # get mangled). Store the base64-encoded contents in
         # CYB_ASC_KEY_P8_BASE64 and decode at job start.
@@ -190,15 +181,13 @@ jobs:
             > "$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8"
           echo "CYB_ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
 
-      - name: Install deps
-        run: pnpm install --frozen-lockfile
-
-      - name: Install fastlane plugins (via bundler)
+      - name: Install fastlane + plugins (via bundler)
+        if: env.SHIP == 'true'
         # Brew-installed fastlane doesn't carry plugin gems on its path,
         # so we vendor them per-job via Gemfile + Gemfile.lock. Bundler
         # itself ships with brew Ruby — system Ruby 2.6 is too old for
         # modern fastlane (>=2.7).
-        working-directory: apps/mobile/ios
+        working-directory: apps/apple
         run: |
           env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
               -u IRBRC -u rvm_path \
@@ -209,35 +198,24 @@ jobs:
             PATH="/usr/local/opt/ruby/bin:$PATH" \
             bundle install --jobs 4
 
-      - name: Build web + cap sync
-        # `cap sync` runs `pod install` against the committed ios/ project.
-        # `env -u` strips RVM vars so brew's pod doesn't follow them into
-        # an RVM ruby that doesn't have the right gems installed.
-        run: |
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            pnpm --filter @cookyourbooks/mobile sync
-
-      - name: Regenerate icons + splashes
-        run: pnpm --filter @cookyourbooks/mobile assets || true
-
-      - name: PR / dispatch=ios — unsigned simulator build (sanity)
-        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios')
-        working-directory: apps/mobile/ios/App
-        # Smoke-only Debug archive. Real release archives go through
+      - name: PR / dispatch=ios — unsigned iOS Simulator build (sanity)
+        if: env.SHIP != 'true'
+        working-directory: apps/apple
+        # Smoke-only Debug build. Real release archives go through
         # `fastlane beta` below on push to main.
         run: |
+          xcodegen generate
           xcodebuild \
-            -workspace App.xcworkspace \
-            -scheme App \
+            -project CookYourBooks.xcodeproj \
+            -scheme CookYourBooks \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath ./ci-build \
+            -derivedDataPath ./ci-build-ios \
             build
 
       - name: Unlock keychain + apply codesign partition list
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: env.SHIP == 'true'
         # The launchd-spawned actions runner inherits a security domain
         # where the login keychain may be locked. Unlock it explicitly
         # and re-apply the partition list so codesign can use the
@@ -255,9 +233,9 @@ jobs:
             ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
           security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | head -3
 
-      - name: Push to main — fastlane beta (TestFlight)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: apps/mobile/ios
+      - name: Push to main / dispatch=ios-beta — fastlane beta (TestFlight)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-beta')
+        working-directory: apps/apple
         run: |
           env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
               -u IRBRC -u rvm_path \
@@ -266,7 +244,7 @@ jobs:
 
       - name: Dispatch=ios-release — fastlane release (App Store submit)
         if: github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-release'
-        working-directory: apps/mobile/ios
+        working-directory: apps/apple
         run: |
           env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
               -u IRBRC -u rvm_path \

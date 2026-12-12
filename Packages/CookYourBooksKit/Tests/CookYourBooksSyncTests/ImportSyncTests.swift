@@ -1,0 +1,509 @@
+import CookYourBooksDomain
+import CookYourBooksSync
+import Foundation
+import Testing
+
+// Wire-contract tests for `SupabaseClient+Import.swift`: request paths, headers,
+// and payloads must match the web client (`apps/web/src/import/*`) and the
+// Edge Functions byte-for-byte in their keys.
+
+private actor ImportTransport: HTTPTransport {
+    private let route: @Sendable (HTTPRequest) -> HTTPResponse
+    private(set) var requests: [HTTPRequest] = []
+
+    init(route: @escaping @Sendable (HTTPRequest) -> HTTPResponse) {
+        self.route = route
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        return route(request)
+    }
+}
+
+private func ok(_ obj: Any, status: Int = 200) -> HTTPResponse {
+    HTTPResponse(statusCode: status, body: (try? JSONSerialization.data(withJSONObject: obj, options: [.fragmentsAllowed])) ?? Data())
+}
+
+private func client(_ transport: ImportTransport) -> SupabaseClient {
+    SupabaseClient(
+        config: SupabaseConfig(url: URL(string: "https://example.supabase.co")!, anonKey: "anon"),
+        transport: transport,
+        session: AuthSession(
+            accessToken: "header.eyJzdWIiOiJ1c2VyLTQyIn0.sig",
+            refreshToken: "r",
+            expiresAt: Date().addingTimeInterval(3600),
+            userId: "user-42"
+        )
+    )
+}
+
+private func body(_ req: HTTPRequest) -> Any? {
+    req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+}
+
+private func sampleDraft() -> [String: Any] { [
+    "title": "Garlic Bread",
+    "servings": ["amount": 4, "description": "slices"],
+    "ingredients": [
+        ["id": "i1", "type": "MEASURED", "name": "butter", "quantity": ["type": "EXACT", "amount": 2, "unit": "tablespoon"]],
+        ["id": "i2", "type": "VAGUE", "name": "salt", "description": "to taste"],
+    ],
+    "instructions": [
+        ["id": "s1", "stepNumber": 1, "text": "Melt the butter.", "ingredientRefs": [["ingredientId": "i1"]]],
+        "Toast the bread.",
+    ],
+    "leftover": ["(serve warm)"],
+    "complete": true,
+    "pageNumbers": [1, 12],
+] }
+
+@Suite("Import & scanning sync")
+struct ImportSyncTests {
+    // MARK: Upload + batch creation + kick
+
+    @Test("uploadImportBatch uploads pages+thumbs, upserts batch & items, then kicks ocr_kick")
+    func uploadBatchWirePaths() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 200, body: Data("null".utf8)) }
+        let sb = client(transport)
+        let counter = IdCounter()
+        let pages = [
+            ImportPageUpload(fullJpeg: Data([1]), thumbJpeg: Data([2])),
+            ImportPageUpload(fullJpeg: Data([3]), thumbJpeg: Data([4]), joinsPrevious: true),
+            ImportPageUpload(fullJpeg: Data([5]), thumbJpeg: Data([6]), kind: .toc),
+        ]
+        let input = ImportBatchUploadInput(
+            ownerId: "user-42",
+            name: "Salt Fat Acid Heat",
+            targetCollectionId: "col-1",
+            config: OcrBatchConfig(provider: "gemini", model: "gemini-2.5-flash", prompt: "  ", fallbackProvider: "openai-compatible", fallbackModel: "gpt-4o", fallbackEndpoint: "openrouter"),
+            pages: pages
+        )
+        let result = try await sb.uploadImportBatch(input, batchId: "batch-1", makeId: { counter.next() })
+        #expect(result.batchId == "batch-1")
+        // Page 2 joined page 1 → only 2 leader items.
+        #expect(result.itemIds == ["p0", "p2"])
+        #expect(result.kickError == nil)
+
+        let reqs = await transport.requests
+        let uploads = reqs.filter { $0.url.path.contains("/storage/v1/object/imports/") }
+        #expect(uploads.count == 6)
+        let uploadPaths = Set(uploads.map(\.url.path))
+        #expect(uploadPaths.contains("/storage/v1/object/imports/user-42/batch-1/pages/p1.jpg"))
+        #expect(uploadPaths.contains("/storage/v1/object/imports/user-42/batch-1/thumbs/p2.jpg"))
+        for u in uploads {
+            #expect(u.method == "POST")
+            #expect(u.headers["Content-Type"] == "image/jpeg")
+            #expect(u.headers["x-upsert"] == "true")
+            #expect(u.headers["Authorization"]?.hasPrefix("Bearer ") == true)
+            #expect(u.headers["apikey"] == "anon")
+        }
+
+        let batchReq = try #require(reqs.first { $0.url.path == "/rest/v1/import_batches" })
+        #expect(batchReq.method == "POST")
+        #expect(batchReq.url.query == "on_conflict=id")
+        #expect(batchReq.headers["Prefer"]?.contains("resolution=merge-duplicates") == true)
+        let batch = try #require(body(batchReq) as? [String: Any])
+        #expect(batch["id"] as? String == "batch-1")
+        #expect(batch["owner_id"] as? String == "user-42")
+        #expect(batch["source_kind"] as? String == "IMAGES")
+        #expect(batch["batch_kind"] as? String == "STANDARD")
+        #expect(batch["default_provider"] as? String == "gemini")
+        #expect(batch["default_model"] as? String == "gemini-2.5-flash")
+        #expect(batch["default_prompt"] is NSNull) // whitespace prompt → null (worker uses RECIPE_PROMPT)
+        #expect(batch["fallback_endpoint"] as? String == "openrouter")
+        #expect(batch["recitation_policy"] as? String == "ASK")
+        #expect(batch["status"] as? String == "OPEN")
+        #expect(batch["target_collection_id"] as? String == "col-1")
+
+        let itemsReq = try #require(reqs.first { $0.url.path == "/rest/v1/import_items" })
+        let items = try #require(body(itemsReq) as? [[String: Any]])
+        #expect(items.count == 2)
+        #expect(items[0]["id"] as? String == "p0")
+        #expect(items[0]["page_index"] as? Int == 0)
+        #expect(items[0]["status"] as? String == "PENDING")
+        #expect(items[0]["storage_path"] as? String == "user-42/batch-1/pages/p0.jpg")
+        #expect(items[0]["thumb_path"] as? String == "user-42/batch-1/thumbs/p0.jpg")
+        #expect(items[0]["extra_storage_paths"] as? [String] == ["user-42/batch-1/pages/p1.jpg"])
+        #expect(items[0]["assigned_collection_id"] as? String == "col-1")
+        #expect(items[1]["kind"] as? String == "TOC")
+        #expect(items[1]["is_toc"] as? Bool == true)
+        #expect(items[1]["page_index"] as? Int == 1)
+
+        // Ordering: storage → batch → items → kick.
+        let kickIdx = try #require(reqs.lastIndex { $0.url.path == "/rest/v1/rpc/ocr_kick" })
+        let itemsIdx = try #require(reqs.firstIndex { $0.url.path == "/rest/v1/import_items" })
+        let batchIdx = try #require(reqs.firstIndex { $0.url.path == "/rest/v1/import_batches" })
+        let lastUpload = try #require(reqs.lastIndex { $0.url.path.contains("/storage/v1/object/") })
+        #expect(lastUpload < batchIdx && batchIdx < itemsIdx && itemsIdx < kickIdx)
+        #expect(body(reqs[kickIdx]) as? [String: String] == ["p_batch_id": "batch-1"])
+    }
+
+    @Test("A missing OCR worker surfaces as kickError without failing the upload")
+    func kickNotConfigured() async throws {
+        let transport = ImportTransport { req in
+            if req.url.path == "/rest/v1/rpc/ocr_kick" {
+                return ok(["code": "P0001", "message": "OCR_WORKER_NOT_CONFIGURED: set import_worker_config"], status: 400)
+            }
+            return HTTPResponse(statusCode: 201)
+        }
+        let input = ImportBatchUploadInput(
+            ownerId: "u", name: "b", targetCollectionId: nil, config: OcrBatchConfig(),
+            pages: [ImportPageUpload(fullJpeg: Data([1]), thumbJpeg: Data([2]))]
+        )
+        let result = try await client(transport).uploadImportBatch(input)
+        #expect(result.kickError?.contains("OCR worker") == true)
+
+        await #expect(throws: ImportFunctionError.self) {
+            try await client(transport).kickOcr(batchId: "b")
+        }
+    }
+
+    @Test("Page planner folds continuations and never lets page 0 join")
+    func pagePlanner() {
+        let p = { (j: Bool) in ImportPageUpload(fullJpeg: Data(), thumbJpeg: Data(), joinsPrevious: j) }
+        let plan = ImportPagePlanner.plan([p(true), p(true), p(false), p(true), p(false)])
+        #expect(plan.map(\.leaderIndex) == [0, 2, 4])
+        #expect(plan.map(\.extraIndices) == [[1], [3], []])
+        #expect(plan.map(\.pageIndex) == [0, 1, 2])
+    }
+
+    // MARK: Edge functions
+
+    @Test("video-import request + response decoding")
+    func videoImport() async throws {
+        let transport = ImportTransport { _ in
+            ok(["platform": "youtube", "platformTitle": "YouTube", "sourceUrl": "https://youtu.be/x", "drafts": [sampleDraft()]])
+        }
+        let result = try await client(transport).importFromLink(url: "  https://youtu.be/x ")
+        let req = try #require(await transport.requests.first)
+        #expect(req.method == "POST")
+        #expect(req.url.path == "/functions/v1/video-import")
+        #expect(body(req) as? [String: String] == ["url": "https://youtu.be/x"])
+        #expect(result.platformKind == .youtube)
+        #expect(result.platformTitle == "YouTube")
+        #expect(result.sourceUrl == "https://youtu.be/x")
+        let draft = try #require(result.drafts.first)
+        #expect(draft.title == "Garlic Bread")
+        #expect(draft.servings?.amount == 4)
+        #expect(draft.ingredients.count == 2)
+        #expect(draft.ingredients[0].isMeasured)
+        #expect(draft.ingredients[1].description == "to taste")
+        #expect(draft.instructions.map(\.text) == ["Melt the butter.", "Toast the bread."])
+        #expect(draft.instructions[0].ingredientRefs.first?.ingredientId == "i1")
+        #expect(draft.instructions[1].stepNumber == 2)
+        #expect(draft.leftover == ["(serve warm)"])
+        #expect(draft.complete == true)
+        #expect(draft.pageNumbers == [1, 12])
+    }
+
+    @Test("video-import caption retry and typed NEEDS_CAPTION error")
+    func videoImportErrors() async throws {
+        let transport = ImportTransport { req in
+            let b = body(req) as? [String: Any]
+            if b?["caption"] == nil {
+                return ok(["error": "Paste the caption", "code": "NEEDS_CAPTION", "platform": "instagram"], status: 422)
+            }
+            return ok(["platform": "instagram", "platformTitle": "Instagram", "sourceUrl": "https://instagram.com/p/1", "drafts": [sampleDraft()]])
+        }
+        let sb = client(transport)
+        do {
+            _ = try await sb.importFromLink(url: "https://instagram.com/p/1")
+            Issue.record("expected NEEDS_CAPTION")
+        } catch let err as ImportFunctionError {
+            #expect(err.code == "NEEDS_CAPTION")
+            #expect(err.platform == "instagram")
+            #expect(err.statusCode == 422)
+        }
+        let retried = try await sb.importFromLink(url: "https://instagram.com/p/1", caption: "2 eggs\nwhisk")
+        #expect(retried.drafts.count == 1)
+        let last = try #require(await transport.requests.last)
+        #expect((body(last) as? [String: Any])?["caption"] as? String == "2 eggs\nwhisk")
+    }
+
+    @Test("pdf-import request + response decoding")
+    func pdfImport() async throws {
+        let transport = ImportTransport { _ in
+            var draftNoTitle = sampleDraft()
+            draftNoTitle["title"] = nil
+            return ok(["sourceUrl": "https://food.example/recipe", "platformTitle": "food.example", "drafts": [draftNoTitle]])
+        }
+        let result = try await client(transport).importFromPdf(
+            pagesBase64: ["AAA", "BBB"], sourceUrl: "https://food.example/recipe", filename: "Lemon Tart.pdf"
+        )
+        let req = try #require(await transport.requests.first)
+        #expect(req.url.path == "/functions/v1/pdf-import")
+        let b = try #require(body(req) as? [String: Any])
+        #expect(b["pages"] as? [String] == ["AAA", "BBB"])
+        #expect(b["sourceUrl"] as? String == "https://food.example/recipe")
+        #expect(b["mimeType"] as? String == "image/jpeg")
+        #expect(b["filename"] == nil)
+        #expect(result.platformTitle == "food.example")
+        #expect(result.sourceUrl == "https://food.example/recipe")
+        #expect(result.drafts.first?.title == "Lemon Tart") // filename fallback
+    }
+
+    @Test("pdf-import null sourceUrl and EXTRACTION_FAILED")
+    func pdfImportErrors() async throws {
+        let transport = ImportTransport { _ in ok(["error": "No recipe found in that PDF.", "code": "EXTRACTION_FAILED", "sourceUrl": NSNull()], status: 422) }
+        await #expect(throws: ImportFunctionError(code: "EXTRACTION_FAILED", message: "No recipe found in that PDF.", statusCode: 422)) {
+            _ = try await client(transport).importFromPdf(pagesBase64: ["AAA"])
+        }
+        let req = try #require(await transport.requests.first)
+        #expect((body(req) as? [String: Any])?["sourceUrl"] is NSNull)
+    }
+
+    @Test("isbn-scan normalizes and maps NO_ISBN_FOUND to nil")
+    func isbnScan() async throws {
+        let found = ImportTransport { _ in ok(["isbn": "978-0-14-312779-6"]) }
+        let r = try await client(found).scanIsbn(imageBase64: "IMG")
+        #expect(r.isbn == "9780143127796")
+        let req = try #require(await found.requests.first)
+        #expect(req.url.path == "/functions/v1/isbn-scan")
+        #expect(body(req) as? [String: String] == ["imageBase64": "IMG", "mimeType": "image/jpeg"])
+
+        let none = ImportTransport { _ in ok(["error": "No ISBN found in the image.", "code": "NO_ISBN_FOUND"], status: 422) }
+        #expect(try await client(none).scanIsbn(imageBase64: "IMG").isbn == nil)
+
+        let noKey = ImportTransport { _ in ok(["error": "no key", "code": "NO_GEMINI_KEY"], status: 400) }
+        await #expect(throws: ImportFunctionError.self) { _ = try await client(noKey).scanIsbn(imageBase64: "IMG") }
+    }
+
+    // MARK: Retry / Re-OCR
+
+    @Test("Re-OCR with a saved model: set fallback, reset with p_use_fallback, kick")
+    func retryWithSavedModel() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        let model = SavedOcrModel(id: "m1", provider: "openai-compatible", endpoint: "openrouter", model: "anthropic/claude", label: nil)
+        try await client(transport).retryImportItem(itemId: "item-1", batchId: "batch-1", with: model)
+        let reqs = await transport.requests
+        #expect(reqs.map(\.url.path) == [
+            "/rest/v1/rpc/import_set_batch_fallback",
+            "/rest/v1/rpc/import_reset_item",
+            "/rest/v1/rpc/ocr_kick",
+        ])
+        let fb = try #require(body(reqs[0]) as? [String: String])
+        #expect(fb == ["p_batch_id": "batch-1", "p_provider": "openai-compatible", "p_model": "anthropic/claude", "p_endpoint": "openrouter"])
+        let reset = try #require(body(reqs[1]) as? [String: Any])
+        #expect(reset["p_item_id"] as? String == "item-1")
+        #expect(reset["p_use_fallback"] as? Bool == true)
+        #expect(reset["p_provider"] == nil)
+    }
+
+    @Test("Reset with config re-snapshots OCR settings; retry RPCs return counts")
+    func resetAndBulkRetry() async throws {
+        let transport = ImportTransport { req in
+            req.url.path.hasSuffix("import_retry_recitation_failures") || req.url.path.hasSuffix("import_retry_failures")
+                ? HTTPResponse(statusCode: 200, body: Data("3".utf8))
+                : HTTPResponse(statusCode: 204)
+        }
+        let sb = client(transport)
+        let cfg = OcrBatchConfig(provider: "gemini", model: "gemini-2.5-pro", prompt: "P", keyOwnerId: "hh-owner")
+        try await sb.resetImportItem(itemId: "i", config: cfg)
+        let n = try await sb.retryRecitationFailures(
+            batchId: "b", override: SavedOcrModel(id: "m", provider: "gemini", model: "gemini-2.5-flash")
+        )
+        #expect(n == 3)
+        #expect(try await sb.retryFailures(batchId: "b") == 3)
+
+        let reqs = await transport.requests
+        let reset = try #require(body(reqs[0]) as? [String: Any])
+        #expect(reset["p_provider"] as? String == "gemini")
+        #expect(reset["p_model"] as? String == "gemini-2.5-pro")
+        #expect(reset["p_prompt"] as? String == "P")
+        #expect(reset["p_key_owner_id"] as? String == "hh-owner")
+        #expect(reset["p_use_fallback"] == nil)
+        let rec = try #require(reqs.first { $0.url.path.hasSuffix("import_retry_recitation_failures") })
+        #expect(body(rec) as? [String: String] == [
+            "p_batch_id": "b", "p_fallback_provider": "gemini", "p_fallback_model": "gemini-2.5-flash", "p_fallback_endpoint": "default",
+        ])
+    }
+
+    // MARK: Row decoding
+
+    @Test("ImportItem decodes statuses including RECITATION refusals")
+    func itemDecoding() throws {
+        let rows: [[String: Any]] = [
+            ["id": "a", "batch_id": "b", "status": "OCR_DONE", "parsed_drafts_json": [sampleDraft()], "created_recipe_ids": [], "extra_storage_paths": ["x"], "cost_usd_micros": 1200],
+            ["id": "c", "batch_id": "b", "status": "NEEDS_FALLBACK", "needs_fallback": true, "parsed_drafts_json": NSNull()],
+            ["id": "d", "batch_id": "b", "status": "OCR_FAILED", "last_error": "RECITATION: model refused (finishReason=RECITATION)"],
+            ["id": "e", "batch_id": "b", "status": "OCR_FAILED", "last_error": "RATE_LIMIT: 429"],
+            ["id": "f", "batch_id": "b", "status": "SOMETHING_NEW"],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: rows)
+        let items = try JSONDecoder().decode([ImportItem].self, from: data)
+        #expect(items.map(\.status) == [.ocrDone, .needsFallback, .ocrFailed, .ocrFailed, .pending])
+        #expect(items[0].isReadyForReview)
+        #expect(items[0].parsedDrafts.first?.title == "Garlic Bread")
+        #expect(items[0].pageCount == 2)
+        #expect(items[0].costUsdMicros == 1200)
+        #expect(items[1].isRecitationRefusal)
+        #expect(items[1].parsedDrafts.isEmpty)
+        #expect(items[2].isRecitationRefusal)
+        #expect(!items[3].isRecitationRefusal)
+        #expect(items.map(\.status.isInFlight) == [false, false, false, false, true])
+
+        let attempts = try JSONDecoder().decode([ImportItemAttempt].self, from: JSONSerialization.data(withJSONObject: [
+            ["id": "t1", "item_id": "d", "attempt_no": 1, "provider": "gemini", "model": "gemini-2.5-flash", "error_kind": "RECITATION", "error_message": "blocked", "latency_ms": 900],
+            ["id": "t2", "item_id": "a", "attempt_no": 1, "provider": "gemini", "model": "m", "error_kind": "OK"],
+        ]))
+        #expect(attempts[0].isRecitation)
+        #expect(!attempts[0].succeeded)
+        #expect(attempts[1].succeeded)
+    }
+
+    @Test("List reads use the right tables, filters, and ordering")
+    func listQueries() async throws {
+        let transport = ImportTransport { req in
+            switch req.url.path {
+            case "/rest/v1/import_batches":
+                return ok([["id": "b1", "owner_id": "u", "name": "Book", "status": "OPEN", "total_items": 3, "created_at": "2026-12-01T00:00:00+00:00"]])
+            case "/rest/v1/user_ocr_models":
+                return ok([["id": "m1", "provider": "gemini", "endpoint": "default", "model": "gemini-2.5-pro", "label": NSNull(), "sort_index": 0]])
+            default:
+                return ok([])
+            }
+        }
+        let sb = client(transport)
+        let batches = try await sb.listImportBatches()
+        #expect(batches.first?.totalItems == 3)
+        #expect(batches.first?.name == "Book")
+        let models = try await sb.listSavedOcrModels()
+        #expect(models.first?.displayName == "gemini-2.5-pro · Google Gemini")
+        _ = try await sb.listImportItems(batchId: "b1")
+        _ = try await sb.listImportItemAttempts(itemIds: ["a", "b"])
+
+        let reqs = await transport.requests
+        #expect(reqs[0].url.query?.contains("order=created_at.desc") == true)
+        #expect(reqs[1].url.query?.contains("order=sort_index.asc,created_at.asc") == true)
+        #expect(reqs[2].url.path == "/rest/v1/import_items")
+        #expect(reqs[2].url.query?.contains("batch_id=eq.b1") == true)
+        #expect(reqs[2].url.query?.contains("order=page_index.asc") == true)
+        #expect(reqs[3].url.path == "/rest/v1/import_item_attempts")
+        #expect(reqs[3].url.query?.contains("item_id=in.(a,b)") == true)
+    }
+
+    @Test("Accepting a draft records created ids, drops it, and marks REVIEWED when empty")
+    func acceptAndDiscard() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        let sb = client(transport)
+        let draft = try #require(ImportDraftDecoder.decodeDraft(sampleDraft()))
+        var second = draft
+        second.title = "Second"
+        let item = ImportItem(id: "i1", batchId: "b", status: .ocrDone, parsedDrafts: [draft, second], createdRecipeIds: ["old"])
+
+        try await sb.markImportItemAccepted(item, acceptedDraftIndices: [0], recipeIds: ["r1"])
+        try await sb.markImportItemAccepted(item, acceptedDraftIndices: [0, 1], recipeIds: ["r1", "r2"])
+        try await sb.discardImportItem(itemId: "i2")
+
+        let reqs = await transport.requests
+        #expect(reqs.allSatisfy { $0.method == "PATCH" && $0.url.path == "/rest/v1/import_items" })
+        let partial = try #require(body(reqs[0]) as? [String: Any])
+        #expect(partial["status"] == nil) // one draft remains → stays OCR_DONE
+        #expect(partial["created_recipe_ids"] as? [String] == ["old", "r1"])
+        #expect((partial["parsed_drafts_json"] as? [[String: Any]])?.first?["title"] as? String == "Second")
+        let full = try #require(body(reqs[1]) as? [String: Any])
+        #expect(full["status"] as? String == "REVIEWED")
+        #expect((full["parsed_drafts_json"] as? [Any])?.isEmpty == true)
+        #expect(reqs[1].url.query == "id=eq.i1")
+        #expect(body(reqs[2]) as? [String: String] == ["status": "DISCARDED"])
+    }
+
+    @Test("Worker-owned statuses are scrubbed from client review pushes")
+    func reviewScrub() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        try await client(transport).updateImportItemReview(itemId: "i", status: .pending)
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test("Delete batch clears storage then deletes the row")
+    func deleteBatch() async throws {
+        let transport = ImportTransport { req in
+            req.url.path.hasSuffix("clear_my_import_storage") ? ok(["u/b/pages/1.jpg", "u/b/thumbs/1.jpg"]) : HTTPResponse(statusCode: 200)
+        }
+        try await client(transport).deleteImportBatch(batchId: "b")
+        let reqs = await transport.requests
+        #expect(reqs.map(\.url.path) == ["/rest/v1/rpc/clear_my_import_storage", "/storage/v1/object/imports", "/rest/v1/import_batches"])
+        #expect((body(reqs[0]) as? [String: String]) == ["p_scope": "batch", "p_id": "b"])
+        #expect(reqs[1].method == "DELETE")
+        #expect((body(reqs[1]) as? [String: [String]])?["prefixes"] == ["u/b/pages/1.jpg", "u/b/thumbs/1.jpg"])
+        #expect(reqs[2].method == "DELETE")
+        #expect(reqs[2].url.query == "id=eq.b")
+    }
+
+    @Test("Effective OCR config: own prefs with key, else household share")
+    func effectiveConfig() async throws {
+        let own = ImportTransport { req in
+            switch req.url.path {
+            case "/rest/v1/user_ocr_prefs": ok([["provider": "gemini", "model": "gemini-2.5-pro", "prompt": "custom"]])
+            case "/rest/v1/user_ocr_keys": ok([["provider": "gemini", "endpoint": "default"]])
+            default: ok([])
+            }
+        }
+        let fb = SavedOcrModel(id: "f", provider: "openai-compatible", endpoint: "groq", model: "llama")
+        let cfg = try #require(try await client(own).getEffectiveOcrConfig(fallback: fb))
+        #expect(cfg.source == .own)
+        #expect(cfg.model == "gemini-2.5-pro")
+        #expect(cfg.fallbackEndpoint == "groq")
+
+        let household = ImportTransport { req in
+            switch req.url.path {
+            case "/rest/v1/household_ocr_config":
+                ok([["ocr_share_enabled": true, "provider": "gemini", "model": "gemini-2.5-flash", "key_owner_id": "owner-9"]])
+            default: ok([])
+            }
+        }
+        let hh = try #require(try await client(household).getEffectiveOcrConfig())
+        #expect(hh.source == .household)
+        #expect(hh.keyOwnerId == "owner-9")
+
+        let none = ImportTransport { _ in ok([]) }
+        #expect(try await client(none).getEffectiveOcrConfig() == nil)
+    }
+
+    // MARK: Pure helpers
+
+    @Test("ISBN normalization, PDF source URL, and Open Library parsing")
+    func helpers() {
+        #expect(ISBN.normalize("0-306-40615-x") == "030640615X")
+        #expect(ISBN.normalize("978 0 306 40615 7") == "9780306406157")
+        #expect(ISBN.normalize("12345") == nil)
+
+        #expect(PdfSourceURLExtractor.firstURL(in: "Printed from https://cook.example/r/1). Page 1") == "https://cook.example/r/1")
+        #expect(PdfSourceURLExtractor.firstURL(in: "see www.food.example/pie,") == "https://www.food.example/pie")
+        let lines = ["12/1/26, 9:00 AM Best Pie", "Ingredients", "1 cup flour", "Bake.", "https://pie.example/best 1/2"]
+        #expect(PdfSourceURLExtractor.findSourceURL(pageLines: lines) == "https://pie.example/best")
+        #expect(PdfSourceURLExtractor.findSourceURL(pageLines: ["no urls here"]) == nil)
+
+        let ol = Data(#"{"ISBN:9780306406157":{"title":"Pie","authors":[{"name":"A"},{"name":"B"}],"publishers":[{"name":"P"}],"publish_date":"May 2011","cover":{"medium":"m.jpg","large":"l.jpg"}}}"#.utf8)
+        let meta = OpenLibrary.parseMetadata(ol, isbn: "9780306406157")
+        #expect(meta == BookMetadata(title: "Pie", author: "A, B", publisher: "P", publicationYear: 2011, coverUrl: "l.jpg"))
+        #expect(OpenLibrary.parseMetadata(Data("{}".utf8), isbn: "1") == nil)
+    }
+
+    @Test("Draft decoder tolerates junk and string-only arrays")
+    func draftDecoderTolerance() {
+        let drafts = ImportDraftDecoder.decodeDrafts([
+            ["title": "Soup", "ingredients": ["2 cups stock", 42], "instructions": ["Simmer."], "servings": 2],
+            "junk",
+            [:] as [String: Any],
+        ] as [Any])
+        #expect(drafts.count == 1)
+        #expect(drafts[0].servings?.amount == 2)
+        #expect(drafts[0].ingredients.first?.name.isEmpty == false)
+        #expect(drafts[0].instructions.first?.text == "Simmer.")
+        #expect(ImportDraftDecoder.decodeDrafts(nil).isEmpty)
+    }
+}
+
+private final class IdCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = "p\(n)"
+        n += 1
+        return id
+    }
+}
