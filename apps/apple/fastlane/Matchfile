@@ -1,0 +1,13 @@
+git_url("git@github.com:jon-bell/cookyourbooks-certs.git")
+git_branch("main")
+storage_mode("git")
+
+# Default to App Store distribution profiles — `fastlane match development`
+# pulls dev profiles instead when working on a new dev machine.
+type("appstore")
+
+# Same certs repo + bundle ids the Capacitor app shipped with, so the native
+# app reuses the existing App Store record and match profiles. The Share
+# Extension ships as its own bundle id and needs its own profile.
+app_identifier(["app.cookyourbooks", "app.cookyourbooks.ShareExtension"])
+username(ENV["FASTLANE_APPLE_ID"]) if ENV["FASTLANE_APPLE_ID"]
