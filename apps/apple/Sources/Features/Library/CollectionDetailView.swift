@@ -227,7 +227,6 @@ struct CollectionDetailView: View {
         }
     }
 
-    @ViewBuilder
     private var recipesSection: some View {
         Section {
             filterChips
@@ -242,8 +241,12 @@ struct CollectionDetailView: View {
 
             ForEach(visibleCards) { card in
                 recipeRow(card)
+                    .moveDisabled(!canReorder)
             }
-            .onMove(perform: canReorder ? move : nil)
+            .onMove { source, destination in
+                guard canReorder else { return }
+                move(from: source, to: destination)
+            }
         } header: {
             Text("Recipes (\(visibleCards.count))")
         }
