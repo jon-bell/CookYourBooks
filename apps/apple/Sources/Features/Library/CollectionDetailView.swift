@@ -112,56 +112,7 @@ struct CollectionDetailView: View {
 
             notesSection
 
-            Section {
-                filterChips
-                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                    .listRowBackground(Color.clear)
-
-                if visibleCards.isEmpty {
-                    Text(cards.isEmpty ? "No recipes in this collection yet." : "No recipes match this filter.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
-                ForEach(visibleCards) { card in
-                    NavigationLink {
-                        RecipeDetailView(recipeId: card.id)
-                    } label: {
-                        RecipeCardRow(card: card)
-                    }
-                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        if !isReadOnly {
-                            Button {
-                                toggleStar(card)
-                            } label: {
-                                Label(card.starred ? "Unstar" : "Star", systemImage: card.starred ? "heart.slash" : "heart")
-                            }
-                            .tint(.pink)
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if !isReadOnly {
-                            Button(role: .destructive) {
-                                recipePendingDelete = card
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            if !moveTargets.isEmpty {
-                                Button {
-                                    movingRecipe = card
-                                } label: {
-                                    Label("Move", systemImage: "folder")
-                                }
-                                .tint(.indigo)
-                            }
-                        }
-                    }
-                    .contextMenu { recipeContextMenu(card) }
-                }
-                .onMove(perform: canReorder ? move : nil)
-            } header: {
-                Text("Recipes (\(visibleCards.count))")
-            }
+            recipesSection
         }
         .navigationTitle(collection?.title ?? "Collection")
         .searchable(text: $filterText, prompt: "Filter recipes")
@@ -274,6 +225,65 @@ struct CollectionDetailView: View {
                 Text("Collection Notes")
             }
         }
+    }
+
+    @ViewBuilder
+    private var recipesSection: some View {
+        Section {
+            filterChips
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+
+            if visibleCards.isEmpty {
+                Text(cards.isEmpty ? "No recipes in this collection yet." : "No recipes match this filter.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(visibleCards) { card in
+                recipeRow(card)
+            }
+            .onMove(perform: canReorder ? move : nil)
+        } header: {
+            Text("Recipes (\(visibleCards.count))")
+        }
+    }
+
+    @ViewBuilder
+    private func recipeRow(_ card: RecipeCard) -> some View {
+        NavigationLink {
+            RecipeDetailView(recipeId: card.id)
+        } label: {
+            RecipeCardRow(card: card)
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if !isReadOnly {
+                Button {
+                    toggleStar(card)
+                } label: {
+                    Label(card.starred ? "Unstar" : "Star", systemImage: card.starred ? "heart.slash" : "heart")
+                }
+                .tint(.pink)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !isReadOnly {
+                Button(role: .destructive) {
+                    recipePendingDelete = card
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                if !moveTargets.isEmpty {
+                    Button {
+                        movingRecipe = card
+                    } label: {
+                        Label("Move", systemImage: "folder")
+                    }
+                    .tint(.indigo)
+                }
+            }
+        }
+        .contextMenu { recipeContextMenu(card) }
     }
 
     private var filterChips: some View {

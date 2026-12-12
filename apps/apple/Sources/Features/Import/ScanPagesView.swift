@@ -514,8 +514,8 @@ final class ImportUploadTracker {
 #if canImport(VisionKit) && os(iOS)
 /// `VNDocumentCameraViewController` wrapper returning one JPEG per scanned page.
 struct ImportDocumentCamera: UIViewControllerRepresentable {
-    let onFinish: @MainActor ([Data]) -> Void
-    let onCancel: @MainActor () -> Void
+    let onFinish: @MainActor @Sendable ([Data]) -> Void
+    let onCancel: @MainActor @Sendable () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish, onCancel: onCancel) }
 
@@ -527,31 +527,35 @@ struct ImportDocumentCamera: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
 
-    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
-        let onFinish: @MainActor ([Data]) -> Void
-        let onCancel: @MainActor () -> Void
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate, @unchecked Sendable {
+        let onFinish: @MainActor @Sendable ([Data]) -> Void
+        let onCancel: @MainActor @Sendable () -> Void
 
-        init(onFinish: @escaping @MainActor ([Data]) -> Void, onCancel: @escaping @MainActor () -> Void) {
+        init(onFinish: @escaping @MainActor @Sendable ([Data]) -> Void, onCancel: @escaping @MainActor @Sendable () -> Void) {
             self.onFinish = onFinish
             self.onCancel = onCancel
         }
 
         nonisolated func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+            var datas: [Data] = []
+            for i in 0..<scan.pageCount {
+                if let d = scan.imageOfPage(at: i).jpegData(compressionQuality: 0.9) { datas.append(d) }
+            }
+            let captured = datas
+            let finish = self.onFinish
             MainActor.assumeIsolated {
-                var datas: [Data] = []
-                for i in 0..<scan.pageCount {
-                    if let d = scan.imageOfPage(at: i).jpegData(compressionQuality: 0.9) { datas.append(d) }
-                }
-                onFinish(datas)
+                finish(captured)
             }
         }
 
         nonisolated func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
-            MainActor.assumeIsolated { onCancel() }
+            let cancel = self.onCancel
+            MainActor.assumeIsolated { cancel() }
         }
 
         nonisolated func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
-            MainActor.assumeIsolated { onCancel() }
+            let cancel = self.onCancel
+            MainActor.assumeIsolated { cancel() }
         }
     }
 }
