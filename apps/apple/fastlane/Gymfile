@@ -1,0 +1,10 @@
+# Defaults for `gym` when run from apps/apple. The `beta` lane passes the
+# full iOS-specific argument set explicitly (destination, sdk, export
+# options) — the project is multiplatform, so an archive without
+# `destination: "generic/platform=iOS"` could pick macOS.
+project("CookYourBooks.xcodeproj")
+scheme("CookYourBooks")
+configuration("Release")
+export_method("app-store")
+output_directory("build")
+output_name("CookYourBooks.ipa")

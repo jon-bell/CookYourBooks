@@ -17,7 +17,14 @@ settings:
     SWIFT_VERSION: '6.0'
     SWIFT_STRICT_CONCURRENCY: complete
     MARKETING_VERSION: '2.0.0'
+    # Overwritten in the generated project by `fastlane bump_build`
+    # (commit count on HEAD) before every TestFlight archive.
     CURRENT_PROJECT_VERSION: '1'
+    VERSIONING_SYSTEM: apple-generic
+    CODE_SIGN_STYLE: Automatic
+  configs:
+    Debug:
+      CODE_SIGN_STYLE: Automatic
 
 targets:
   CookYourBooks:
@@ -25,6 +32,9 @@ targets:
     supportedDestinations: [iOS, macOS]
     sources:
       - path: Sources
+      # Only the asset catalog — the rest of Resources/ (Info.plist,
+      # entitlements) must not land in the Copy Bundle Resources phase.
+      - path: Resources/Assets.xcassets
     info:
       path: Resources/Info.plist
       properties:
@@ -35,28 +45,51 @@ targets:
           - CFBundleURLName: app.cookyourbooks
             CFBundleURLSchemes:
               - cookyourbooks
+        # No custom crypto (HTTPS only) — exempt, so TestFlight doesn't
+        # hold every build for export-compliance questions.
+        ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: Photograph cookbook pages and barcodes to import recipes.
         NSPhotoLibraryUsageDescription: Select cookbook photos to import recipes.
         NSPhotoLibraryAddUsageDescription: Save exported recipe images to your photo library.
+        # Release builds: `fastlane generate_project` overwrites these two
+        # with literal values via PlistBuddy right after `xcodegen generate`
+        # (no build-setting expansion, so `//` in the URL survives). Local
+        # builds leave them as build-setting refs; empty → AppModel falls
+        # back to the local Supabase stack.
         SUPABASE_URL: $(SUPABASE_URL)
         SUPABASE_ANON_KEY: $(SUPABASE_ANON_KEY)
         UILaunchScreen: {}
-    entitlements:
-      path: Resources/CookYourBooks.entitlements
-      properties:
-        com.apple.developer.applesignin:
-          - Default
-        com.apple.security.application-groups:
-          - group.app.cookyourbooks
-        com.apple.security.app-sandbox: true
-        com.apple.security.network.client: true
-        com.apple.security.files.user-selected.read-write: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    # Entitlements are checked in and split per platform instead of using
+    # XcodeGen's `entitlements:` block (which writes ONE file for every
+    # platform). The iOS match profile only authorizes Sign in with Apple +
+    # the app group; macOS sandbox keys in the iOS file fail App Store
+    # signing validation.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.cookyourbooks
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.food-and-drink
         ENABLE_PREVIEWS: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]: Resources/CookYourBooks-iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]: Resources/CookYourBooks-iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=macosx*]: Resources/CookYourBooks-macOS.entitlements
+      configs:
+        # iOS device archives sign manually with the match AppStore
+        # profile (fastlane beta/release). SDK-conditional so macOS Release
+        # builds keep automatic signing.
+        Release:
+          CODE_SIGN_STYLE[sdk=iphoneos*]: Manual
+          CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]: match AppStore app.cookyourbooks
     dependencies:
       - package: CookYourBooksKit
         product: CookYourBooksDomain
@@ -90,14 +123,15 @@ targets:
               NSExtensionActivationSupportsText: true
               NSExtensionActivationSupportsImageWithMaxCount: 10
               NSExtensionActivationSupportsFileWithMaxCount: 1
-    entitlements:
-      path: ShareExtension/ShareToCookYourBooks.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.app.cookyourbooks
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.cookyourbooks.ShareExtension
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareToCookYourBooks.entitlements
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Apple Distribution
+          PROVISIONING_PROFILE_SPECIFIER: match AppStore app.cookyourbooks.ShareExtension
 
 schemes:
   CookYourBooks:
