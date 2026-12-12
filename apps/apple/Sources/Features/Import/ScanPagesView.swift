@@ -429,7 +429,7 @@ struct ScanPagesView: View {
     private func effectiveConfig() -> OcrBatchConfig? {
         guard var cfg = ocrConfig else { return nil }
         if let m = savedModels.first(where: { $0.id == modelOverrideId }) {
-            cfg.provider = m.provider
+            cfg.provider = m.provider.rawValue
             cfg.model = m.model
             cfg.endpoint = m.endpoint == "default" ? nil : m.endpoint
             cfg.keyOwnerId = nil
@@ -482,9 +482,9 @@ struct ScanPagesView: View {
                 )
                 let tracker = self.tracker
                 tracker.progress = nil
-                let result = try await model.supabaseClient.uploadImportBatch(input) { p in
+                let result = try await model.supabaseClient.uploadImportBatch(input, onProgress: { p in
                     Task { @MainActor in tracker.progress = p }
-                }
+                })
                 if let kickError = result.kickError {
                     errorMessage = kickError
                 }
