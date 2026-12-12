@@ -149,7 +149,7 @@ public actor SupabaseClient {
     /// Refresh the access token when it is within this many seconds of expiry.
     public static let refreshLeewaySeconds: TimeInterval = 60
 
-    public let config: SupabaseConfig
+    public nonisolated let config: SupabaseConfig
     private let transport: any HTTPTransport
     public private(set) var session: AuthSession?
     /// Single-flight refresh so concurrent requests share one `refresh_token` exchange

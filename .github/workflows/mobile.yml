@@ -25,7 +25,7 @@ on:
         required: true
         default: sync
         type: choice
-        options: [sync, ios, ios-release, ios-screenshots, android]
+        options: [sync, ios, ios-beta, ios-release, ios-screenshots, android]
       upload_screenshots:
         description: 'ios-screenshots only: also upload to App Store Connect'
         required: false
@@ -86,18 +86,19 @@ jobs:
     #   - PRs touching apps/apple / CookYourBooksKit → unsigned simulator build
     #   - push to main                → fastlane beta (auto-ship to TestFlight)
     #   - workflow_dispatch=ios       → same as PR (unsigned simulator)
+    #   - workflow_dispatch=ios-beta  → fastlane beta (manual TestFlight ship)
     #   - workflow_dispatch=ios-release → fastlane release (App Store submit)
     if: |
       github.event_name == 'push' ||
       github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'ios-release'))
+      (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'ios-beta' || inputs.platform == 'ios-release'))
     runs-on: [self-hosted, macOS, X64, cyb-mac]
     timeout-minutes: 60
     env:
       LANG: en_US.UTF-8
       # True for the two signed paths (TestFlight on push to main, App Store
       # on dispatch=ios-release); false for the unsigned simulator check.
-      SHIP: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-release') }}
+      SHIP: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios-beta' || inputs.platform == 'ios-release')) }}
       # Fastlane secrets — see .github/RUNNERS.md for how these are stored.
       # Bundler/fastlane steps below prefix commands with `env -u GEM_PATH
       # -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME -u IRBRC -u rvm_path` to
@@ -232,8 +233,8 @@ jobs:
             ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
           security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | head -3
 
-      - name: Push to main — fastlane beta (TestFlight)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Push to main / dispatch=ios-beta — fastlane beta (TestFlight)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-beta')
         working-directory: apps/apple
         run: |
           env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \

@@ -51,5 +51,9 @@ scripts/demo-content/out/
 .swiftpm/
 apps/apple/CookYourBooks.xcodeproj/
 apps/apple/ci-build-*/
+apps/apple/build/
+apps/apple/vendor/
+apps/apple/.bundle/
+apps/apple/ShareExtension/Info.plist
 *.xcuserdata/
 DerivedData/

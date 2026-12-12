@@ -893,30 +893,8 @@ public enum StorageBuckets {
 }
 
 extension SupabaseClient {
-    /// Immutable 1-year cache — new writes are content-addressed (`coverImage.ts`).
-    static let coverCacheControl = "max-age=31536000, immutable"
-
-    /// `coverObjectKey`: `<prefix>/<id>-<sha256[0..8]>.<ext>`.
-    public static func coverObjectKey(prefix: String, id: String, bytes: Data, ext: String) -> String {
-        "\(prefix)/\(id)-\(String(sha256Hex(bytes).prefix(8))).\(ext)"
-    }
-
-    public static func thumbPath(for path: String) -> String { "\(path).thumb.jpg" }
-
-    static func sha256Hex(_ data: Data) -> String {
-        #if canImport(CryptoKit)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        #else
-        // Linux CI only (the app always has CryptoKit): any stable content hash
-        // keeps keys content-addressed. FNV-1a 64, zero-padded to 16 hex chars.
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for b in data {
-            h ^= UInt64(b)
-            h &*= 0x0000_0100_0000_01B3
-        }
-        return String(format: "%016llx", h)
-        #endif
-    }
+    /// Immutable 1-year cache + `coverObjectKey` + `thumbPath(for:)` live in `SupabaseClient+Discover.swift`.
+    /// `storageRemove(bucket:paths:)` lives in `SupabaseClient+Import.swift`.
 
     /// Upload a (pre-downscaled) recipe cover to the public `covers` bucket under
     /// `<userId>/recipes/<recipeId>-<hash>.<ext>`; returns the path to store on the
@@ -952,13 +930,6 @@ extension SupabaseClient {
 
     public func cookingPhotoURL(path: String, expiresIn: Int = 3600) async throws -> URL {
         try await storageSignedURL(bucket: StorageBuckets.cookingPhotos, path: path, expiresIn: expiresIn)
-    }
-
-    /// `DELETE /storage/v1/object/<bucket>` with `{ prefixes: [...] }` (supabase-js `remove`).
-    public func storageRemove(bucket: String, paths: [String]) async throws {
-        guard !paths.isEmpty else { return }
-        let url = config.url.appendingPathComponent("storage/v1/object/\(bucket)")
-        _ = try await send(method: "DELETE", url: url, body: LooseJSON.encode(["prefixes": paths]), requireAuth: true)
     }
 
     func uploadObject(bucket: String, path: String, data: Data, contentType: String, cacheControl: String?) async throws {

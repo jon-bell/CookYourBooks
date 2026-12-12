@@ -17,6 +17,15 @@ struct RootView: View {
                 #endif
             }
         }
+        .preferredColorScheme(preferredColorScheme)
+    }
+
+    private var preferredColorScheme: ColorScheme? {
+        switch model.appearanceMode {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
     }
 }
 
@@ -37,6 +46,10 @@ private struct MacSplitShell: View {
                         .tag(AppModel.SidebarItem.starred)
                     Label("Recently Viewed", systemImage: "clock")
                         .tag(AppModel.SidebarItem.recentlyViewed)
+                    Label("Tags", systemImage: "tag")
+                        .tag(AppModel.SidebarItem.tags)
+                    Label("Discover", systemImage: "safari")
+                        .tag(AppModel.SidebarItem.discover)
                     Label("Search", systemImage: "magnifyingglass")
                         .tag(AppModel.SidebarItem.search)
                 }
@@ -66,6 +79,8 @@ private struct MacSplitShell: View {
                 }
 
                 Section {
+                    Label("Household", systemImage: "person.2")
+                        .tag(AppModel.SidebarItem.household)
                     Label("Settings & Sync", systemImage: "gearshape")
                         .tag(AppModel.SidebarItem.settings)
                 }
@@ -100,13 +115,13 @@ private struct MacSplitShell: View {
         case .allRecipes: AllRecipesView(starredOnly: false)
         case .starred: AllRecipesView(starredOnly: true)
         case .recentlyViewed: RecentlyViewedView()
-        case .tags: Text("Tags")
-        case .discover: Text("Discover")
+        case .tags: TagBrowseView()
+        case .discover: DiscoverView()
         case .search: SearchView()
         case .shoppingList: ShoppingListView()
         case .cookingTracker: CookingTrackerView()
         case .importHub: ImportHubView()
-        case .household: Text("Household")
+        case .household: HouseholdView()
         case .settings: SettingsView()
         case .collection(let id): CollectionDetailView(collectionId: id)
         }
