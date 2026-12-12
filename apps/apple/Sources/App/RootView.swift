@@ -100,10 +100,13 @@ private struct MacSplitShell: View {
         case .allRecipes: AllRecipesView(starredOnly: false)
         case .starred: AllRecipesView(starredOnly: true)
         case .recentlyViewed: RecentlyViewedView()
+        case .tags: Text("Tags")
+        case .discover: Text("Discover")
         case .search: SearchView()
         case .shoppingList: ShoppingListView()
         case .cookingTracker: CookingTrackerView()
         case .importHub: ImportHubView()
+        case .household: Text("Household")
         case .settings: SettingsView()
         case .collection(let id): CollectionDetailView(collectionId: id)
         }
@@ -122,31 +125,37 @@ private struct IOSShell: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        TabView {
+        @Bindable var bindable = model
+        TabView(selection: $bindable.selectedIOSTab) {
             NavigationStack {
                 LibraryView()
             }
             .tabItem { Label("Library", systemImage: "books.vertical") }
+            .tag(AppModel.IOSTab.library)
 
             NavigationStack {
                 SearchView()
             }
             .tabItem { Label("Search", systemImage: "magnifyingglass") }
+            .tag(AppModel.IOSTab.search)
 
             NavigationStack {
                 ImportHubView()
             }
             .tabItem { Label("Import", systemImage: "camera.viewfinder") }
+            .tag(AppModel.IOSTab.importHub)
 
             NavigationStack {
                 CookingTrackerView()
             }
             .tabItem { Label("Cook", systemImage: "flame") }
+            .tag(AppModel.IOSTab.cook)
 
             NavigationStack {
                 SettingsView()
             }
             .tabItem { Label("Settings", systemImage: "gearshape") }
+            .tag(AppModel.IOSTab.settings)
         }
     }
 }

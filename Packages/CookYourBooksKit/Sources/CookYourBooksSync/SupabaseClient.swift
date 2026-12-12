@@ -231,6 +231,24 @@ public actor SupabaseClient {
         return refreshed
     }
 
+    public func signUp(email: String, password: String) async throws -> AuthSession? {
+        let url = config.url.appendingPathComponent("auth/v1/signup")
+        let body = try JSONSerialization.data(withJSONObject: ["email": email, "password": password])
+        let resp = try await send(method: "POST", url: url, body: body, requireAuth: false)
+        // When email confirmation is enabled, Supabase returns a user object with no access_token.
+        if let session = try? parseAuthResponse(resp.body) {
+            self.session = session
+            return session
+        }
+        return nil
+    }
+
+    public func resetPasswordForEmail(_ email: String) async throws {
+        let url = config.url.appendingPathComponent("auth/v1/recover")
+        let body = try JSONSerialization.data(withJSONObject: ["email": email])
+        _ = try await send(method: "POST", url: url, body: body, requireAuth: false)
+    }
+
     public func signOut() async {
         if session != nil {
             let url = config.url.appendingPathComponent("auth/v1/logout")
@@ -279,6 +297,20 @@ public actor SupabaseClient {
             throw SupabaseError.invalidResponse("missing Content-Range count for \(table)")
         }
         return total
+    }
+
+    @discardableResult
+    public func restInsert(table: String, jsonBody: Data, returnRepresentation: Bool = true) async throws -> Data {
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: [])
+        let prefer = returnRepresentation ? "return=representation" : "return=minimal"
+        let resp = try await send(
+            method: "POST",
+            url: url,
+            extraHeaders: ["Prefer": prefer],
+            body: jsonBody,
+            requireAuth: true
+        )
+        return resp.body
     }
 
     public func restUpsert(table: String, jsonBody: Data, onConflict: String? = nil) async throws {
@@ -340,9 +372,52 @@ public actor SupabaseClient {
         return try await invokeFunction(name, jsonBody: body)
     }
 
+    // MARK: - Storage
+
+    public func storageUpload(
+        bucket: String,
+        path: String,
+        data: Data,
+        contentType: String,
+        upsert: Bool = true
+    ) async throws {
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let url = config.url.appendingPathComponent("storage/v1/object/\(bucket)/\(cleanPath)")
+        var headers = ["Content-Type": contentType]
+        if upsert { headers["x-upsert"] = "true" }
+        _ = try await send(method: "POST", url: url, extraHeaders: headers, body: data, requireAuth: true)
+    }
+
+    public func storageDownload(bucket: String, path: String) async throws -> Data {
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let url = config.url.appendingPathComponent("storage/v1/object/authenticated/\(bucket)/\(cleanPath)")
+        let resp = try await send(method: "GET", url: url, body: nil, requireAuth: true)
+        return resp.body
+    }
+
+    public func storageSignedURL(bucket: String, path: String, expiresIn: Int = 3600) async throws -> URL {
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let url = config.url.appendingPathComponent("storage/v1/object/sign/\(bucket)/\(cleanPath)")
+        let body = try JSONSerialization.data(withJSONObject: ["expiresIn": expiresIn])
+        let resp = try await send(method: "POST", url: url, body: body, requireAuth: true)
+        guard let obj = (try? JSONSerialization.jsonObject(with: resp.body)) as? [String: Any],
+              let signedPath = (obj["signedURL"] as? String) ?? (obj["signedUrl"] as? String)
+        else {
+            throw SupabaseError.invalidResponse("Missing signedURL in storage response")
+        }
+        if signedPath.hasPrefix("http://") || signedPath.hasPrefix("https://"), let full = URL(string: signedPath) {
+            return full
+        }
+        let normalized = signedPath.hasPrefix("/storage/v1") ? signedPath : "/storage/v1\(signedPath.hasPrefix("/") ? "" : "/")\(signedPath)"
+        guard let resolved = URL(string: normalized, relativeTo: config.url)?.absoluteURL else {
+            throw SupabaseError.invalidResponse("Invalid signedURL: \(signedPath)")
+        }
+        return resolved
+    }
+
     // MARK: - Internal
 
-    private func send(
+    func send(
         method: String,
         url: URL,
         extraHeaders: [String: String] = [:],
