@@ -429,6 +429,24 @@ public struct SavedOcrModel: Sendable, Codable, Hashable, Identifiable {
     public let label: String?
     public let sortIndex: Int
 
+    public init(id: String, provider: OcrProvider, endpoint: String = "default", model: String, label: String? = nil, sortIndex: Int = 0) {
+        self.id = id
+        self.provider = provider
+        self.endpoint = endpoint
+        self.model = model
+        self.label = label
+        self.sortIndex = sortIndex
+    }
+
+    public init(id: String, provider: String, endpoint: String = "default", model: String, label: String? = nil, sortIndex: Int = 0) {
+        self.id = id
+        self.provider = OcrProvider(rawValue: provider) ?? .gemini
+        self.endpoint = endpoint
+        self.model = model
+        self.label = label
+        self.sortIndex = sortIndex
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, provider, endpoint, model, label
         case sortIndex = "sort_index"

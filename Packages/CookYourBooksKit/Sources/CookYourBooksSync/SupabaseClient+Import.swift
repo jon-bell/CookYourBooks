@@ -18,18 +18,7 @@ import Foundation
 // build on Linux without UIKit/AppKit): callers hand in ready-made JPEG bytes.
 
 // MARK: - Enums
-
-public enum OcrProvider: String, Sendable, Codable, Hashable, CaseIterable {
-    case gemini
-    case openaiCompatible = "openai-compatible"
-
-    public var label: String {
-        switch self {
-        case .gemini: "Gemini"
-        case .openaiCompatible: "OpenAI-compatible"
-        }
-    }
-}
+// (`OcrProvider` and `SavedOcrModel` live in `SupabaseClient+HouseholdAndSettings.swift`.)
 
 public enum ImportItemStatus: String, Sendable, Codable, Hashable, CaseIterable {
     case awaitingGrouping = "AWAITING_GROUPING"
@@ -371,49 +360,6 @@ public struct ImportItemAttempt: Sendable, Codable, Hashable, Identifiable {
         latencyMs = (try? c.decode(Int.self, forKey: .latencyMs)) ?? 0
         startedAt = try? c.decodeIfPresent(String.self, forKey: .startedAt)
         finishedAt = try? c.decodeIfPresent(String.self, forKey: .finishedAt)
-    }
-}
-
-/// One row of `user_ocr_models` — the retry picker's dropdown.
-public struct SavedOcrModel: Sendable, Codable, Hashable, Identifiable {
-    public let id: String
-    public let provider: String
-    /// Named endpoint slug; `default` = the provider's primary key.
-    public let endpoint: String
-    public let model: String
-    public let label: String?
-    public let sortIndex: Int
-
-    public init(id: String, provider: String, endpoint: String = "default", model: String, label: String? = nil, sortIndex: Int = 0) {
-        self.id = id
-        self.provider = provider
-        self.endpoint = endpoint
-        self.model = model
-        self.label = label
-        self.sortIndex = sortIndex
-    }
-
-    /// Mirrors `formatSavedModel` (`apps/web/src/import/savedModelFormat.ts`).
-    public var displayName: String {
-        if let label, !label.trimmingCharacters(in: .whitespaces).isEmpty { return label }
-        let providerLabel = OcrProvider(rawValue: provider)?.label ?? provider
-        let where_ = endpoint == "default" ? providerLabel : "\(providerLabel) · \(endpoint)"
-        return "\(model) (\(where_))"
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id, provider, endpoint, model, label
-        case sortIndex = "sort_index"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        provider = (try? c.decode(String.self, forKey: .provider)) ?? "gemini"
-        endpoint = (try? c.decode(String.self, forKey: .endpoint)) ?? "default"
-        model = (try? c.decode(String.self, forKey: .model)) ?? ""
-        label = try? c.decodeIfPresent(String.self, forKey: .label)
-        sortIndex = (try? c.decode(Int.self, forKey: .sortIndex)) ?? 0
     }
 }
 
@@ -1082,13 +1028,6 @@ extension SupabaseClient {
         ]))
     }
 
-    public func listSavedOcrModels() async throws -> [SavedOcrModel] {
-        try await decodeRows(restSelect(table: "user_ocr_models", queryItems: [
-            URLQueryItem(name: "select", value: "id,provider,endpoint,model,label,sort_index"),
-            URLQueryItem(name: "order", value: "sort_index.asc,created_at.asc"),
-        ]))
-    }
-
     /// Port of web `getEffectiveOcrConfig`: own prefs (with a matching key) win,
     /// then the household's shared config, then own prefs / any key. Nil means
     /// nothing is configured (show onboarding). `fallback` is the device-local
@@ -1106,7 +1045,7 @@ extension SupabaseClient {
         func own(provider: String, model: String, prompt: String?) -> OcrBatchConfig {
             OcrBatchConfig(
                 provider: provider, model: model, endpoint: nil, prompt: prompt,
-                fallbackProvider: fallback?.provider, fallbackModel: fallback?.model,
+                fallbackProvider: fallback?.provider.rawValue, fallbackModel: fallback?.model,
                 fallbackEndpoint: fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
                 keyOwnerId: nil, source: .own
             )
@@ -1173,7 +1112,7 @@ extension SupabaseClient {
     /// Re-OCR one item with a specific saved model (for recitation / content-filter
     /// refusals): write it as the batch fallback, reset with `p_use_fallback`, kick.
     public func retryImportItem(itemId: String, batchId: String, with model: SavedOcrModel) async throws {
-        try await setBatchFallback(batchId: batchId, provider: model.provider, model: model.model, endpoint: model.endpoint)
+        try await setBatchFallback(batchId: batchId, provider: model.provider.rawValue, model: model.model, endpoint: model.endpoint)
         try await resetImportItem(itemId: itemId, useFallback: true)
         try? await kickOcr(batchId: batchId)
     }
@@ -1183,7 +1122,7 @@ extension SupabaseClient {
     public func retryRecitationFailures(batchId: String, override model: SavedOcrModel? = nil) async throws -> Int {
         var body: [String: Any] = ["p_batch_id": batchId]
         if let model {
-            body["p_fallback_provider"] = model.provider
+            body["p_fallback_provider"] = model.provider.rawValue
             body["p_fallback_model"] = model.model
             body["p_fallback_endpoint"] = model.endpoint
         }

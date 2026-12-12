@@ -369,7 +369,7 @@ struct ImportSyncTests {
         #expect(batches.first?.totalItems == 3)
         #expect(batches.first?.name == "Book")
         let models = try await sb.listSavedOcrModels()
-        #expect(models.first?.displayName == "gemini-2.5-pro (Gemini)")
+        #expect(models.first?.displayName == "gemini-2.5-pro · Google Gemini")
         _ = try await sb.listImportItems(batchId: "b1")
         _ = try await sb.listImportItemAttempts(itemIds: ["a", "b"])
 
