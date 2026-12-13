@@ -1,5 +1,8 @@
 default_platform(:ios)
 
+require "base64"
+require "json"
+require "open3"
 require "shellwords"
 require "uri"
 
@@ -45,9 +48,7 @@ SHARE_EXTENSION_IDENTIFIER = "app.cookyourbooks.ShareExtension" unless defined?(
 #   https://appstoreconnect.apple.com/access/integrations/api
 # (role "App Manager"). Download the .p8 once — Apple won't let you re-download.
 def asc_api_key_or_nil
-  return nil unless ENV["CYB_ASC_KEY_ID"] \
-               && ENV["CYB_ASC_ISSUER_ID"] \
-               && ENV["CYB_ASC_KEY_PATH"]
+  return nil unless %w[CYB_ASC_KEY_ID CYB_ASC_ISSUER_ID CYB_ASC_KEY_PATH].all? { |key| !ENV[key].to_s.strip.empty? }
   app_store_connect_api_key(
     key_id: ENV["CYB_ASC_KEY_ID"],
     issuer_id: ENV["CYB_ASC_ISSUER_ID"],
@@ -66,77 +67,106 @@ def asc_api_key
   key
 end
 
-# Wrap an ASC-touching block in retry-on-transient logic. Apple's
-# App Store Connect API truncates mid-response often enough that any
-# Spaceship call can blow up with `SSL_read: unexpected eof while
-# reading` (OpenSSL 3 surfaces what 1.x silently tolerated). We've
-# seen it bite pilot's pre-upload app fetch (~11s), pilot's post-
-# upload poll loop (~5min in), and the standalone
-# `latest_testflight_build_number` call.
-#
-# - `label` is what gets logged on each retry, makes the bug-hunt
-#   tractable when a run does fail.
-# - `max_attempts` defaults to 4 — three retries on top of the first
-#   try, each separated by 60s, which is roughly the timescale on which
-#   ASC stabilizes after one of these flakes.
-# - `swallow_already_uploaded:` is for pilot pass-1 only. altool
-#   returns "bundle version must be higher" when a previous attempt
-#   actually got the binary all the way to ASC before flaking; we
-#   treat that as success rather than failing the lane.
-#
-# Anything not matching the transient set re-raises immediately — we
-# don't want auth errors or config bugs hiding under retries.
-def with_asc_retry(label, max_attempts: 4, swallow_already_uploaded: false)
+# Retry transient transport errors from App Store Connect.
+def with_asc_retry(label, max_attempts: 4)
   attempts = 0
   begin
     attempts += 1
     yield
   rescue => e
     msg = e.message.to_s
-    if swallow_already_uploaded &&
-       (msg.include?("bundle version must be higher") || msg.include?("already been used"))
-      UI.important("#{label}: binary already present on ASC (#{msg.lines.first&.strip}) — treating as success")
-      return
-    end
-    transient = msg.include?("SSL_read") ||
-                msg.include?("unexpected eof") ||
-                msg.include?("ECONNRESET") ||
-                msg.include?("execution expired") ||
-                msg.include?("Failed to upload package") ||
-                msg.include?("Could not find build") ||
-                # altool's own NSURLSession-level failures hitting ASC.
-                # Seen run 27152694118: altool list-apps timed out, which
-                # surfaces as a chain ending in "Cannot determine the Apple
-                # ID from Bundle ID" + ExitFailure(31) + "Could not
-                # download/upload from App Store Connect" / "Error
-                # uploading ipa file". All transient — Apple's CDN had a
-                # bad moment, the bundle ID and ASC config are fine.
-                msg.include?("The request timed out") ||
-                msg.include?("Could not download/upload from App Store Connect") ||
-                msg.include?("Error uploading ipa file") ||
-                msg.include?("Cannot determine the Apple ID")
+    transient = [
+      "SSL_read", "unexpected eof", "ECONNRESET", "execution expired", "The request timed out",
+      "Could not download/upload from App Store Connect", "Cannot determine the Apple ID",
+    ].any? { |fragment| msg.include?(fragment) }
     if transient && attempts < max_attempts
-      UI.important("#{label}: attempt #{attempts} hit transient ASC failure (#{msg.lines.first&.strip}); retrying in 60s")
-      sleep 60
+      UI.important("#{label}: transient App Store Connect error on attempt #{attempts}, retrying in 30s")
+      sleep 30
       retry
     end
     raise
   end
 end
 
-# Login keychain password for the cyb-mac runner. Stashed by
-# scripts/runner/install-launch-agents.sh under the keychain entry
-# `cyb-mac-runner-keychain-unlock`. When present, we pass it to match so
-# it can run `security set-key-partition-list` after importing the .p12 —
-# without that, codesign trips errSecInternalComponent on every signed
-# build because the freshly-imported private key has an empty ACL.
-#
-# Returns nil on dev machines that don't have the keychain entry; on
-# those, match falls back to its interactive prompt behavior.
 def runner_keychain_password
+  configured = ENV["MATCH_KEYCHAIN_PASSWORD"]
+  return configured unless configured.to_s.empty?
   return nil unless File.exist?("/usr/bin/security")
-  pwd = `security find-generic-password -a "#{ENV['USER']}" -s cyb-mac-runner-keychain-unlock -w 2>/dev/null`.strip
-  pwd.empty? ? nil : pwd
+
+  output, status = Open3.capture2(
+    "/usr/bin/security", "find-generic-password", "-a", ENV.fetch("USER"),
+    "-s", "cyb-mac-runner-keychain-unlock", "-w", err: File::NULL
+  )
+  status.success? ? output.chomp : nil
+end
+
+def asc_app(api_key)
+  require "spaceship"
+  Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from(hash: api_key)
+  app = with_asc_retry("Find app") { Spaceship::ConnectAPI::App.find(APP_IDENTIFIER) }
+  UI.user_error!("App Store Connect app #{APP_IDENTIFIER} was not found") unless app
+  app
+end
+
+def wait_for_uploaded_build(api_key, app_version, build_number, for_beta:)
+  app = asc_app(api_key)
+  platform = Spaceship::ConnectAPI::Platform.map("ios")
+  # Apple can store X.Y.0 as X.Y (or vice versa).
+  versions = [app_version]
+  versions << app_version.delete_suffix(".0") if app_version.match?(/\A\d+\.\d+\.0\z/)
+  versions << "#{app_version}.0" if app_version.match?(/\A\d+\.\d+\z/)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20 * 60
+
+  loop do
+    build = with_asc_retry("Find uploaded build", max_attempts: 2) do
+      versions.lazy.filter_map do |version|
+        Spaceship::ConnectAPI::Build.all(
+          app_id: app.id, version: version, build_number: build_number, platform: platform
+        ).first
+      end.first
+    end
+    if build
+      case build.processing_state
+      when "FAILED", "INVALID"
+        UI.user_error!("App Store Connect rejected build #{app_version} (#{build_number}): #{build.processing_state}")
+      when "VALID"
+        return build if !for_beta || build.build_beta_detail&.processed?
+      end
+    end
+    if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      UI.user_error!("Timed out waiting for App Store Connect to process #{app_version} (#{build_number})")
+    end
+    UI.message("Waiting for App Store Connect to process #{app_version} (#{build_number})")
+    sleep 20
+  end
+end
+
+def supersede_older_beta_builds(build)
+  waiting = build.app.get_builds(
+    filter: {
+      "betaAppReviewSubmission.betaReviewState" => "WAITING_FOR_REVIEW,IN_REVIEW",
+      "expired" => false,
+      "preReleaseVersion.version" => build.app_version,
+    },
+    includes: "betaAppReviewSubmission,preReleaseVersion"
+  )
+  waiting.each do |previous|
+    next if previous.id == build.id || previous.platform != build.platform
+    next unless Gem::Version.new(previous.version) < Gem::Version.new(build.version)
+
+    previous.expire!
+  end
+end
+
+def set_manual_release(api_key, app_version)
+  app = asc_app(api_key)
+  platform = Spaceship::ConnectAPI::Platform.map("ios")
+  app.ensure_version!(app_version, platform: platform)
+  version = app.get_edit_app_store_version(platform: platform)
+  UI.user_error!("No editable App Store version matching #{app_version}") unless version&.version_string == app_version
+
+  manual = Spaceship::ConnectAPI::AppStoreVersion::ReleaseType::MANUAL
+  version.update(attributes: { releaseType: manual }) unless version.release_type == manual
 end
 
 # Supabase config the shipped app should talk to. SUPABASE_* wins; the
@@ -165,13 +195,26 @@ def require_release_supabase_config!
   rescue URI::InvalidURIError
     nil
   end
-  UI.user_error!("SUPABASE_URL #{cfg[:url].inspect} is not a valid URL.") unless uri&.host
+  UI.user_error!("SUPABASE_URL must be an absolute URL without credentials, a query, or a fragment.") unless
+    uri&.host && !uri.host.empty? && !uri.userinfo && !uri.query && !uri.fragment
   host = uri.host.downcase
   if LOOPBACK_HOSTS.include?(host) || host.start_with?("127.") || host.end_with?(".local")
     UI.user_error!("SUPABASE_URL points at a local stack (#{host}) — refusing to ship it in a release IPA.")
   end
   UI.user_error!("SUPABASE_URL must be https:// for a release build (got #{uri.scheme}://).") unless uri.scheme == "https"
-  UI.message("Supabase config OK: #{uri.scheme}://#{host} (anon key #{cfg[:anon_key].length} chars)")
+  key = cfg[:anon_key]
+  public_key = key.match?(/\Asb_publishable_[a-zA-Z0-9_-]+\z/)
+  unless public_key
+    public_key = begin
+      parts = key.split(".")
+      claims = JSON.parse(Base64.urlsafe_decode64(parts[1])) if parts.size == 3
+      claims.is_a?(Hash) && claims["role"] == "anon"
+    rescue ArgumentError, JSON::ParserError
+      false
+    end
+  end
+  UI.user_error!("Use a Supabase publishable key or legacy anon JWT in the app bundle.") unless public_key
+  UI.message("Supabase config OK: #{uri.scheme}://#{host}")
   cfg
 end
 
@@ -312,12 +355,14 @@ platform :ios do
     end
   end
 
-  desc "Set CURRENT_PROJECT_VERSION in the generated CookYourBooks.xcodeproj to the commit count on HEAD, for the project and every target (app + Share Extension, whose CFBundleVersion must match). Monotonic on a linear-history repo with no network round-trip. Run AFTER generate_project — regenerating resets it to project.yml's placeholder."
-  lane :bump_build do
-    count = `git -C "#{REPO_ROOT}" rev-list --count HEAD`.strip.to_i
-    UI.user_error!("git rev-list returned 0 — bump_build can't determine a build number (shallow clone?)") if count.zero?
+  desc "Set CURRENT_PROJECT_VERSION on the app and extension. Defaults to the full-history commit count."
+  lane :bump_build do |options|
+    shallow = sh("git", "-C", REPO_ROOT, "rev-parse", "--is-shallow-repository", log: false).strip
+    UI.user_error!("bump_build needs a full git checkout") unless shallow == "false"
+    count = Integer(sh("git", "-C", REPO_ROOT, "rev-list", "--count", "HEAD", log: false).strip)
+    count = [count, options.fetch(:minimum, 1).to_i].max
     UI.user_error!("#{XCODEPROJ} not found — run generate_project first") unless File.directory?(XCODEPROJ)
-    UI.message("bump_build: setting CURRENT_PROJECT_VERSION = #{count} (commits on HEAD)")
+    UI.message("bump_build: setting CURRENT_PROJECT_VERSION = #{count}")
 
     # Edit the pbxproj directly via the xcodeproj gem (a fastlane
     # dependency) instead of increment_build_number/agvtool: it's
@@ -335,8 +380,8 @@ platform :ios do
   end
 
   desc "Upload dSYM debug symbols to self-hosted Sentry so native iOS crashes get symbolicated. No-op when SENTRY_AUTH_TOKEN isn't set so dev / unconfigured machines don't fail. Called automatically from `beta` post-gym; expose as its own lane so a missed upload can be re-run without rebuilding."
-  private_lane :upload_dsyms_to_sentry do
-    unless ENV["SENTRY_AUTH_TOKEN"]
+  private_lane :upload_dsyms_to_sentry do |options|
+    if ENV["SENTRY_AUTH_TOKEN"].to_s.strip.empty?
       UI.important "SENTRY_AUTH_TOKEN not set — skipping Sentry dSYM upload."
       next
     end
@@ -345,22 +390,28 @@ platform :ios do
       UI.important "No dSYM at lane_context[:DSYM_OUTPUT_PATH] — skipping Sentry upload."
       next
     end
-    sentry_debug_files_upload(
-      url: ENV["SENTRY_URL"] || "https://sentry-cyb.work.ripley.cloud",
-      auth_token: ENV["SENTRY_AUTH_TOKEN"],
-      org_slug: ENV["SENTRY_ORG"] || "cyb",
-      project_slug: ENV["SENTRY_PROJECT_MOBILE"] || "cyb-capacitor",
-      path: dsym,
-      # Symbol names are enough for stack traces; skip source upload to
-      # keep the artifact small.
-      include_sources: false,
-    )
+    begin
+      sentry_debug_files_upload(
+        url: ENV["SENTRY_URL"] || "https://sentry-cyb.work.ripley.cloud",
+        auth_token: ENV["SENTRY_AUTH_TOKEN"],
+        org_slug: ENV["SENTRY_ORG"] || "cyb",
+        project_slug: ENV["SENTRY_PROJECT_MOBILE"] || "cyb-capacitor",
+        path: dsym,
+        include_sources: false,
+      )
+    rescue => e
+      raise unless options[:best_effort]
+      UI.important("Sentry dSYM upload failed (#{e.class}). The symbols are available at #{dsym}.")
+    end
   end
 
   desc "Build a signed Release iOS archive of the native Swift app and upload it to TestFlight. Requires SUPABASE_URL/SUPABASE_ANON_KEY, ASC API key env vars, and the match-provisioned profiles."
-  lane :beta do
-    # 1. Never build an IPA that would point at 127.0.0.1.
+  lane :beta do |options|
     require_release_supabase_config!
+    key = asc_api_key
+    distribute_beta = options.fetch(:distribute, true)
+    sdk_version = sh("xcrun", "--sdk", "iphoneos", "--show-sdk-version", log: false).strip
+    UI.user_error!("App Store Connect requires the iOS 26 SDK or later (found #{sdk_version}).") if sdk_version.to_i < 26
 
     # 2. Signing material.
     certs
@@ -385,13 +436,17 @@ platform :ios do
       )
     end
 
-    # 3. Fresh project with the hosted Supabase config baked into Info.plist.
     generate_project
-    # 4. Build number = commit count (must come after generation).
-    bump_build
+    version = app_marketing_version
+    latest = with_asc_retry("Read TestFlight build number") do
+      latest_testflight_build_number(
+        api_key: key, app_identifier: APP_IDENTIFIER, platform: "ios",
+        version: version, initial_build_number: 0
+      )
+    end
+    bump_build(minimum: latest.to_i + 1)
+    build_number = lane_context.fetch(SharedValues::BUILD_NUMBER)
 
-    # 5. Archive + export for iOS only — the CookYourBooks target is
-    # multiplatform, so destination/sdk pin the iOS slice.
     gym(
       project: XCODEPROJ,
       scheme: "CookYourBooks",
@@ -401,6 +456,7 @@ platform :ios do
       export_method: "app-store",
       export_options: {
         signingStyle: "manual",
+        manageAppVersionAndBuildNumber: false,
         provisioningProfiles: {
           APP_IDENTIFIER => "match AppStore #{APP_IDENTIFIER}",
           SHARE_EXTENSION_IDENTIFIER => "match AppStore #{SHARE_EXTENSION_IDENTIFIER}",
@@ -411,70 +467,42 @@ platform :ios do
       clean: true,
     )
 
-    # 6. dSYMs to Sentry before pilot so a TestFlight upload failure
-    # doesn't strand the symbols. Sentry symbolicates by dSYM UUID, so
-    # they don't need to be tied to a particular release.
-    upload_dsyms_to_sentry
+    archived_build = FastlaneCore::IpaFileAnalyser.fetch_app_build(IPA_PATH)
+    archived_version = FastlaneCore::IpaFileAnalyser.fetch_app_version(IPA_PATH)
+    unless archived_build == build_number && archived_version == version
+      UI.user_error!("Exported IPA version/build differs from #{version} (#{build_number}).")
+    end
 
-    # 7. Pilot in two passes, each wrapped in with_asc_retry:
-    #   a. Upload the IPA. Spaceship's pre-upload app fetch can flake
-    #      with SSL EOF before altool runs; the helper retries the call,
-    #      and if a previous attempt actually got the binary all the way
-    #      to ASC before flaking it treats the next attempt's
-    #      "already uploaded" altool response as success.
-    #   b. distribute_only — attach the build to the external group,
-    #      set the changelog, and supersede any in-review build from a
-    #      previous push. Pilot's post-upload poll loop is the worst
-    #      offender for the SSL flake, so retry covers that too.
-    with_asc_retry("pilot upload", swallow_already_uploaded: true) do
+    upload_dsyms_to_sentry(best_effort: true)
+    with_asc_retry("pilot upload") do
       pilot(
-        api_key: asc_api_key,
+        api_key: key,
         ipa: IPA_PATH,
         skip_waiting_for_build_processing: true,
         skip_submission: true,
       )
     end
 
-    # Give ASC a chance to ingest the upload before distribute_only's
-    # `Build.find` runs — without this, pass 2 routinely raises "Could
-    # not find build" because the binary is still queued behind Apple's
-    # ingestion pipeline.
-    UI.message("Sleeping 60s before pilot distribute pass to let ASC ingest the upload")
-    sleep 60
-
-    build_number_for_distribute = lane_context[SharedValues::BUILD_NUMBER].to_s
-    with_asc_retry("pilot distribute") do
-      pilot(
-        api_key: asc_api_key,
-        distribute_only: true,
-        # distribute_only skips IPA upload, so pilot can't infer the
-        # bundle id / platform from the file. Pass both explicitly,
-        # otherwise pilot drops into an interactive prompt and crashes
-        # in CI with "Could not retrieve response as fastlane runs in
-        # non-interactive mode".
-        app_identifier: APP_IDENTIFIER,
-        app_platform: "ios",
-        app_version: app_marketing_version,
-        build_number: build_number_for_distribute,
-        # Attach every build to the external "Friends & Family" group so
-        # once Apple approves the first build in a version, subsequent
-        # builds reach external testers automatically without another
-        # ASC click. First-build-in-version still needs Beta App Review;
-        # the group attachment is what queues it up.
-        distribute_external: true,
-        notify_external_testers: true,
-        groups: ["Friends & Family"],
-        changelog: ENV["BETA_CHANGELOG"] || "Internal build",
-        # First-build-in-version takes 24-48h for Apple Beta App Review.
-        # If a previous push's build is still queued for review when CI
-        # tries to ship the next one, ASC rejects the new submission
-        # with "Another build in the same train is already in beta
-        # review." Pilot's reject_build_waiting_for_review withdraws
-        # the older one first — correct policy for auto-deploy-on-push
-        # where the newest build always supersedes.
-        reject_build_waiting_for_review: true,
-      )
+    processed_build = wait_for_uploaded_build(key, version, build_number, for_beta: distribute_beta)
+    if distribute_beta
+      with_asc_retry("Supersede older beta review") { supersede_older_beta_builds(processed_build) }
+      with_asc_retry("pilot distribute") do
+        pilot(
+          api_key: key,
+          distribute_only: true,
+          app_identifier: APP_IDENTIFIER,
+          app_platform: "ios",
+          app_version: processed_build.app_version,
+          build_number: build_number,
+          distribute_external: true,
+          notify_external_testers: true,
+          groups: ["Friends & Family"],
+          changelog: ENV["BETA_CHANGELOG"] || "Internal build",
+          reject_build_waiting_for_review: false,
+        )
+      end
     end
+    { app_version: processed_build.app_version, build_number: build_number }
   end
 
   desc "Re-upload dSYMs to Sentry without rebuilding. Pass `path:/Library/...CookYourBooks.xcarchive/dSYMs` to target a specific archive; otherwise grabs the most recent gym output or the newest Xcode archive on disk."
@@ -512,24 +540,24 @@ platform :ios do
 
   desc "Build + upload to TestFlight + submit the build for App Store review. Use only when you actually want a public release."
   lane :release do
-    beta
-    with_asc_retry("deliver submit") do
-      deliver(
-        api_key: asc_api_key,
-        app_identifier: APP_IDENTIFIER,
-        platform: "ios",
-        app_version: app_marketing_version,
-        # pilot already uploaded this binary; select it by build number
-        # rather than re-uploading the IPA.
-        skip_binary_upload: true,
-        build_number: lane_context[SharedValues::BUILD_NUMBER].to_s,
-        submit_for_review: true,
-        automatic_release: false,  # Hold the release after approval — flip in ASC manually.
-        force: true,               # Skip the HTML preview prompt.
-        skip_screenshots: true,    # Manage screenshots in ASC by hand until we automate it.
-        skip_metadata: true,       # Same — metadata stays in ASC for now.
-        precheck_include_in_app_purchases: false,
-      )
-    end
+    build = beta(distribute: false)
+    key = asc_api_key
+    # Deliver only applies automatic_release when it uploads metadata.
+    with_asc_retry("Set manual release") { set_manual_release(key, build.fetch(:app_version)) }
+    deliver(
+      api_key: key,
+      app_identifier: APP_IDENTIFIER,
+      platform: "ios",
+      app_version: build.fetch(:app_version),
+      skip_app_version_update: true,
+      skip_binary_upload: true,
+      build_number: build.fetch(:build_number),
+      submit_for_review: true,
+      force: true,
+      skip_screenshots: true,
+      skip_metadata: true,
+      run_precheck_before_submit: false,
+      submission_information: { export_compliance_uses_encryption: false },
+    )
   end
 end

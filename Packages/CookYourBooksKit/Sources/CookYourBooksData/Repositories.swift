@@ -164,6 +164,12 @@ public final class LibraryRepository: Sendable {
                 sql: "UPDATE recipe_collections SET deleted = 1, updated_at = ? WHERE id = ?",
                 arguments: [now, id]
             )
+            let recipeIds = try String.fetchAll(
+                db, sql: "SELECT id FROM recipes WHERE collection_id = ?", arguments: [id]
+            )
+            try Self.deleteRecipeDependents(db, ids: recipeIds, evictingHousehold: false)
+            try db.execute(sql: "DELETE FROM collection_notes WHERE collection_id = ?", arguments: [id])
+            try db.execute(sql: "DELETE FROM outbox WHERE kind = 'collection_note_save' AND collection_id = ?", arguments: [id])
             try db.execute(
                 sql: "UPDATE recipes SET deleted = 1, updated_at = ? WHERE collection_id = ?",
                 arguments: [now, id]
@@ -262,7 +268,8 @@ public final class LibraryRepository: Sendable {
         let now = Self.nowMs()
         try writer.write { db in
             try Self.assertCollectionWritable(db, collectionId: collectionId)
-            if let existing = try RecipeRecord.fetchOne(db, key: recipe.id) {
+            let existing = try RecipeRecord.fetchOne(db, key: recipe.id)
+            if let existing {
                 try Self.assertCollectionWritable(db, collectionId: existing.collectionId)
                 // Editing a card whose body hasn't arrived would push `[]` for the
                 // ingredients/instructions and wipe them server-side.
@@ -273,10 +280,13 @@ public final class LibraryRepository: Sendable {
             let order: Int
             if let sortOrder {
                 order = sortOrder
-            } else if let existingOrder = try Int.fetchOne(db, sql: "SELECT sort_order FROM recipes WHERE id = ?", arguments: [recipe.id]) {
-                order = existingOrder
+            } else if let existing, !existing.deleted, existing.collectionId == collectionId {
+                order = existing.sortOrder
             } else {
-                let maxOrder = try Int.fetchOne(db, sql: "SELECT COALESCE(MAX(sort_order), -1) FROM recipes WHERE collection_id = ?", arguments: [collectionId]) ?? -1
+                let maxOrder = try Int.fetchOne(
+                    db, sql: "SELECT COALESCE(MAX(sort_order), -1) FROM recipes WHERE collection_id = ? AND deleted = 0",
+                    arguments: [collectionId]
+                ) ?? -1
                 order = maxOrder + 1
             }
             let record = RecipeRecord(domain: recipe, collectionId: collectionId, sortOrder: order, updatedAt: now)
@@ -295,7 +305,9 @@ public final class LibraryRepository: Sendable {
             rec.starred.toggle()
             rec.updatedAt = now
             try rec.update(db)
-            try Self.enqueueOutbox(db, kind: .recipeSave, entityId: rec.id, collectionId: rec.collectionId, now: now)
+            try Self.enqueueOutbox(
+                db, kind: .recipeSave, entityId: rec.id, collectionId: rec.collectionId, now: now, recipeStarred: rec.starred
+            )
             return rec.starred
         }
     }
@@ -306,10 +318,12 @@ public final class LibraryRepository: Sendable {
             try Self.assertCollectionWritable(db, collectionId: collectionId)
             for (index, recipeId) in orderedRecipeIds.enumerated() {
                 try db.execute(
-                    sql: "UPDATE recipes SET sort_order = ?, updated_at = ? WHERE id = ? AND collection_id = ?",
+                    sql: "UPDATE recipes SET sort_order = ?, updated_at = ? WHERE id = ? AND collection_id = ? AND deleted = 0",
                     arguments: [index, now, recipeId, collectionId]
                 )
-                try Self.enqueueOutbox(db, kind: .recipeReorder, entityId: recipeId, collectionId: collectionId, now: now)
+                if db.changesCount > 0 {
+                    try Self.enqueueOutbox(db, kind: .recipeReorder, entityId: recipeId, collectionId: collectionId, now: now)
+                }
             }
         }
     }
@@ -323,7 +337,7 @@ public final class LibraryRepository: Sendable {
                 sql: "UPDATE recipes SET deleted = 1, updated_at = ? WHERE id = ?",
                 arguments: [now, id]
             )
-            try db.execute(sql: "DELETE FROM recipe_embeddings WHERE recipe_id = ?", arguments: [id])
+            try Self.deleteRecipeDependents(db, ids: [id], evictingHousehold: false)
             try Self.enqueueOutbox(db, kind: .recipeDelete, entityId: id, collectionId: collectionId, now: now)
         }
     }
@@ -369,7 +383,7 @@ public final class LibraryRepository: Sendable {
                     shared_with_household_id = excluded.shared_with_household_id,
                     updated_at = excluded.updated_at,
                     deleted = excluded.deleted
-                WHERE NOT EXISTS (
+                WHERE recipe_collections.deleted = 0 AND NOT EXISTS (
                     SELECT 1 FROM outbox o
                     WHERE o.entity_id = excluded.id
                       AND o.kind IN ('collection_save', 'collection_delete')
@@ -403,14 +417,17 @@ public final class LibraryRepository: Sendable {
                     book_title, page_numbers, source_image_text, source_url, starred,
                     cover_image_path, has_content, ingredients, instructions, ingredients_text,
                     updated_at, deleted
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM recipe_collections WHERE id = ? AND deleted = 1)
                 ON CONFLICT(id) DO UPDATE SET
                     collection_id = excluded.collection_id,
                     title = excluded.title,
                     servings_amount = excluded.servings_amount,
                     servings_description = excluded.servings_description,
                     servings_amount_max = excluded.servings_amount_max,
-                    sort_order = excluded.sort_order,
+                    sort_order = CASE WHEN EXISTS (
+                        SELECT 1 FROM outbox WHERE entity_id = excluded.id AND kind = 'recipe_reorder'
+                    ) THEN recipes.sort_order ELSE excluded.sort_order END,
                     notes = excluded.notes,
                     parent_recipe_id = excluded.parent_recipe_id,
                     description = excluded.description,
@@ -420,7 +437,9 @@ public final class LibraryRepository: Sendable {
                     page_numbers = excluded.page_numbers,
                     source_image_text = excluded.source_image_text,
                     source_url = excluded.source_url,
-                    starred = excluded.starred,
+                    starred = CASE WHEN EXISTS (
+                        SELECT 1 FROM outbox WHERE entity_id = excluded.id AND kind = 'recipe_save' AND recipe_starred IS NOT NULL
+                    ) THEN recipes.starred ELSE excluded.starred END,
                     cover_image_path = excluded.cover_image_path,
                     has_content = excluded.has_content,
                     ingredients = COALESCE(excluded.ingredients, recipes.ingredients),
@@ -428,14 +447,14 @@ public final class LibraryRepository: Sendable {
                     ingredients_text = CASE WHEN excluded.ingredients IS NOT NULL THEN excluded.ingredients_text ELSE recipes.ingredients_text END,
                     updated_at = excluded.updated_at,
                     deleted = excluded.deleted
-                WHERE \(Self.recipeNotPendingSQL(idExpr: "excluded.id", collectionExpr: "excluded.collection_id"))
+                WHERE recipes.deleted = 0 AND \(Self.recipeGraphNotPendingSQL(idExpr: "excluded.id"))
                 """)
             // A pending local edit (e.g. a star toggle) on a card whose body hasn't
             // loaded still needs the body filled in, or it could never be edited/pushed.
             let fillBody = try db.makeStatement(sql: """
                 UPDATE recipes
                 SET ingredients = ?, instructions = ?, ingredients_text = ?, has_content = ?
-                WHERE id = ? AND (ingredients IS NULL OR instructions IS NULL)
+                WHERE id = ? AND deleted = 0 AND (ingredients IS NULL OR instructions IS NULL)
                 """)
             for r in records {
                 try stmt.execute(arguments: [
@@ -443,7 +462,7 @@ public final class LibraryRepository: Sendable {
                     r.sortOrder, r.notes, r.parentRecipeId, r.description, r.timeEstimate, r.equipment,
                     r.bookTitle, r.pageNumbers, r.sourceImageText, r.sourceUrl, r.starred,
                     r.coverImagePath, r.hasContent, r.ingredients, r.instructions, r.ingredientsText,
-                    r.updatedAt, r.deleted,
+                    r.updatedAt, r.deleted, r.collectionId,
                 ])
                 applied += db.changesCount
                 if let ing = r.ingredients, let inst = r.instructions {
@@ -467,10 +486,10 @@ public final class LibraryRepository: Sendable {
                     instructions = ?,
                     ingredients_text = ?,
                     has_content = ?
-                WHERE id = ?
+                WHERE id = ? AND deleted = 0
                   AND (
                     ingredients IS NULL OR instructions IS NULL
-                    OR \(Self.recipeNotPendingSQL(idExpr: "recipes.id", collectionExpr: "recipes.collection_id"))
+                    OR \(Self.recipeGraphNotPendingSQL(idExpr: "recipes.id"))
                   )
                 """)
             for u in updates {
@@ -737,14 +756,41 @@ public final class LibraryRepository: Sendable {
         }
     }
 
+    /// A different device may have already created this tag with its own ID.
+    /// Redirect a delete queued during the push to that canonical server row.
+    public func adoptServerTagId(localId: String, serverId: String) throws {
+        guard localId != serverId else { return }
+        try writer.write { db in
+            if var tag = try RecipeTagRecord.fetchOne(db, key: localId) {
+                _ = try tag.delete(db)
+                tag.id = serverId
+                try tag.save(db)
+            }
+            let deleteKind = OutboxKind.recipeTagDelete.rawValue
+            try db.execute(sql: """
+                INSERT INTO local_delete_tombstones (entity_id, kind, deleted_at)
+                SELECT ?, kind, deleted_at FROM local_delete_tombstones WHERE entity_id = ? AND kind = ?
+                ON CONFLICT(entity_id, kind) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+                """, arguments: [serverId, localId, deleteKind])
+            try db.execute(
+                sql: "DELETE FROM local_delete_tombstones WHERE entity_id = ? AND kind = ?",
+                arguments: [localId, deleteKind]
+            )
+            try db.execute(
+                sql: "UPDATE outbox SET entity_id = ? WHERE entity_id = ? AND kind IN ('recipe_tag_save', 'recipe_tag_delete')",
+                arguments: [serverId, localId]
+            )
+        }
+    }
+
     public func listAllTagsWithCounts(ownerId: String) throws -> [(label: String, count: Int)] {
         try writer.read { db in
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT label, COUNT(DISTINCT recipe_id) AS cnt
-                    FROM recipe_tags
-                    WHERE deleted = 0 AND (owner_id = ? OR shared_with_household_id IS NOT NULL)
+                    SELECT t.label, COUNT(DISTINCT t.recipe_id) AS cnt
+                    FROM recipe_tags t JOIN recipes r ON r.id = t.recipe_id
+                    WHERE t.deleted = 0 AND r.deleted = 0 AND (t.owner_id = ? OR t.shared_with_household_id IS NOT NULL)
                     GROUP BY label
                     ORDER BY cnt DESC, label ASC
                     """,
@@ -870,10 +916,34 @@ public final class LibraryRepository: Sendable {
 
     public func resetHouseholdWatermarks(ownerId: String) throws {
         try writer.write { db in
-            try db.execute(
-                sql: "DELETE FROM sync_state WHERE topic LIKE ?",
-                arguments: ["household_%:\(ownerId):%"]
-            )
+            try Self.deleteHouseholdWatermarks(db, ownerId: ownerId)
+        }
+    }
+
+    /// Sharing changes can make existing rows visible without bumping their timestamps.
+    public func updateHouseholdSharingScope(ownerId: String, householdId: String?, sharingOwnerIds: [String]) throws {
+        let topic = "household_members:\(ownerId)"
+        let scope = SyncStateRecord(
+            topic: topic, highWaterTs: householdId ?? "", highWaterId: sharingOwnerIds.sorted().joined(separator: ",")
+        )
+        try writer.write { db in
+            let previous = try SyncStateRecord.fetchOne(db, key: topic)
+            guard previous?.highWaterTs != scope.highWaterTs || previous?.highWaterId != scope.highWaterId else { return }
+            try Self.deleteHouseholdWatermarks(db, ownerId: ownerId)
+            try scope.save(db)
+        }
+    }
+
+    private static func deleteHouseholdWatermarks(_ db: Database, ownerId: String) throws {
+        try db.execute(
+            sql: #"DELETE FROM sync_state WHERE topic LIKE ? ESCAPE '\'"#,
+            arguments: ["household\\_%:\(escapeLike(ownerId)):%"]
+        )
+    }
+
+    public func pendingRecipeStarred(outboxId: Int64) throws -> Bool? {
+        try writer.read { db in
+            try Bool.fetchOne(db, sql: "SELECT recipe_starred FROM outbox WHERE id = ?", arguments: [outboxId])
         }
     }
 
@@ -920,8 +990,8 @@ public final class LibraryRepository: Sendable {
         guard !ids.isEmpty else { return [] }
         return try writer.read { db in
             var result: Set<String> = []
-            for start in stride(from: 0, to: ids.count, by: 500) {
-                let slice = Array(ids[start..<min(start + 500, ids.count)])
+            for start in stride(from: 0, to: ids.count, by: 400) {
+                let slice = Array(ids[start..<min(start + 400, ids.count)])
                 let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
                 var args: [any DatabaseValueConvertible] = [kind.rawValue]
                 args.append(contentsOf: slice)
@@ -1006,7 +1076,8 @@ public final class LibraryRepository: Sendable {
         _ records: [R],
         id: (R) -> String,
         saveKind: OutboxKind,
-        deleteKind: OutboxKind
+        deleteKind: OutboxKind,
+        shouldApply: (Database, R) throws -> Bool = { _, _ in true }
     ) throws -> Int {
         guard !records.isEmpty else { return 0 }
         let ids = records.map(id)
@@ -1014,6 +1085,7 @@ public final class LibraryRepository: Sendable {
             let blocked = try Self.blockedIds(db, ids: ids, saveKind: saveKind, deleteKind: deleteKind)
             var applied = 0
             for r in records where !blocked.contains(id(r)) {
+                guard try shouldApply(db, r) else { continue }
                 try r.save(db)
                 applied += 1
             }
@@ -1023,7 +1095,18 @@ public final class LibraryRepository: Sendable {
 
     @discardableResult
     public func applyPulledRecipeTags(_ records: [RecipeTagRecord]) throws -> Int {
-        try applyPulled(records, id: \.id, saveKind: .recipeTagSave, deleteKind: .recipeTagDelete)
+        try applyPulled(records, id: \.id, saveKind: .recipeTagSave, deleteKind: .recipeTagDelete) { db, tag in
+            let duplicateIds = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM recipe_tags WHERE owner_id = ? AND recipe_id = ? AND label = ? AND id <> ?",
+                arguments: [tag.ownerId, tag.recipeId, tag.label, tag.id]
+            )
+            guard try Self.blockedIds(db, ids: duplicateIds, saveKind: .recipeTagSave, deleteKind: .recipeTagDelete).isEmpty else {
+                return false
+            }
+            try Self.deleteIds(db, table: "recipe_tags", ids: duplicateIds)
+            return true
+        }
     }
 
     @discardableResult
@@ -1033,7 +1116,12 @@ public final class LibraryRepository: Sendable {
 
     @discardableResult
     public func applyPulledCollectionNotes(_ records: [CollectionNoteRecord]) throws -> Int {
-        try applyPulled(records, id: \.id, saveKind: .collectionNoteSave, deleteKind: .collectionNoteDelete)
+        try applyPulled(records, id: \.id, saveKind: .collectionNoteSave, deleteKind: .collectionNoteDelete) { db, note in
+            guard let collectionId = note.collectionId else { return true }
+            return try Bool.fetchOne(
+                db, sql: "SELECT deleted FROM recipe_collections WHERE id = ?", arguments: [collectionId]
+            ) != true
+        }
     }
 
     @discardableResult
@@ -1088,11 +1176,13 @@ public final class LibraryRepository: Sendable {
                 sql: "SELECT id FROM recipe_collections WHERE \(whereSql)",
                 arguments: StatementArguments(keepArgs)
             )
-            try Self.hardDeleteRecipes(db, inCollections: staleCollections)
+            try Self.hardDeleteRecipes(db, inCollections: staleCollections, evictingHousehold: true)
+            var removed = 0
             for table in ["recipe_collections", "cooking_events", "recipe_tags", "collection_notes"] {
                 try db.execute(sql: "DELETE FROM \(table) WHERE \(whereSql)", arguments: StatementArguments(keepArgs))
+                removed += db.changesCount
             }
-            return staleCollections.count
+            return removed
         }
     }
 
@@ -1116,18 +1206,33 @@ public final class LibraryRepository: Sendable {
             let localIds = try String.fetchAll(db, sql: q.idsSql, arguments: q.args)
             let missing = localIds.filter { !serverIds.contains($0) }
             guard !missing.isEmpty else { return 0 }
-            let pending = try Set(String.fetchAll(
-                db,
-                sql: "SELECT entity_id FROM outbox WHERE kind IN (\(q.pendingKinds.map { "'\($0.rawValue)'" }.joined(separator: ",")))"
-            ))
+            var pending = Set<String>()
+            if !q.pendingKinds.isEmpty {
+                let placeholders = q.pendingKinds.map { _ in "?" }.joined(separator: ",")
+                pending = try Set(String.fetchAll(
+                    db, sql: "SELECT entity_id FROM outbox WHERE kind IN (\(placeholders))",
+                    arguments: StatementArguments(q.pendingKinds.map(\.rawValue))
+                ))
+            }
+            if case .ownCollections = scope {
+                pending.formUnion(try String.fetchAll(db, sql: """
+                    SELECT collection_id FROM outbox
+                    WHERE collection_id IS NOT NULL AND kind IN ('recipe_save', 'recipe_reorder', 'collection_note_save')
+                    """))
+            }
             let zombies = missing.filter { !pending.contains($0) }
             guard !zombies.isEmpty else { return 0 }
             switch q.table {
             case "recipe_collections":
-                try Self.hardDeleteRecipes(db, inCollections: zombies)
+                let evictingHousehold: Bool
+                if case .householdCollections = scope { evictingHousehold = true } else { evictingHousehold = false }
+                try Self.hardDeleteRecipes(db, inCollections: zombies, evictingHousehold: evictingHousehold)
+                try Self.deleteCollectionNotes(db, collectionIds: zombies)
                 try Self.deleteIds(db, table: "recipe_collections", ids: zombies)
             case "recipes":
-                try Self.hardDeleteRecipes(db, ids: zombies)
+                let evictingHousehold: Bool
+                if case .householdRecipes = scope { evictingHousehold = true } else { evictingHousehold = false }
+                try Self.hardDeleteRecipes(db, ids: zombies, evictingHousehold: evictingHousehold)
             default:
                 try Self.deleteIds(db, table: q.table, ids: zombies)
             }
@@ -1222,18 +1327,32 @@ public final class LibraryRepository: Sendable {
         }
     }
 
-    private static func hardDeleteRecipes(_ db: Database, ids: [String]) throws {
+    private static func deleteRecipeDependents(_ db: Database, ids: [String], evictingHousehold: Bool) throws {
         for start in stride(from: 0, to: ids.count, by: 500) {
             let slice = Array(ids[start..<min(start + 500, ids.count)])
             let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
             let args = StatementArguments(slice)
             try db.execute(sql: "DELETE FROM recipe_embeddings WHERE recipe_id IN (\(ph))", arguments: args)
-            try db.execute(sql: "DELETE FROM recipe_tags WHERE recipe_id IN (\(ph))", arguments: args)
-            try db.execute(sql: "DELETE FROM recipes WHERE id IN (\(ph))", arguments: args)
+            try db.execute(sql: "DELETE FROM recipe_views WHERE recipe_id IN (\(ph))", arguments: args)
+            if !evictingHousehold {
+                try db.execute(sql: """
+                    DELETE FROM outbox WHERE kind = 'recipe_tag_save' AND entity_id IN (
+                        SELECT id FROM recipe_tags WHERE recipe_id IN (\(ph))
+                    )
+                    """, arguments: args)
+                try db.execute(sql: "DELETE FROM recipe_tags WHERE recipe_id IN (\(ph))", arguments: args)
+                try db.execute(sql: "DELETE FROM conversion_rules WHERE recipe_id IN (\(ph))", arguments: args)
+                try db.execute(sql: "UPDATE cooking_events SET recipe_id = NULL WHERE recipe_id IN (\(ph))", arguments: args)
+            }
         }
     }
 
-    private static func hardDeleteRecipes(_ db: Database, inCollections collectionIds: [String]) throws {
+    private static func hardDeleteRecipes(_ db: Database, ids: [String], evictingHousehold: Bool) throws {
+        try deleteRecipeDependents(db, ids: ids, evictingHousehold: evictingHousehold)
+        try deleteIds(db, table: "recipes", ids: ids)
+    }
+
+    private static func hardDeleteRecipes(_ db: Database, inCollections collectionIds: [String], evictingHousehold: Bool) throws {
         guard !collectionIds.isEmpty else { return }
         var recipeIds: [String] = []
         for start in stride(from: 0, to: collectionIds.count, by: 500) {
@@ -1245,19 +1364,26 @@ public final class LibraryRepository: Sendable {
                 arguments: StatementArguments(slice)
             )
         }
-        try hardDeleteRecipes(db, ids: recipeIds)
+        try hardDeleteRecipes(db, ids: recipeIds, evictingHousehold: evictingHousehold)
+    }
+
+    private static func deleteCollectionNotes(_ db: Database, collectionIds: [String]) throws {
+        for start in stride(from: 0, to: collectionIds.count, by: 500) {
+            let slice = Array(collectionIds[start..<min(start + 500, collectionIds.count)])
+            let ph = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            try db.execute(sql: "DELETE FROM collection_notes WHERE collection_id IN (\(ph))", arguments: StatementArguments(slice))
+        }
     }
 
     // MARK: - Internal Helpers
 
-    /// SQL predicate: the recipe has no unpushed local edit (its own save/delete/reorder,
-    /// or a pending delete of its collection, which soft-deletes the recipes locally).
-    private static func recipeNotPendingSQL(idExpr: String, collectionExpr: String) -> String {
+    /// A star or reorder patch can coexist with the latest server body.
+    private static func recipeGraphNotPendingSQL(idExpr: String) -> String {
         """
         NOT EXISTS (
             SELECT 1 FROM outbox o
-            WHERE (o.entity_id = \(idExpr) AND o.kind IN ('recipe_save', 'recipe_delete', 'recipe_reorder'))
-               OR (o.entity_id = \(collectionExpr) AND o.kind = 'collection_delete')
+            WHERE o.entity_id = \(idExpr)
+              AND (o.kind = 'recipe_delete' OR (o.kind = 'recipe_save' AND o.recipe_starred IS NULL))
         )
         """
     }
@@ -1304,16 +1430,30 @@ public final class LibraryRepository: Sendable {
         kind: OutboxKind,
         entityId: String,
         collectionId: String?,
-        now: Int64
+        now: Int64,
+        recipeStarred: Bool? = nil
     ) throws {
         try db.execute(
-            sql: "INSERT INTO outbox (kind, entity_id, collection_id, enqueued_at) VALUES (?, ?, ?, ?)",
-            arguments: [kind.rawValue, entityId, collectionId, now]
+            sql: "INSERT INTO outbox (kind, entity_id, collection_id, enqueued_at, recipe_starred) VALUES (?, ?, ?, ?, ?)",
+            arguments: [kind.rawValue, entityId, collectionId, now, recipeStarred]
         )
         if kind.isHardDelete {
             try db.execute(
                 sql: "INSERT OR REPLACE INTO local_delete_tombstones (entity_id, kind, deleted_at) VALUES (?, ?, ?)",
                 arguments: [entityId, kind.rawValue, now]
+            )
+        }
+        let restoredKind: OutboxKind?
+        switch kind {
+        case .conversionRuleSave: restoredKind = .conversionRuleDelete
+        case .cookingEventSave: restoredKind = .cookingEventDelete
+        case .collectionNoteSave: restoredKind = .collectionNoteDelete
+        default: restoredKind = nil
+        }
+        if let restoredKind {
+            try db.execute(
+                sql: "DELETE FROM local_delete_tombstones WHERE entity_id = ? AND kind = ?",
+                arguments: [entityId, restoredKind.rawValue]
             )
         }
     }
