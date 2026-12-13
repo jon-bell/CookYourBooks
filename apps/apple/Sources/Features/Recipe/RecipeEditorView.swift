@@ -494,9 +494,9 @@ struct RecipeEditorView: View {
     }
 
     /// Keep concurrent updates to fields left untouched in this editor.
-    private func merged(_ draft: RecipeFields, original: RecipeFields, current: RecipeFields) throws -> RecipeFields {
+    private nonisolated func merged(_ draft: RecipeFields, original: RecipeFields, current: RecipeFields) throws -> RecipeFields {
         var next = current
-        func merge<Value: Equatable>(_ field: WritableKeyPath<RecipeFields, Value>) throws {
+        func merge<Value: Equatable & Sendable>(_ field: WritableKeyPath<RecipeFields, Value>) throws {
             let edited = draft[keyPath: field]
             let before = original[keyPath: field]
             let latest = current[keyPath: field]
