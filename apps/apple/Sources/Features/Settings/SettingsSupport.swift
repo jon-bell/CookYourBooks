@@ -88,13 +88,13 @@ struct SettingsMessage: View {
 
 enum SettingsFormat {
     static func usd(micros: Int64) -> String {
-        let dollars = Double(micros) / 1_000_000
+        let dollars = Decimal(micros) / 1_000_000
         let f = NumberFormatter()
         f.numberStyle = .currency
         f.currencyCode = "USD"
-        f.maximumFractionDigits = dollars != 0 && abs(dollars) < 0.01 ? 4 : 2
+        f.maximumFractionDigits = micros != 0 && micros.magnitude < 10_000 ? 6 : 2
         f.minimumFractionDigits = 2
-        return f.string(from: NSNumber(value: dollars)) ?? String(format: "$%.2f", dollars)
+        return f.string(from: NSDecimalNumber(decimal: dollars)) ?? "$\(dollars)"
     }
 
     static func bytes(_ n: Int64) -> String {
@@ -138,33 +138,23 @@ enum AppBuildInfo {
     }
 }
 
-/// Web base URL for links that must open on any device (invite links).
+/// Invite links open the web join page on any device.
 enum WebLinks {
-    static let base = URL(string: "https://cookyourbooks.app")!
-
-    static func householdInvite(token: String) -> URL {
-        var comps = URLComponents(url: base.appendingPathComponent("household/join"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "token", value: token)]
-        return comps.url!
+    static func householdInvite(token: String) -> URL? {
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "cookyourbooks.app"
+        parts.path = "/household/join"
+        parts.queryItems = [URLQueryItem(name: "token", value: token)]
+        return parts.url
     }
+}
 
-    static func appHouseholdInvite(token: String) -> URL {
-        var comps = URLComponents()
-        comps.scheme = "cookyourbooks"
-        comps.host = "household"
-        comps.path = "/join"
-        comps.queryItems = [URLQueryItem(name: "token", value: token)]
-        return comps.url!
-    }
-
-    /// Accepts a bare token or any pasted invite link (`…?token=` / `…?code=`).
-    static func extractInviteToken(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let comps = URLComponents(string: trimmed),
-           let token = comps.queryItems?.first(where: { $0.name == "token" || $0.name == "code" })?.value,
-           !token.isEmpty {
-            return token
+extension AppModel {
+    /// A concurrent request to sync is ignored by AppModel while a cycle runs.
+    func waitForCurrentSync() async throws {
+        while isSyncing {
+            try await Task.sleep(for: .milliseconds(100))
         }
-        return trimmed
     }
 }

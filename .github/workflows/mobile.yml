@@ -10,12 +10,9 @@ on:
       - 'apps/apple/**'
       - 'Packages/CookYourBooksKit/**'
       - '.github/workflows/mobile.yml'
-  # PRs: unsigned iOS Simulator build of the native app as a sanity check
-  # (plus the legacy Capacitor sync check when its wrapper changes).
+  # Native PR builds run in swift.yml on GitHub-hosted runners.
   pull_request:
     paths:
-      - 'apps/apple/**'
-      - 'Packages/CookYourBooksKit/**'
       - 'apps/mobile/**'
       - '.github/workflows/mobile.yml'
   workflow_dispatch:
@@ -37,17 +34,15 @@ on:
         default: false
         type: boolean
 
-concurrency:
-  group: mobile-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
   capacitor-sync:
     name: Capacitor sync (Linux)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'sync')
     runs-on: ripley-cloud-linux-x64
     timeout-minutes: 15
-    # Always runs on push/PR. Confirms the web build + capacitor config
-    # stay consistent without needing Xcode or the Android SDK.
     steps:
       - uses: actions/checkout@v4
 
@@ -79,130 +74,18 @@ jobs:
         # the webDir reference. Exits 0 as long as the config parses.
         run: pnpm --filter @cookyourbooks/mobile exec cap sync
 
-  ios:
-    name: Native iOS app (apps/apple) — simulator check / TestFlight / App Store
-    # Builds the native Swift app in apps/apple (XcodeGen + fastlane). The
-    # legacy Capacitor project in apps/mobile/ios no longer ships.
-    #   - PRs touching apps/apple / CookYourBooksKit → unsigned simulator build
-    #   - push to main                → fastlane beta (auto-ship to TestFlight)
-    #   - workflow_dispatch=ios       → same as PR (unsigned simulator)
-    #   - workflow_dispatch=ios-beta  → fastlane beta (manual TestFlight ship)
-    #   - workflow_dispatch=ios-release → fastlane release (App Store submit)
-    if: |
-      github.event_name == 'push' ||
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'ios-beta' || inputs.platform == 'ios-release'))
+  ios-check:
+    name: Native iOS Simulator build
+    if: github.event_name == 'workflow_dispatch' && inputs.platform == 'ios'
     runs-on: [self-hosted, macOS, X64, cyb-mac]
-    timeout-minutes: 60
-    env:
-      LANG: en_US.UTF-8
-      # True for the two signed paths (TestFlight on push to main, App Store
-      # on dispatch=ios-release); false for the unsigned simulator check.
-      SHIP: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios-beta' || inputs.platform == 'ios-release')) }}
-      # Fastlane secrets — see .github/RUNNERS.md for how these are stored.
-      # Bundler/fastlane steps below prefix commands with `env -u GEM_PATH
-      # -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME -u IRBRC -u rvm_path` to
-      # strip RVM pollution that breaks brew-installed Ruby/fastlane. We
-      # can't blank these at the job level (empty string ≠ unset).
-      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
-      # Sentry dSYM upload. Org + project slugs aren't sensitive — only
-      # the auth token is (these match the Fastfile defaults; set here
-      # explicitly so the env is self-documenting).
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-      SENTRY_ORG: cyb
-      SENTRY_PROJECT_MOBILE: cyb-capacitor
-      CYB_ASC_KEY_ID: ${{ secrets.CYB_ASC_KEY_ID }}
-      CYB_ASC_ISSUER_ID: ${{ secrets.CYB_ASC_ISSUER_ID }}
-      # Hosted Supabase project the shipped app talks to. `fastlane
-      # generate_project` writes these verbatim into the generated
-      # Info.plist with PlistBuddy; `beta`/`release` refuse to run if
-      # they're missing or point at localhost.
-      SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-      SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-      # Login password for the cyb-mac runner user. The launchd-spawned
-      # actions runner can't read this from the local keychain (different
-      # security domain than the user's GUI session), so we surface it as
-      # a workflow secret. Used to unlock the login keychain and set the
-      # codesign partition list before fastlane signs anything.
-      MAC_LOGIN_PASSWORD: ${{ secrets.MAC_LOGIN_PASSWORD }}
-      # Match auto-detects this env var and uses it for keychain ops
-      # (unlock + set-key-partition-list after import).
-      MATCH_KEYCHAIN_PASSWORD: ${{ secrets.MAC_LOGIN_PASSWORD }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history needed: `fastlane bump_build` derives the
-          # CURRENT_PROJECT_VERSION from `git rev-list --count HEAD`.
-          # A shallow clone returns 1, which is less than every build
-          # already on TestFlight, so pilot fails with "bundle version
-          # must be higher than the previously uploaded version".
-          fetch-depth: 0
-
-      - name: Pre-job cleanup (DerivedData, fastlane build dir, sim caches)
-        # The runner Mac is single-tenant, so DerivedData + fastlane build
-        # output accumulates GB/run across builds. Nuke anything older than
-        # 2 days so disk usage stays bounded without losing the warm cache
-        # for back-to-back PRs.
-        run: |
-          set +e
-          find ~/Library/Developer/Xcode/DerivedData -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf {} +
-          find "$GITHUB_WORKSPACE/apps/apple/build" -mindepth 1 -mtime +2 -exec rm -rf {} + 2>/dev/null
-          # Shut down any simulators left booted by a previous job /
-          # local dev session. A booted sim keeps its mediaanalysisd
-          # alive, which on a busy day pegs 5-6 cores indexing the sim's
-          # photo library and starves this build of CPU. Idempotent
-          # no-op if nothing is booted.
-          xcrun simctl shutdown all 2>/dev/null
-          # Pre-flight: confirm the login keychain is unlocked. The
-          # LaunchAgent at scripts/runner/app.cookyourbooks.unlock-keychain.plist
-          # should keep it unlocked across reboots; this surfaces a clear
-          # error if it isn't (instead of an opaque codesign failure later).
-          if [ "$SHIP" = "true" ] && ! security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | grep -q 'Apple Distribution'; then
-            echo "::warning::Apple Distribution identity not visible in login keychain. Run scripts/runner/install-launch-agents.sh."
-          fi
-          df -h / | tail -1
-          true
-
-      - name: Ensure XcodeGen is installed
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-          xcodegen --version
-
-      - name: Decode App Store Connect API key (.p8)
-        if: env.SHIP == 'true'
-        # The .p8 PEM file can't be stored directly as a secret (newlines
-        # get mangled). Store the base64-encoded contents in
-        # CYB_ASC_KEY_P8_BASE64 and decode at job start.
-        run: |
-          mkdir -p "$RUNNER_TEMP/asc"
-          echo "${{ secrets.CYB_ASC_KEY_P8_BASE64 }}" | base64 --decode \
-            > "$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8"
-          echo "CYB_ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
-
-      - name: Install fastlane + plugins (via bundler)
-        if: env.SHIP == 'true'
-        # Brew-installed fastlane doesn't carry plugin gems on its path,
-        # so we vendor them per-job via Gemfile + Gemfile.lock. Bundler
-        # itself ships with brew Ruby — system Ruby 2.6 is too old for
-        # modern fastlane (>=2.7).
+          persist-credentials: false
+      - run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Build unsigned iOS app
         working-directory: apps/apple
-        run: |
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            PATH="/usr/local/opt/ruby/bin:$PATH" \
-            bundle config set --local path 'vendor/bundle'
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            PATH="/usr/local/opt/ruby/bin:$PATH" \
-            bundle install --jobs 4
-
-      - name: PR / dispatch=ios — unsigned iOS Simulator build (sanity)
-        if: env.SHIP != 'true'
-        working-directory: apps/apple
-        # Smoke-only Debug build. Real release archives go through
-        # `fastlane beta` below on push to main.
         run: |
           xcodegen generate
           xcodebuild \
@@ -211,59 +94,100 @@ jobs:
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath ./ci-build-ios \
+            -derivedDataPath "$RUNNER_TEMP/cyb-ios" \
             build
 
-      - name: Unlock keychain + apply codesign partition list
-        if: env.SHIP == 'true'
-        # The launchd-spawned actions runner inherits a security domain
-        # where the login keychain may be locked. Unlock it explicitly
-        # and re-apply the partition list so codesign can use the
-        # private key non-interactively. Match's `keychain_password`
-        # parameter is supposed to do this during the .p12 import, but
-        # we've observed it failing silently — this is the reliable
-        # fallback.
+  ios:
+    name: Signed native iOS release
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios-beta' || inputs.platform == 'ios-release')))
+    runs-on: [self-hosted, macOS, X64, cyb-mac]
+    concurrency:
+      group: apple-app-store-connect
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      LANG: en_US.UTF-8
+      BUNDLE_FROZEN: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Clean old build outputs
         run: |
-          security unlock-keychain -p "$MAC_LOGIN_PASSWORD" ~/Library/Keychains/login.keychain-db
-          security set-keychain-settings -l ~/Library/Keychains/login.keychain-db
+          find "$HOME/Library/Developer/Xcode/DerivedData" -mindepth 1 -maxdepth 1 \
+            -name 'CookYourBooks-*' -mtime +2 -exec rm -rf {} + 2>/dev/null || true
+          find "$HOME/Library/Developer/Xcode/Archives" -type d \
+            -name 'CookYourBooks*.xcarchive' -mtime +7 -prune -exec rm -rf {} + 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen --version
+
+      - name: Install locked Fastlane and plugins
+        working-directory: apps/apple
+        run: |
+          unset GEM_PATH GEM_HOME RUBY_VERSION MY_RUBY_HOME IRBRC rvm_path
+          export PATH="/usr/local/opt/ruby/bin:$PATH"
+          bundler_version=$(awk '/^BUNDLED WITH$/{getline; print $1}' Gemfile.lock)
+          gem list -i bundler -v "$bundler_version" >/dev/null ||
+            gem install bundler -v "$bundler_version" --no-document
+          bundle "_${bundler_version}_" config set --local path vendor/bundle
+          bundle "_${bundler_version}_" install --jobs 4
+
+      - name: Sign, upload, and distribute or submit
+        working-directory: apps/apple
+        env:
+          ASC_KEY_P8_BASE64: ${{ secrets.CYB_ASC_KEY_P8_BASE64 }}
+          CYB_ASC_KEY_ID: ${{ secrets.CYB_ASC_KEY_ID }}
+          CYB_ASC_ISSUER_ID: ${{ secrets.CYB_ASC_ISSUER_ID }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_KEYCHAIN_PASSWORD: ${{ secrets.MAC_LOGIN_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          RELEASE_LANE: ${{ inputs.platform == 'ios-release' && 'release' || 'beta' }}
+        run: |
+          : "${ASC_KEY_P8_BASE64:?Missing ASC key}" "${CYB_ASC_KEY_ID:?Missing ASC key ID}" "${CYB_ASC_ISSUER_ID:?Missing ASC issuer ID}"
+          : "${MATCH_KEYCHAIN_PASSWORD:?Missing login keychain password}"
+          unset GEM_PATH GEM_HOME RUBY_VERSION MY_RUBY_HOME IRBRC rvm_path
+          export PATH="/usr/local/opt/ruby/bin:$PATH"
+          umask 077
+          asc_dir=$(mktemp -d "$RUNNER_TEMP/cyb-asc.XXXXXXXX")
+          trap 'rm -rf "$asc_dir"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export CYB_ASC_KEY_PATH="$asc_dir/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$CYB_ASC_KEY_PATH"
+          unset ASC_KEY_P8_BASE64
+          openssl pkey -in "$CYB_ASC_KEY_PATH" -noout
+
+          security unlock-keychain -p "$MATCH_KEYCHAIN_PASSWORD" "$HOME/Library/Keychains/login.keychain-db"
+          security set-keychain-settings -l "$HOME/Library/Keychains/login.keychain-db"
           security set-key-partition-list \
             -S apple-tool:,apple:,codesign: \
             -s \
-            -k "$MAC_LOGIN_PASSWORD" \
-            ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
-          security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db | head -3
-
-      - name: Push to main / dispatch=ios-beta — fastlane beta (TestFlight)
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-beta')
-        working-directory: apps/apple
-        run: |
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            PATH="/usr/local/opt/ruby/bin:$PATH" \
-            bundle exec fastlane beta
-
-      - name: Dispatch=ios-release — fastlane release (App Store submit)
-        if: github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-release'
-        working-directory: apps/apple
-        run: |
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            PATH="/usr/local/opt/ruby/bin:$PATH" \
-            bundle exec fastlane release
-
-      - name: Clean up decoded ASC key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8"
+            -k "$MATCH_KEYCHAIN_PASSWORD" \
+            "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 || true
+          bundler_version=$(awk '/^BUNDLED WITH$/{getline; print $1}' Gemfile.lock)
+          bundle "_${bundler_version}_" exec fastlane "$RELEASE_LANE"
 
   ios-screenshots:
     name: App Store screenshots (simulator)
-    # On demand only: workflow_dispatch with platform=ios-screenshots. Builds a
-    # screenshot flavour of the app, drives it on throwaway 6.9" iPhone + 13"
-    # iPad simulators as the demo account, and uploads the PNGs as an
-    # artifact. Set `upload_screenshots` to also push them to App Store
-    # Connect (replaces the current screenshots on the editable version).
-    if: github.event_name == 'workflow_dispatch' && inputs.platform == 'ios-screenshots'
+    # The screenshot driver currently captures the legacy Capacitor app
+    # on iPhone and iPad simulators. Uploading the artifact to App Store
+    # Connect requires the explicit upload_screenshots input.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.platform == 'ios-screenshots'
     runs-on: [self-hosted, macOS, X64, cyb-mac]
+    concurrency:
+      group: apple-app-store-connect
+      cancel-in-progress: false
     timeout-minutes: 60
     env:
       LANG: en_US.UTF-8
@@ -272,8 +196,6 @@ jobs:
       # Demo account the driver signs in as (also the App Review demo login).
       CYB_SCREENSHOT_EMAIL: ${{ secrets.CYB_SCREENSHOT_EMAIL }}
       CYB_SCREENSHOT_PASSWORD: ${{ secrets.CYB_SCREENSHOT_PASSWORD }}
-      CYB_ASC_KEY_ID: ${{ secrets.CYB_ASC_KEY_ID }}
-      CYB_ASC_ISSUER_ID: ${{ secrets.CYB_ASC_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -336,17 +258,32 @@ jobs:
 
       - name: Upload to App Store Connect
         if: inputs.upload_screenshots
-        working-directory: apps/mobile/ios
+        working-directory: apps/apple
+        env:
+          ASC_KEY_P8_BASE64: ${{ secrets.CYB_ASC_KEY_P8_BASE64 }}
+          CYB_ASC_KEY_ID: ${{ secrets.CYB_ASC_KEY_ID }}
+          CYB_ASC_ISSUER_ID: ${{ secrets.CYB_ASC_ISSUER_ID }}
+          BUNDLE_FROZEN: 'true'
         run: |
-          mkdir -p "$RUNNER_TEMP/asc"
-          echo "${{ secrets.CYB_ASC_KEY_P8_BASE64 }}" | base64 --decode \
-            > "$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8"
-          export CYB_ASC_KEY_PATH="$RUNNER_TEMP/asc/AuthKey_${CYB_ASC_KEY_ID}.p8"
-          env -u GEM_PATH -u GEM_HOME -u RUBY_VERSION -u MY_RUBY_HOME \
-              -u IRBRC -u rvm_path \
-            PATH="/usr/local/opt/ruby/bin:$PATH" \
-            sh -c 'bundle config set --local path vendor/bundle && bundle install --jobs 4 && bundle exec fastlane upload_screenshots'
-          rm -f "$CYB_ASC_KEY_PATH"
+          : "${ASC_KEY_P8_BASE64:?Missing ASC key}" "${CYB_ASC_KEY_ID:?Missing ASC key ID}" "${CYB_ASC_ISSUER_ID:?Missing ASC issuer ID}"
+          unset GEM_PATH GEM_HOME RUBY_VERSION MY_RUBY_HOME IRBRC rvm_path
+          export PATH="/usr/local/opt/ruby/bin:$PATH"
+          bundler_version=$(awk '/^BUNDLED WITH$/{getline; print $1}' Gemfile.lock)
+          gem list -i bundler -v "$bundler_version" >/dev/null ||
+            gem install bundler -v "$bundler_version" --no-document
+          bundle "_${bundler_version}_" config set --local path vendor/bundle
+          bundle "_${bundler_version}_" install --jobs 4
+
+          umask 077
+          asc_dir=$(mktemp -d "$RUNNER_TEMP/cyb-asc.XXXXXXXX")
+          trap 'rm -rf "$asc_dir"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          export CYB_ASC_KEY_PATH="$asc_dir/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$CYB_ASC_KEY_PATH"
+          unset ASC_KEY_P8_BASE64
+          openssl pkey -in "$CYB_ASC_KEY_PATH" -noout
+          bundle "_${bundler_version}_" exec fastlane upload_screenshots
 
   android:
     name: Build Android

@@ -22,9 +22,10 @@ struct ImportBatchDetailView: View {
     @State private var errorMessage: String?
     @State private var infoMessage: String?
 
-    init(batchId: String, initialBatch: ImportBatch? = nil) {
+    init(batchId: String, initialBatch: ImportBatch? = nil, initialMessage: String? = nil) {
         self.batchId = batchId
         _batch = State(initialValue: initialBatch)
+        _infoMessage = State(initialValue: initialMessage)
     }
 
     var body: some View {
@@ -35,7 +36,7 @@ struct ImportBatchDetailView: View {
             if readyItems.count > 0 { acceptSection }
             itemsSection
         }
-        .navigationTitle(batch?.name.isEmpty == false ? batch!.name : "Import Batch")
+        .navigationTitle(batch.flatMap { $0.name.isEmpty ? nil : $0.name } ?? "Import Batch")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await load() } } label: {
@@ -48,7 +49,7 @@ struct ImportBatchDetailView: View {
             await loadModels()
             // Poll every 3s while the worker owns any item; slow to 20s once idle.
             while !Task.isCancelled {
-                await load()
+                if !isWorking { await load() }
                 try? await Task.sleep(for: .seconds(inFlightCount > 0 ? 3 : 20))
             }
         }
@@ -88,7 +89,7 @@ struct ImportBatchDetailView: View {
             } label: {
                 Label("Retry Refused Pages", systemImage: "arrow.uturn.forward")
             }
-            .disabled(isWorking || (savedModels.isEmpty == false && retryModelId.isEmpty && !(batch?.hasFallback ?? false)))
+            .disabled(isWorking || (retryModelId.isEmpty && !(batch?.hasFallback ?? false)))
         } header: {
             Text("Model Refusals")
         } footer: {
@@ -151,11 +152,15 @@ struct ImportBatchDetailView: View {
 
     // MARK: Derived
 
-    private var inFlightCount: Int { items.filter { $0.status.isInFlight || $0.status == .awaitingGrouping }.count }
+    private var inFlightCount: Int { items.filter { $0.status.isInFlight }.count }
     private var readyItems: [ImportItem] { items.filter { $0.isReadyForReview && $0.kind == ImportPageKind.recipe.rawValue } }
     private var readyDraftCount: Int { readyItems.reduce(0) { $0 + $1.parsedDrafts.count } }
-    private var recitationCount: Int { items.filter(\.isRecitationRefusal).count }
-    private var failedOtherCount: Int { items.filter { $0.status == .ocrFailed && !$0.isRecitationRefusal }.count }
+    private var recitationCount: Int { items.filter(isRefused).count }
+
+    private func isRefused(_ item: ImportItem) -> Bool {
+        item.isRecitationRefusal || (item.status == .ocrFailed && attempts[item.id]?.last?.isRecitation == true)
+    }
+    private var failedOtherCount: Int { items.filter { $0.status == .ocrFailed && !isRefused($0) }.count }
     private var doneCount: Int { items.filter { $0.status == .reviewed }.count }
 
     private var needsFallbackCollection: Bool {
@@ -163,8 +168,7 @@ struct ImportBatchDetailView: View {
     }
 
     private func targetCollection(for item: ImportItem) -> String? {
-        let candidates = [item.assignedCollectionId, batch?.targetCollectionId].compactMap { $0 }
-        return candidates.first { id in model.collectionSummaries.contains { $0.id == id } }
+        ImportSaver.destination(for: item, batch: batch, model: model)
     }
 
     private func collectionTitle(_ id: String?) -> String? {
@@ -175,7 +179,7 @@ struct ImportBatchDetailView: View {
     // MARK: Actions
 
     private func load() async {
-        guard model.canUseCloudImport else { return }
+        guard model.canUseCloudImport, !isLoading, !Task.isCancelled else { return }
         isLoading = true
         defer { isLoading = false }
         do {
@@ -183,16 +187,16 @@ struct ImportBatchDetailView: View {
             async let b = client.fetchImportBatch(id: batchId)
             async let its = client.listImportItems(batchId: batchId)
             let (fetchedBatch, fetchedItems) = try await (b, its)
-            if let fetchedBatch { batch = fetchedBatch }
-            items = fetchedItems
             let failedIds = fetchedItems.filter { $0.status == .ocrFailed || $0.status == .needsFallback }.map(\.id)
-            if !failedIds.isEmpty {
-                let list = try await model.supabaseClient.listImportItemAttempts(itemIds: failedIds)
-                attempts = Dictionary(grouping: list, by: \.itemId)
-            }
+            let list = (try? await client.listImportItemAttempts(itemIds: failedIds)) ?? []
+            try Task.checkCancellation()
+            batch = fetchedBatch
+            items = fetchedItems
+            attempts = Dictionary(grouping: list, by: \.itemId)
+
             errorMessage = nil
         } catch {
-            errorMessage = importErrorMessage(error)
+            if !Task.isCancelled { errorMessage = importErrorMessage(error) }
         }
     }
 
@@ -227,26 +231,29 @@ struct ImportBatchDetailView: View {
     private func acceptAllReady() {
         let ready = readyItems
         runWork {
-            var saved = 0
+            var promoted: [(item: ImportItem, recipeIds: [String])] = []
             for item in ready {
                 guard let collectionId = targetCollection(for: item) ?? (fallbackCollectionId.isEmpty ? nil : fallbackCollectionId) else { continue }
-                var ids: [String] = []
-                for draft in item.parsedDrafts {
-                    let recipe = draft.toRecipe()
-                    try ImportSaver.save(recipe, model: model, collectionId: collectionId)
-                    ids.append(recipe.id)
+                let ids = try item.recipeDrafts.indices.map {
+                    try ImportSaver.promote(item, index: $0, model: model, collectionId: collectionId)
                 }
+                promoted.append((item, ids))
+            }
+            guard !promoted.isEmpty else { return }
+            try await ImportSaver.syncBeforeReview(model: model)
+            var saved = 0
+            for entry in promoted {
                 try await model.supabaseClient.markImportItemAccepted(
-                    item, acceptedDraftIndices: Set(item.parsedDrafts.indices), recipeIds: ids
+                    entry.item, acceptedDraftIndices: Set(entry.item.recipeDrafts.indices), recipeIds: entry.recipeIds
                 )
-                saved += ids.count
+                saved += entry.recipeIds.count
             }
             infoMessage = "Accepted \(saved) recipe\(saved == 1 ? "" : "s")."
-            ImportSaver.syncSoon(model: model)
         }
     }
 
     private func runWork(_ op: @escaping @MainActor () async throws -> Void) {
+        guard !isWorking else { return }
         isWorking = true
         errorMessage = nil
         Task {
@@ -313,11 +320,12 @@ struct ImportItemStatusBadge: View {
 struct ImportRetryModelPicker: View {
     let models: [SavedOcrModel]
     @Binding var selection: String
+    var defaultLabel = "Batch fallback"
 
     var body: some View {
         if !models.isEmpty {
             Picker("Model", selection: $selection) {
-                Text("Batch fallback").tag("")
+                Text(defaultLabel).tag("")
                 ForEach(models) { m in Text(m.displayName).tag(m.id) }
             }
         }

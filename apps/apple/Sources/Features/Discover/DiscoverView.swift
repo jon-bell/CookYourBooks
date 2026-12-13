@@ -13,26 +13,39 @@ struct DiscoverView: View {
     @State private var sourceType = ""
     @State private var collections: [PublicCollectionSummary] = []
     @State private var catalog: [GlobalCookbookSummary] = []
-    @State private var isLoading = false
-    @State private var errorMessage: String?
+    @State private var publicRequest: Request?
+    @State private var catalogRequest: Request?
+    @State private var publicError: String?
+    @State private var catalogError: String?
+    @State private var blockError: String?
+    @State private var loadingPublic = false
+    @State private var loadingCatalog = false
+    @State private var hasMorePublic = false
+    @State private var hasMoreCatalog = false
+    @State private var publicOffset = 0
+    @State private var catalogOffset = 0
+    @State private var reload = UUID()
+    @State private var isBlocking = false
     @State private var blocking: PublicCollectionSummary?
     @State private var showingBlocked = false
-    @State private var loadTask: Task<Void, Never>?
+    @State private var moreTask: Task<Void, Never>?
 
-    private var isOnline: Bool { !(model.session?.accessToken.isEmpty ?? true) }
+    private struct Request: Equatable {
+        let query: String
+        let source: String
+        let viewer: String
+        let reload: UUID
+    }
+
+    private let pageSize = 50
+    private var isSignedIn: Bool { !(model.session?.accessToken.isEmpty ?? true) }
+    private var request: Request {
+        Request(query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+                source: sourceType, viewer: model.currentOwnerId, reload: reload)
+    }
 
     var body: some View {
-        Group {
-            if !isOnline {
-                ContentUnavailableView(
-                    "Sign In to Discover",
-                    systemImage: "globe",
-                    description: Text("Browsing and forking public collections needs a CookYourBooks account.")
-                )
-            } else {
-                list
-            }
-        }
+        list
         .navigationTitle("Discover")
         .searchable(text: $query, prompt: "Search titles…")
         .toolbar {
@@ -45,30 +58,39 @@ struct DiscoverView: View {
                         Text("Web").tag(SourceType.website.rawValue)
                     }
                     .pickerStyle(.inline)
-                    Divider()
-                    Button("Blocked Authors…", systemImage: "hand.raised") { showingBlocked = true }
+                    if isSignedIn {
+                        Divider()
+                        Button("Blocked Authors…", systemImage: "hand.raised") { showingBlocked = true }
+                    }
                 } label: {
                     Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
                 }
-                .disabled(!isOnline)
             }
         }
-        .onChange(of: query) { _, _ in scheduleLoad(debounce: true) }
-        .onChange(of: sourceType) { _, _ in scheduleLoad(debounce: false) }
-        .task { if isOnline && collections.isEmpty && catalog.isEmpty { scheduleLoad(debounce: false) } }
+        .task(id: request) { await loadPublic(request, append: false) }
+        .task(id: request) {
+            if showCatalog {
+                await loadCatalog(request, append: false)
+            } else {
+                loadingCatalog = false
+            }
+        }
+        .onChange(of: request) { _, _ in
+            moreTask?.cancel()
+            blockError = nil
+        }
+        .onDisappear { moreTask?.cancel() }
         .confirmationDialog(
-            "Block the author of \"\(blocking?.title ?? "")\"?",
+            "Block Author?",
             isPresented: Binding(get: { blocking != nil }, set: { if !$0 { blocking = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Block Author", role: .destructive) {
-                if let target = blocking { block(target) }
-                blocking = nil
-            }
-        } message: {
-            Text("You won't see anything they publish on Discover. Moderators are notified. You can unblock them later.")
+            titleVisibility: .visible,
+            presenting: blocking
+        ) { item in
+            Button("Block Author", role: .destructive) { block(item) }
+        } message: { item in
+            Text("Collections by the author of \"\(item.title)\" will be hidden from your Discover page. Moderators are notified.")
         }
-        .sheet(isPresented: $showingBlocked, onDismiss: { scheduleLoad(debounce: false) }) {
+        .sheet(isPresented: $showingBlocked, onDismiss: { reload = UUID() }) {
             BlockedAuthorsSheet()
         }
     }
@@ -77,69 +99,84 @@ struct DiscoverView: View {
 
     private var list: some View {
         List {
-            if let errorMessage {
-                Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .font(.footnote)
-                    Button("Retry") { scheduleLoad(debounce: false) }
-                }
+            if let blockError {
+                Text(blockError).foregroundStyle(.red).font(.footnote)
             }
 
-            if showCatalog && !catalog.isEmpty {
-                Section {
-                    ForEach(catalog) { book in
-                        NavigationLink {
-                            CatalogCookbookDetailView(book: book)
-                        } label: {
-                            DiscoverRow(
-                                title: book.title,
-                                subtitle: [book.author ?? "Unknown author", book.publicationYear.map(String.init)].compactMap { $0 }.joined(separator: " · "),
-                                detail: book.isbn,
-                                coverPath: book.coverImagePath
-                            )
+            if showCatalog {
+                Section("Cookbook Catalog") {
+                    if catalogRequest != request || loadingCatalog {
+                        ProgressView()
+                    }
+                    if catalogRequest == request {
+                        if let catalogError {
+                            Text(catalogError).foregroundStyle(.red).font(.footnote)
+                            Button("Retry Catalog") { reload = UUID() }
+                        }
+                        ForEach(catalog) { book in
+                            NavigationLink {
+                                CatalogCookbookDetailView(book: book)
+                            } label: {
+                                DiscoverRow(
+                                    title: book.title,
+                                    subtitle: [book.author ?? "Unknown author", book.publicationYear.map(String.init)].compactMap { $0 }.joined(separator: " · "),
+                                    detail: book.isbn,
+                                    coverPath: book.coverImagePath
+                                )
+                            }
+                        }
+                        if hasMoreCatalog {
+                            Button("More Cookbooks") { loadMore(catalog: true) }
+                                .disabled(loadingCatalog || loadingPublic)
                         }
                     }
-                } header: {
-                    Text("Cookbook Catalog (\(catalog.count))")
-                } footer: {
-                    Text("An admin-curated index of known cookbooks. Add one to seed your own copy with its table of contents.")
                 }
             }
 
-            Section {
-                if collections.isEmpty && !isLoading {
-                    Text("No public collections match that filter.")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
+            Section("Public Collections") {
+                if publicRequest != request || loadingPublic {
+                    ProgressView()
                 }
-                ForEach(collections) { item in
-                    NavigationLink {
-                        PublicCollectionDetailView(summary: item)
-                    } label: {
-                        DiscoverRow(
-                            title: item.title,
-                            subtitle: Self.kindLabel(item),
-                            detail: "\(item.recipeCount) \(item.recipeCount == 1 ? "recipe" : "recipes")" + (item.ownerName.map { " · by \($0)" } ?? ""),
-                            coverPath: item.coverImagePath
-                        )
+                if publicRequest == request {
+                    if let publicError {
+                        Text(publicError).foregroundStyle(.red).font(.footnote)
+                        Button("Retry Collections") { reload = UUID() }
+                    } else if collections.isEmpty && !loadingPublic {
+                        Text("No public collections match that filter.").foregroundStyle(.secondary)
                     }
-                    .swipeActions(edge: .trailing) {
-                        Button("Block Author", systemImage: "hand.raised") { blocking = item }
-                            .tint(.red)
+                    ForEach(collections) { item in
+                        NavigationLink {
+                            PublicCollectionDetailView(summary: item) { reload = UUID() }
+                        } label: {
+                            DiscoverRow(
+                                title: item.title,
+                                subtitle: Self.kindLabel(item),
+                                detail: "\(item.recipeCount) \(item.recipeCount == 1 ? "recipe" : "recipes")" + (item.ownerName.map { " · by \($0)" } ?? ""),
+                                coverPath: item.coverImagePath
+                            )
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if isSignedIn {
+                                Button("Block Author", systemImage: "hand.raised") { blocking = item }
+                                    .tint(.red)
+                                    .disabled(isBlocking)
+                            }
+                        }
+                        .contextMenu {
+                            if isSignedIn {
+                                Button("Block Author…", systemImage: "hand.raised", role: .destructive) { blocking = item }
+                                    .disabled(isBlocking)
+                            }
+                        }
                     }
-                    .contextMenu {
-                        Button("Block Author…", systemImage: "hand.raised", role: .destructive) { blocking = item }
+                    if hasMorePublic {
+                        Button("More Public Collections") { loadMore(catalog: false) }
+                            .disabled(loadingCatalog || loadingPublic)
                     }
-                }
-            } header: {
-                HStack {
-                    Text("Public Collections")
-                    if isLoading { ProgressView().controlSize(.small) }
                 }
             }
         }
-        .refreshable { await load() }
+        .refreshable { reload = UUID() }
     }
 
     static func kindLabel(_ item: PublicCollectionSummary) -> String {
@@ -151,57 +188,93 @@ struct DiscoverView: View {
         }
     }
 
-    private func scheduleLoad(debounce: Bool) {
-        loadTask?.cancel()
-        loadTask = Task {
-            if debounce {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
+    private func loadMore(catalog: Bool) {
+        let input = request
+        guard !loadingCatalog, !loadingPublic else { return }
+        moreTask?.cancel()
+        moreTask = Task {
+            if catalog {
+                await loadCatalog(input, append: true)
+            } else {
+                await loadPublic(input, append: true)
             }
-            await load()
         }
     }
 
-    private func load() async {
-        guard isOnline else { return }
-        isLoading = true
-        defer { isLoading = false }
-        let client = model.supabaseClient
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let type = sourceType
-        let wantCatalog = showCatalog
+    private func loadPublic(_ input: Request, append: Bool) async {
+        guard input == request, !Task.isCancelled else { return }
+        if !append {
+            collections = []
+            publicOffset = 0
+            hasMorePublic = false
+        }
+        publicRequest = input
+        publicError = nil
+        loadingPublic = true
+        defer { if input == request { loadingPublic = false } }
         do {
-            async let publicTask = client.listPublicCollections(search: search, sourceType: type.isEmpty ? nil : type, limit: 50)
-            async let catalogTask: [GlobalCookbookSummary] = wantCatalog
-                ? ((try? await client.lookupGlobalCookbooks(query: search)) ?? [])
-                : []
-            let (pub, cat) = try await (publicTask, catalogTask)
-            guard !Task.isCancelled else { return }
-            collections = pub
-            catalog = cat
-            errorMessage = nil
+            if !append { try await Task.sleep(for: .milliseconds(250)) }
+            let page = try await model.supabaseClient.listPublicCollections(
+                search: input.query, sourceType: input.source.isEmpty ? nil : input.source,
+                limit: pageSize, offset: publicOffset
+            )
+            guard !Task.isCancelled, input == request else { return }
+            let existing = Set(collections.map(\.id))
+            collections += page.filter { !existing.contains($0.id) }
+            publicOffset += page.count
+            hasMorePublic = page.count == pageSize
         } catch {
-            guard !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled, input == request { publicError = error.localizedDescription }
+        }
+    }
+
+    private func loadCatalog(_ input: Request, append: Bool) async {
+        guard input == request, !Task.isCancelled else { return }
+        if !append {
+            catalog = []
+            catalogOffset = 0
+            hasMoreCatalog = false
+        }
+        catalogRequest = input
+        catalogError = nil
+        loadingCatalog = true
+        defer { if input == request { loadingCatalog = false } }
+        do {
+            if !append { try await Task.sleep(for: .milliseconds(250)) }
+            let page = try await model.supabaseClient.lookupGlobalCookbooks(
+                query: input.query, limit: pageSize, offset: catalogOffset
+            )
+            guard !Task.isCancelled, input == request else { return }
+            let existing = Set(catalog.map(\.id))
+            catalog += page.filter { !existing.contains($0.id) }
+            catalogOffset += page.count
+            hasMoreCatalog = page.count == pageSize
+        } catch {
+            if !Task.isCancelled, input == request { catalogError = error.localizedDescription }
         }
     }
 
     private func block(_ item: PublicCollectionSummary) {
+        guard isSignedIn, !isBlocking else { return }
+        let owner = model.currentOwnerId
+        isBlocking = true
+        blockError = nil
         Task {
+            defer { isBlocking = false }
             do {
                 try await model.supabaseClient.blockCollectionOwner(collectionId: item.id)
-                await load()
+                if owner == model.currentOwnerId { reload = UUID() }
             } catch {
-                errorMessage = error.localizedDescription
+                if owner == model.currentOwnerId { blockError = error.localizedDescription }
             }
         }
     }
+
 }
 
 // MARK: - Row
 
 private struct DiscoverRow: View {
-    @Environment(AppModel.self) private var model
     let title: String
     let subtitle: String
     let detail: String?
@@ -224,7 +297,6 @@ private struct DiscoverRow: View {
 }
 
 struct DiscoverCover: View {
-    @Environment(AppModel.self) private var model
     let path: String?
 
     var body: some View {
@@ -232,9 +304,7 @@ struct DiscoverCover: View {
             .fill(.orange.opacity(0.12))
             .overlay {
                 if let path, !path.isEmpty {
-                    AsyncImage(url: model.supabaseClient.config.coverImageURL(path: path, width: 200)) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
+                    RemoteCoverImage(path: path, width: 200) {
                         Image(systemName: "book.closed").foregroundStyle(.orange.opacity(0.6))
                     }
                 } else {
@@ -251,13 +321,20 @@ struct PublicCollectionDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let summary: PublicCollectionSummary
+    var onBlocked: () -> Void = {}
 
     @State private var recipes: [PublicRecipePreview] = []
     @State private var isLoading = true
     @State private var isForking = false
     @State private var errorMessage: String?
     @State private var forkedCollectionId: String?
+    @State private var pendingForkId: String?
+    @State private var previewError: String?
+    @State private var previewRetry = 0
+    @State private var isBlocking = false
     @State private var confirmingBlock = false
+
+    private var isSignedIn: Bool { model.session?.accessToken.isEmpty == false }
 
     var body: some View {
         List {
@@ -279,13 +356,16 @@ struct PublicCollectionDetailView: View {
                             if isForking {
                                 ProgressView().frame(maxWidth: .infinity)
                             } else {
-                                Label("Fork to My Library", systemImage: "arrow.triangle.branch")
+                                Label(pendingForkId == nil ? "Fork to My Library" : "Open Fork", systemImage: "arrow.triangle.branch")
                                     .frame(maxWidth: .infinity)
                             }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
-                        .disabled(isForking)
+                        .disabled(isForking || isBlocking || model.isSyncing || !isSignedIn)
+                        if !isSignedIn {
+                            Text("Sign in to fork this collection.").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .padding(.vertical, 4)
@@ -302,6 +382,9 @@ struct PublicCollectionDetailView: View {
             Section("Recipes") {
                 if isLoading {
                     ProgressView()
+                } else if let previewError {
+                    Text(previewError).font(.footnote).foregroundStyle(.red)
+                    Button("Retry Preview") { previewRetry += 1 }
                 } else if recipes.isEmpty {
                     Text("No recipes yet.").foregroundStyle(.secondary)
                 }
@@ -333,11 +416,10 @@ struct PublicCollectionDetailView: View {
         }
         .navigationTitle(summary.title)
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Menu {
-                    Button("Block Author…", systemImage: "hand.raised", role: .destructive) { confirmingBlock = true }
-                } label: {
-                    Label("More", systemImage: "ellipsis.circle")
+            if isSignedIn {
+                ToolbarItem(placement: .automatic) {
+                    Button("Block Author…", systemImage: "hand.raised") { confirmingBlock = true }
+                        .disabled(isBlocking || isForking)
                 }
             }
         }
@@ -349,44 +431,64 @@ struct PublicCollectionDetailView: View {
         .navigationDestination(item: $forkedCollectionId) { id in
             CollectionDetailView(collectionId: id)
         }
-        .task {
+        .task(id: previewRetry) {
+            isLoading = true
+            recipes = []
+            defer { if !Task.isCancelled { isLoading = false } }
+            previewError = nil
             do {
-                recipes = try await model.supabaseClient.listPublicRecipes(collectionId: summary.id)
+                let page = try await model.supabaseClient.listPublicRecipes(collectionId: summary.id)
+                if !Task.isCancelled { recipes = page }
             } catch {
-                errorMessage = error.localizedDescription
+                if !Task.isCancelled { previewError = error.localizedDescription }
             }
-            isLoading = false
         }
     }
 
     private func fork() {
+        guard isSignedIn, !isForking, !isBlocking, !model.isSyncing else { return }
+        let owner = model.currentOwnerId
         isForking = true
         errorMessage = nil
         Task {
             defer { isForking = false }
             do {
-                let newId = try await model.supabaseClient.forkCollection(collectionId: summary.id)
-                // The fork happens server-side — pull it into the local cache first.
+                let id: String
+                if let pendingForkId {
+                    id = pendingForkId
+                } else {
+                    id = try await model.supabaseClient.forkCollection(collectionId: summary.id)
+                    pendingForkId = id
+                }
                 await model.syncNow()
-                forkedCollectionId = newId
+                guard owner == model.currentOwnerId, let record = try model.repository?.fetchCollectionRecord(id: id),
+                      !record.deleted, record.ownerId == owner else {
+                    throw SupabaseError.invalidResponse("The fork was created. Try opening it again after library sync finishes.")
+                }
+                forkedCollectionId = id
             } catch {
                 errorMessage = SupabaseClient.isTosNotAcceptedError(error)
-                    ? "Please accept the current Terms of Service (Settings) before forking."
+                    ? "Accept the current Terms of Service in Settings before forking."
                     : error.localizedDescription
             }
         }
     }
 
     private func block() {
+        guard isSignedIn, !isBlocking, !isForking else { return }
+        isBlocking = true
         Task {
+            defer { isBlocking = false }
             do {
                 try await model.supabaseClient.blockCollectionOwner(collectionId: summary.id)
+                onBlocked()
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
+
 }
 
 // MARK: - Global catalog cookbook
@@ -397,9 +499,11 @@ struct CatalogCookbookDetailView: View {
 
     @State private var entries: [GlobalTocEntry] = []
     @State private var isLoading = true
-    @State private var isAdding = false
+    @State private var tocError: String?
+    @State private var tocRetry = 0
     @State private var errorMessage: String?
     @State private var addedCollectionId: String?
+    @State private var createdCollectionId: String?
 
     var body: some View {
         List {
@@ -420,20 +524,18 @@ struct CatalogCookbookDetailView: View {
                         Button {
                             addToLibrary()
                         } label: {
-                            if isAdding {
-                                ProgressView().frame(maxWidth: .infinity)
-                            } else {
-                                Label("Add to My Library", systemImage: "plus")
-                                    .frame(maxWidth: .infinity)
-                            }
+                            Label(createdCollectionId == nil ? "Add to My Library" : "Open in My Library", systemImage: "plus")
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
-                        .disabled(isAdding || isLoading)
+                        .disabled(isLoading || tocError != nil || model.repository == nil)
                     }
                 }
             } footer: {
-                Text("Creates your own cookbook with \(entries.count) placeholder \(entries.count == 1 ? "recipe" : "recipes") from the table of contents.")
+                if !isLoading && tocError == nil {
+                    Text("Creates your own cookbook with \(entries.count) placeholder \(entries.count == 1 ? "recipe" : "recipes") from the table of contents.")
+                }
             }
 
             if let errorMessage {
@@ -443,6 +545,9 @@ struct CatalogCookbookDetailView: View {
             Section("Table of Contents") {
                 if isLoading {
                     ProgressView()
+                } else if let tocError {
+                    Text(tocError).font(.footnote).foregroundStyle(.red)
+                    Button("Retry Table of Contents") { tocRetry += 1 }
                 } else if entries.isEmpty {
                     Text("No table of contents yet.").foregroundStyle(.secondary)
                 }
@@ -461,19 +566,25 @@ struct CatalogCookbookDetailView: View {
         .navigationDestination(item: $addedCollectionId) { id in
             CollectionDetailView(collectionId: id)
         }
-        .task {
+        .task(id: tocRetry) {
+            isLoading = true
+            tocError = nil
+            defer { if !Task.isCancelled { isLoading = false } }
             do {
-                entries = try await model.supabaseClient.listGlobalTocEntries(cookbookId: book.id)
+                let result = try await model.supabaseClient.listGlobalTocEntries(cookbookId: book.id)
+                if !Task.isCancelled { entries = result }
             } catch {
-                errorMessage = error.localizedDescription
+                if !Task.isCancelled { tocError = error.localizedDescription }
             }
-            isLoading = false
         }
     }
 
     private func addToLibrary() {
-        guard let repo = model.repository else { return }
-        isAdding = true
+        if let createdCollectionId {
+            addedCollectionId = createdCollectionId
+            return
+        }
+        guard !isLoading, tocError == nil, let repo = model.repository else { return }
         errorMessage = nil
         do {
             let owner = model.currentOwnerId
@@ -486,15 +597,15 @@ struct CatalogCookbookDetailView: View {
                 publicationYear: book.publicationYear,
                 coverImagePath: book.coverImagePath
             )
-            try repo.saveCollection(collection, ownerId: owner)
-            try repo.seedPlaceholderRecipes(collectionId: collection.id, entries: entries.map { ($0.title, $0.pageNumber) })
+            try repo.createCollectionWithToc(collection, ownerId: owner, entries: entries.map { ($0.title, $0.pageNumber) })
             model.refreshOutboxCount()
+            createdCollectionId = collection.id
             addedCollectionId = collection.id
         } catch {
             errorMessage = error.localizedDescription
         }
-        isAdding = false
     }
+
 }
 
 // MARK: - Blocked authors (web `BlockedUsersSection`)
@@ -503,6 +614,7 @@ struct BlockedAuthorsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var blocked: [BlockedUser] = []
+    @State private var isUnblocking = false
     @State private var isLoading = true
     @State private var errorMessage: String?
 
@@ -512,7 +624,7 @@ struct BlockedAuthorsSheet: View {
                 Section {
                     if isLoading {
                         ProgressView()
-                    } else if blocked.isEmpty {
+                    } else if blocked.isEmpty && errorMessage == nil {
                         Text("You haven't blocked anyone.").foregroundStyle(.secondary).italic()
                     }
                     ForEach(blocked) { user in
@@ -521,41 +633,57 @@ struct BlockedAuthorsSheet: View {
                             Spacer()
                             Button("Unblock") { unblock(user) }
                                 .buttonStyle(.bordered)
+                                .disabled(isUnblocking)
+                                .accessibilityLabel("Unblock \(user.displayName?.nilIfEmpty ?? "unnamed user")")
                         }
                     }
                 } footer: {
                     Text("Collections published by these people are hidden from your Discover page.")
                 }
                 if let errorMessage {
-                    Section { Text(errorMessage).foregroundStyle(.red).font(.footnote) }
+                    Section {
+                        Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                        Button("Retry") { Task { await load() } }.disabled(isLoading || isUnblocking)
+                    }
                 }
             }
             .navigationTitle("Blocked Authors")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { dismiss() }.disabled(isUnblocking)
                 }
             }
             .task { await load() }
         }
+        .interactiveDismissDisabled(isUnblocking)
+        #if os(macOS)
         .frame(minWidth: 360, minHeight: 360)
+        #endif
     }
 
     private func load() async {
+        isLoading = true
+        defer { isLoading = false }
         do {
-            blocked = try await model.supabaseClient.listBlockedUsers()
-            errorMessage = nil
+            let users = try await model.supabaseClient.listBlockedUsers()
+            if !Task.isCancelled {
+                blocked = users
+                errorMessage = nil
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
         }
-        isLoading = false
     }
 
     private func unblock(_ user: BlockedUser) {
+        guard !isUnblocking else { return }
+        isUnblocking = true
+        errorMessage = nil
         Task {
+            defer { isUnblocking = false }
             do {
                 try await model.supabaseClient.unblockUser(userId: user.blockedId)
-                await load()
+                blocked.removeAll { $0.id == user.id }
             } catch {
                 errorMessage = error.localizedDescription
             }

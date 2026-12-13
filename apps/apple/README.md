@@ -22,6 +22,8 @@ swift test --configuration release
 
 ### Xcode Multiplatform Project (macOS)
 
+Use Xcode 16.3 or later for local builds. iOS archives sent to App Store Connect require the iOS 26 SDK or later.
+
 ```bash
 brew install xcodegen
 cd apps/apple
@@ -52,6 +54,7 @@ from the private `jon-bell/cookyourbooks-certs` repo via `fastlane match`.
 | --- | --- |
 | `project.yml` | checked in — the single source of truth |
 | `Resources/Assets.xcassets` | checked in — `AppIcon` (iOS single-size 1024 + full macOS size set) |
+| `Resources/PrivacyInfo.xcprivacy` | checked in — required reason for local app preferences |
 | `Resources/CookYourBooks-iOS.entitlements` | checked in — Sign in with Apple + app group **only** (what the match AppStore profile authorizes) |
 | `Resources/CookYourBooks-macOS.entitlements` | checked in — the same plus App Sandbox, outgoing network, user-selected files |
 | `ShareExtension/ShareToCookYourBooks.entitlements` | checked in — app group only |
@@ -72,15 +75,21 @@ only** (macOS Release keeps automatic signing).
 `AppModel.defaultSupabaseConfig()` reads `SUPABASE_URL` / `SUPABASE_ANON_KEY`
 from the process environment first (handy in an Xcode scheme), then from
 `Info.plist`, then falls back to the local stack (`http://127.0.0.1:54421`).
+Set both values together when overriding the backend.
 
 For shipped builds, `fastlane generate_project` runs `xcodegen generate` and
 then writes the two values **verbatim** into the generated
 `Resources/Info.plist` with `PlistBuddy`. That deliberately avoids `.xcconfig`
 files, where `//` starts a comment and `https://x.supabase.co` silently
-becomes `https:`. `beta` / `release` refuse to run if either value is missing,
-the URL isn't `https://`, or it points at localhost — so an IPA can never ship
-pointing at a dev stack. `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` are
-accepted as fallbacks.
+becomes `https:`. `beta` and `release` require an HTTPS hosted endpoint and a
+publishable key or legacy anon JWT. `VITE_SUPABASE_URL` and
+`VITE_SUPABASE_ANON_KEY` are accepted as fallbacks.
+
+The app accepts `cookyourbooks://share` and `cookyourbooks://household/join`.
+It also handles `https://cookyourbooks.app/share` and
+`https://cookyourbooks.app/household/join` when delivered to it. Automatic
+opening from Safari requires a matching website association file and the
+Associated Domains capability on the signing profiles.
 
 ### Fastlane
 
@@ -93,26 +102,32 @@ cp fastlane/.env.example fastlane/.env   # fill in ASC key, MATCH_PASSWORD, Supa
 bundle exec fastlane generate_project    # xcodegen + Info.plist Supabase patch
 bundle exec fastlane certs               # pull match profiles (read-only)
 bundle exec fastlane beta                # build + TestFlight ("Friends & Family")
-bundle exec fastlane release             # beta + submit for App Store review
+bundle exec fastlane release             # build, upload, and submit for App Store review
 bundle exec fastlane upload_dsyms        # re-upload dSYMs to Sentry
 ```
 
-`beta`: validate Supabase config → `certs` + keychain partition list →
-`generate_project` → `bump_build` (`CURRENT_PROJECT_VERSION` = `git rev-list
---count HEAD` on the project and every target) → `gym` (iOS-only archive of
-the multiplatform scheme) → Sentry dSYMs → two-pass `pilot` (upload, then
-`distribute_only` to the external group, superseding any build still waiting
-for review).
+`beta` signs and exports the iOS archive with a build number at least as
+high as the commit count and higher than the latest upload for that app
+version. The project, app, and Share Extension use the same build number.
+The lane verifies the exported IPA, attempts the Sentry symbol upload,
+uploads with Pilot, and waits for that version and build to finish processing
+before distributing it to the external group.
+
+`release` uses the same archive and upload steps, sets the App Store
+version to manual release, and submits the processed build by version and
+build number.
 
 ### CI
 
-`.github/workflows/mobile.yml` (`ios` job, `cyb-mac` runner):
+`.github/workflows/mobile.yml` provides these iOS jobs:
 
-- **PRs** touching `apps/apple/**` / `Packages/CookYourBooksKit/**`: unsigned
-  iOS Simulator build.
-- **Push to `main`** touching those paths: `fastlane beta` → TestFlight.
-- **`workflow_dispatch`**: `ios` (simulator build) or `ios-release`
-  (`fastlane release`).
+- **Push to `main`** touching the native app, Kit, or mobile workflow runs
+  `fastlane beta` on `cyb-mac`.
+- **`workflow_dispatch`** supports `ios` on a GitHub-hosted runner and
+  `ios-beta` or `ios-release` from `main` on `cyb-mac`.
+- **`ios-screenshots`** is a manual job on `main` that still captures the
+  Capacitor app using the web screenshot driver.
 
 `.github/workflows/swift.yml` runs the package tests (Linux + macOS) and the
-unsigned macOS + iOS Simulator builds.
+unsigned macOS and iOS Simulator builds on GitHub-hosted runners, including
+for pull requests.

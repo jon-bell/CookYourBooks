@@ -17,6 +17,7 @@ struct RecipeDetailView: View {
     @State private var tags: [RecipeTag] = []
     @State private var newTagText = ""
     @State private var houseRules: [ConversionRule] = []
+    @State private var globalRules: [ConversionRule] = []
     @State private var showingCookMode = false
     @State private var showingEditor = false
     @State private var showingMoveCopy = false
@@ -41,15 +42,10 @@ struct RecipeDetailView: View {
     ]
 
     private var displayedRecipe: Recipe? {
-        guard var r = baseRecipe else { return nil }
-        if scaleFactor != 1.0, let scaled = try? r.scaled(by: scaleFactor) {
-            r = scaled
-        }
-        if let target = unitSystem {
-            let registry = ConversionRegistry.standard.withRules(houseRules)
-            r = r.converted(to: target, using: registry)
-        }
-        return r
+        baseRecipe?.forCooking(
+            scale: scaleFactor, units: unitSystem,
+            registry: .standard.withRules(houseRules + globalRules)
+        )
     }
 
     var body: some View {
@@ -65,6 +61,16 @@ struct RecipeDetailView: View {
         .task(id: recipeId) {
             load()
             try? model.repository?.recordRecipeView(recipeId: recipeId, source: "detail")
+        }
+        .onChange(of: model.lastSyncReport) { _, _ in load() }
+        .task(id: model.isOnlineAccount) {
+            guard model.isOnlineAccount else {
+                globalRules = []
+                return
+            }
+            if let rules = try? await model.supabaseClient.fetchGlobalConversionRules(), !Task.isCancelled {
+                globalRules = rules
+            }
         }
     }
 
@@ -93,16 +99,18 @@ struct RecipeDetailView: View {
                         Text(notes).font(RecipeTextScale.font(textScale)).textSelection(.enabled)
                     }
                 }
-                Divider()
-                RecipeNutritionPanelView(recipe: base, scaleFactor: scaleFactor)
-                Divider()
-                RecipeAIToolsView(
-                    recipe: base,
-                    collectionId: collectionId,
-                    canEdit: canEdit,
-                    onRecipeUpdated: load,
-                    onOpenRecipe: { openRecipeId = $0 }
-                )
+                if isBodyLoaded {
+                    Divider()
+                    RecipeNutritionPanelView(recipe: base, scaleFactor: scaleFactor)
+                    Divider()
+                    RecipeAIToolsView(
+                        recipe: base,
+                        collectionId: collectionId,
+                        canEdit: canEdit,
+                        onRecipeUpdated: load,
+                        onOpenRecipe: { openRecipeId = $0 }
+                    )
+                }
             }
             .padding()
             .frame(maxWidth: 900, alignment: .leading)
@@ -133,9 +141,9 @@ struct RecipeDetailView: View {
         } message: {
             Text("This removes the recipe from your library on every device.")
         }
-        .onChange(of: coverItem) { _, item in
-            guard let item else { return }
-            Task { await uploadCover(item, base: base) }
+        .task(id: coverItem) {
+            guard let item = coverItem else { return }
+            await uploadCover(item, recipeId: base.id)
         }
         .alert("Something went wrong", isPresented: Binding(
             get: { actionError != nil },
@@ -169,6 +177,7 @@ struct RecipeDetailView: View {
             Menu {
                 Section {
                     Button { cookSheetMode = .log } label: { Label("Log Cook…", systemImage: "checkmark.seal") }
+                        .disabled(!isBodyLoaded)
                     Button { cookSheetMode = .plan } label: { Label("Plan Meal…", systemImage: "calendar.badge.plus") }
                     Button {
                         if model.selectedShoppingRecipeIds.contains(base.id) {
@@ -198,6 +207,7 @@ struct RecipeDetailView: View {
                     ShareLink(item: MarkdownExporter.export(recipe)) {
                         Label("Share Markdown", systemImage: "square.and.arrow.up")
                     }
+                    .disabled(!isBodyLoaded)
                 }
                 Section {
                     Button(role: .destructive) { showingDeleteConfirm = true } label: {
@@ -245,7 +255,8 @@ struct RecipeDetailView: View {
                 }
             }
 
-            if let source = recipe.sourceUrl, let url = URL(string: source), url.scheme?.hasPrefix("http") == true {
+            if let source = recipe.sourceUrl, let url = URL(string: source),
+               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host() != nil {
                 Link(destination: url) {
                     Label(url.host() ?? source, systemImage: "safari")
                         .font(.subheadline)
@@ -262,10 +273,19 @@ struct RecipeDetailView: View {
     private func coverView(_ recipe: Recipe) -> some View {
         let canChangeCover = canEdit && model.isOnlineAccount
         if let cover = recipe.coverImagePath, !cover.isEmpty {
-            AsyncImage(url: model.supabaseClient.connectionConfig.coverImageURL(path: cover, width: 900)) { img in
-                img.resizable().scaledToFill()
-            } placeholder: {
-                Rectangle().fill(.secondary.opacity(0.1))
+            let config = model.supabaseClient.connectionConfig
+            AsyncImage(url: config.coverImageURL(path: cover, width: 900)) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                } else if phase.error != nil {
+                    AsyncImage(url: config.url.appendingPathComponent("storage/v1/object/public/covers/\(cover)")) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Rectangle().fill(.secondary.opacity(0.1))
+                    }
+                } else {
+                    Rectangle().fill(.secondary.opacity(0.1))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: 260)
             .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -307,12 +327,18 @@ struct RecipeDetailView: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 12) {
-                if let baseServings = base.servings?.amount, baseServings > 0 {
+                if let baseServings = base.servings?.amount,
+                   baseServings.isFinite, baseServings > 0, (200 / baseServings).isFinite,
+                   (baseServings * 3).isFinite {
+                    let maxServings = max(200, baseServings * 3)
                     Stepper(value: Binding(
-                        get: { max(1, (baseServings * scaleFactor).rounded()) },
-                        set: { scaleFactor = max(0.05, $0 / baseServings) }
-                    ), in: 1...200, step: 1) {
-                        Text("Servings: \(Quantity.formatNumber((baseServings * scaleFactor * 100).rounded() / 100))")
+                        get: { min(maxServings, max(1, (baseServings * scaleFactor).rounded())) },
+                        set: {
+                            let factor = $0 / baseServings
+                            if factor.isFinite, factor > 0 { scaleFactor = factor }
+                        }
+                    ), in: 1...maxServings, step: 1) {
+                        Text("Servings: \(Quantity.formatNumber(displayedRecipe?.servings?.amount ?? baseServings))")
                     }
                 } else {
                     Stepper(value: $scaleFactor, in: 0.25...20, step: 0.25) {
@@ -486,7 +512,7 @@ struct RecipeDetailView: View {
                     }
                     Text(step.text).font(RecipeTextScale.font(textScale)).textSelection(.enabled)
                     if let subs = step.subInstructions, !subs.isEmpty {
-                        ForEach(subs, id: \.self) { sub in
+                        ForEach(Array(subs.enumerated()), id: \.offset) { _, sub in
                             Text("• \(sub)").font(RecipeTextScale.font(textScale, relative: 0.9)).foregroundStyle(.secondary)
                         }
                     }
@@ -495,7 +521,7 @@ struct RecipeDetailView: View {
                             ForEach(Array(simplified.enumerated()), id: \.offset) { _, sub in
                                 HStack(alignment: .firstTextBaseline) {
                                     Text("→ \(sub.text)").font(RecipeTextScale.font(textScale, relative: 0.9))
-                                    if let d = sub.durationSec, d > 0 {
+                                    if let d = sub.durationSec, (1...CookingDurationParser.maximumSeconds).contains(d) {
                                         Text(CookingDurationParser.formatClock(d, style: .words))
                                             .font(.caption)
                                             .foregroundStyle(.orange)
@@ -528,7 +554,8 @@ struct RecipeDetailView: View {
             isBodyLoaded = detail.isBodyLoaded
             notFound = false
         } else {
-            notFound = baseRecipe == nil
+            baseRecipe = nil
+            notFound = true
         }
         tags = (try? repo.listTags(forRecipeId: recipeId)) ?? []
         houseRules = (try? repo.listHouseConversionRules(ownerId: model.currentOwnerId)) ?? []
@@ -542,7 +569,7 @@ struct RecipeDetailView: View {
         } catch {
             actionError = error.localizedDescription
         }
-        model.refreshOutboxCount()
+        model.syncCookingChanges()
         load()
     }
 
@@ -559,10 +586,15 @@ struct RecipeDetailView: View {
 
     private func adaptAndSave(_ recipe: Recipe) {
         guard let repo = model.repository else { return }
-        let adapted = recipe.adapted()
+        var fields = RecipeFields(recipe.duplicatedForCopy())
+        fields.title = "\(recipe.title) (adaptation)"
+        fields.parentRecipeId = recipe.id
+        fields.notes = nil
+        fields.coverImagePath = nil
+        let adapted = fields.recipe
         do {
             try repo.saveRecipe(adapted, collectionId: collectionId)
-            model.refreshOutboxCount()
+            model.syncCookingChanges()
             openRecipeId = adapted.id
         } catch {
             actionError = error.localizedDescription
@@ -574,18 +606,20 @@ struct RecipeDetailView: View {
         do {
             try repo.deleteRecipe(id: recipeId)
             model.selectedShoppingRecipeIds.remove(recipeId)
-            model.refreshOutboxCount()
+            model.syncCookingChanges()
             dismiss()
         } catch {
             actionError = error.localizedDescription
         }
     }
 
-    private func uploadCover(_ item: PhotosPickerItem, base: Recipe) async {
+    private func uploadCover(_ item: PhotosPickerItem, recipeId: String) async {
+        guard canEdit, !isUploadingCover, let repo = model.repository else { return }
         isUploadingCover = true
+        let ownerId = model.currentOwnerId
         defer {
             isUploadingCover = false
-            coverItem = nil
+            if coverItem == item { coverItem = nil }
         }
         do {
             guard let raw = try await item.loadTransferable(type: Data.self),
@@ -594,21 +628,25 @@ struct RecipeDetailView: View {
                 actionError = "That image couldn't be read."
                 return
             }
+            try Task.checkCancellation()
             let thumb = RecipeImageEncoding.jpeg(from: raw, maxPixelSize: RecipeImageEncoding.thumbMaxEdge)
             let path = try await model.supabaseClient.uploadRecipeCover(
-                recipeId: base.id,
-                imageData: full,
-                thumbnailData: thumb,
-                previousPath: base.coverImagePath
+                recipeId: recipeId, imageData: full, thumbnailData: thumb
             )
-            // Re-read so a concurrent edit isn't clobbered by the stale `base`.
-            let current = (try? model.repository?.fetchRecipe(id: base.id)?.recipe) ?? base
-            var fields = RecipeFields(current)
+            try Task.checkCancellation()
+            guard ownerId == model.currentOwnerId,
+                  let current = try repo.fetchRecipeDetail(id: recipeId),
+                  current.isBodyLoaded, !current.isHouseholdShared else {
+                actionError = "This recipe is no longer available to edit."
+                return
+            }
+            var fields = RecipeFields(current.recipe)
             fields.coverImagePath = path
-            let updated = fields.recipe
-            perform { _ = try model.repository?.saveRecipe(updated, collectionId: collectionId) }
+            try repo.saveRecipe(fields.recipe, collectionId: current.collectionId)
+            model.syncCookingChanges()
+            load()
         } catch {
-            actionError = "Cover upload failed: \(error.localizedDescription)"
+            if !Task.isCancelled { actionError = "Cover upload failed: \(error.localizedDescription)" }
         }
     }
 }
@@ -702,22 +740,28 @@ private struct MoveCopyRecipeSheet: View {
             }
             .onAppear { if canMove { action = .move } }
         }
-        .frame(minWidth: 420, minHeight: 440)
+        .cookingSheetSize(width: 420, height: 440)
     }
 
     private func commit() {
-        guard let repo = model.repository, let destinationId else { return }
+        guard let repo = model.repository, let destinationId,
+              destinations.contains(where: { $0.id == destinationId }) else { return }
         do {
+            guard let source = try repo.fetchRecipeDetail(id: recipe.id), source.isBodyLoaded else {
+                errorMessage = "The recipe is no longer available."
+                return
+            }
             switch action {
             case .move:
-                try repo.saveRecipe(recipe, collectionId: destinationId)
-                model.refreshOutboxCount()
+                guard canMove, !source.isHouseholdShared else { return }
+                try repo.moveRecipe(recipeId: recipe.id, toCollectionId: destinationId)
+                model.syncCookingChanges()
                 dismiss()
                 onDone(nil)
             case .copy:
-                let copy = recipe.duplicatedForCopy()
+                let copy = source.recipe.duplicatedForCopy()
                 try repo.saveRecipe(copy, collectionId: destinationId)
-                model.refreshOutboxCount()
+                model.syncCookingChanges()
                 dismiss()
                 onDone(copy.id)
             }

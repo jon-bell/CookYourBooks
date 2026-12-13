@@ -19,26 +19,25 @@ struct RecipeNutritionPanelView: View {
 
     @State private var isExpanded = false
     @State private var result: RecipeNutritionResult?
-    @State private var densityRules: [DensityRule] = []
-    @State private var isLoading = false
+    @State private var loadedKey: LookupKey?
+    @State private var retryCount = 0
     @State private var errorMessage: String?
     @State private var perServing = true
     @State private var showMatches = false
     @State private var overrideRow: IngredientNutritionRow?
 
-    private var recipeKey: String {
-        recipe.id + "|" + recipe.ingredients.map { ing in
-            if ing.isMeasured, let q = ing.quantity {
-                return "\(ing.name)|\(q.unit)|\(q.numericValue)"
-            }
-            return "\(ing.name)|vague"
-        }.joined(separator: ";")
+    private struct LookupKey: Hashable {
+        let ownerId: String
+        let recipeId: String
+        let ingredients: [Ingredient]
+        let retry: Int
     }
 
-    private var servingsCount: Double? {
-        guard let s = recipe.servings?.amount, s > 0 else { return nil }
-        return s
+    private var lookupKey: LookupKey {
+        LookupKey(ownerId: model.currentOwnerId, recipeId: recipe.id, ingredients: recipe.ingredients, retry: retryCount)
     }
+
+    private var servingFactor: Double? { NutritionLookup.servingFactor(recipe.servings?.amount) }
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
@@ -51,7 +50,7 @@ struct RecipeNutritionPanelView: View {
                 Label("Nutrition", systemImage: "chart.pie")
                     .font(.title3.bold())
                 Spacer()
-                if let totals = result?.totals, !isExpanded {
+                if loadedKey == lookupKey, let totals = result?.totals, !isExpanded, model.isOnlineAccount {
                     Text(summaryLine(totals))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -59,14 +58,14 @@ struct RecipeNutritionPanelView: View {
             }
         }
         .tint(.primary)
-        .task(id: isExpanded ? recipeKey : "") {
+        .task(id: isExpanded && model.isOnlineAccount ? lookupKey : nil) {
             guard isExpanded, model.isOnlineAccount else { return }
-            await load()
+            await load(lookupKey)
         }
         .sheet(item: $overrideRow) { row in
             if let ing = recipe.ingredients.first(where: { $0.id == row.ingredientId }) {
-                IngredientMatchOverrideSheet(row: row, ingredient: ing, densityRules: densityRules) { updated in
-                    result = result?.replacing(updated)
+                IngredientMatchOverrideSheet(row: row, ingredient: ing) {
+                    retryCount += 1
                 }
             }
         }
@@ -78,7 +77,7 @@ struct RecipeNutritionPanelView: View {
             Text("Sign in to calculate nutrition from USDA FoodData Central.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-        } else if isLoading && result == nil {
+        } else if loadedKey != lookupKey {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Looking up \(recipe.ingredients.filter(\.isMeasured).count) ingredients…")
@@ -87,7 +86,7 @@ struct RecipeNutritionPanelView: View {
         } else if let errorMessage, result == nil {
             VStack(alignment: .leading, spacing: 6) {
                 Text(errorMessage).font(.callout).foregroundStyle(.red)
-                Button("Retry") { Task { await load() } }
+                Button("Retry") { retryCount += 1 }
             }
         } else if let result {
             totalsView(result)
@@ -98,16 +97,14 @@ struct RecipeNutritionPanelView: View {
     // MARK: Totals
 
     private func displayedTotals(_ totals: NutrientTotals) -> NutrientTotals {
-        if perServing, let servingsCount {
-            return NutritionMath.scaleToServing(totals: totals, servingsCount: servingsCount)
-        }
-        return totals.scaled(by: scaleFactor)
+        if perServing, let servingFactor { return totals.scaled(by: servingFactor) }
+        return totals.scaled(by: scaleFactor.isFinite && scaleFactor > 0 ? scaleFactor : 1)
     }
 
     @ViewBuilder
     private func totalsView(_ result: RecipeNutritionResult) -> some View {
         let t = displayedTotals(result.totals)
-        if servingsCount != nil {
+        if servingFactor != nil {
             Picker("Show", selection: $perServing) {
                 Text("Per serving").tag(true)
                 Text(scaleFactor == 1 ? "Whole recipe" : "Whole recipe (×\(Quantity.formatNumber(scaleFactor)))").tag(false)
@@ -139,10 +136,11 @@ struct RecipeNutritionPanelView: View {
                 Text("Some matches were picked automatically — tap an ingredient to review.")
             }
             if !result.errors.isEmpty {
-                HStack {
-                    Text("\(result.errors.count) lookups failed.").foregroundStyle(.orange)
-                    Button("Retry") { Task { await load() } }.buttonStyle(.borderless)
-                }
+                Text("\(result.errors.count) lookups failed.").foregroundStyle(.orange)
+            }
+            if let errorMessage { Text(errorMessage).foregroundStyle(.orange) }
+            if !result.errors.isEmpty || errorMessage != nil {
+                Button("Retry") { retryCount += 1 }.buttonStyle(.borderless)
             }
             Text("Source: USDA FoodData Central / Open Food Facts. Estimates only.")
         }
@@ -179,9 +177,6 @@ struct RecipeNutritionPanelView: View {
                 }
             }
             .padding(.top, 6)
-        }
-        if isLoading {
-            ProgressView().controlSize(.small)
         }
     }
 
@@ -243,34 +238,42 @@ struct RecipeNutritionPanelView: View {
 
     private func summaryLine(_ totals: NutrientTotals) -> String {
         let t = displayedTotals(totals)
-        return "\(formatNutrient(t.caloriesKcal)) kcal\(perServing && servingsCount != nil ? " / serving" : "")"
+        return "\(formatNutrient(t.caloriesKcal)) kcal\(perServing && servingFactor != nil ? " / serving" : "")"
     }
 
     // MARK: Loading
 
-    private func load() async {
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-        let house = (try? model.repository?.listHouseConversionRules(ownerId: model.currentOwnerId)) ?? []
-        var rules = NutritionLookup.gramDensityRules(house)
-        if let global = try? await model.supabaseClient.fetchGlobalGramDensityRules() {
-            rules += global
-        }
-        densityRules = rules
+    private func load(_ key: LookupKey) async {
+        let client = model.supabaseClient
+        var rules = NutritionLookup.gramDensityRules(
+            (try? model.repository?.listHouseConversionRules(ownerId: key.ownerId)) ?? []
+        )
+        var densityError: String?
         do {
-            result = try await model.supabaseClient.lookupRecipeNutrition(ingredients: recipe.ingredients, densityRules: rules)
+            rules += try await client.fetchGlobalGramDensityRules()
         } catch {
-            if !Task.isCancelled { errorMessage = error.localizedDescription }
+            guard !Task.isCancelled else { return }
+            densityError = "Couldn't load platform densities. Some estimates may be less accurate."
         }
+        do {
+            let resolved = try await client.lookupRecipeNutrition(ingredients: key.ingredients, densityRules: rules)
+            guard !Task.isCancelled else { return }
+            result = resolved
+            errorMessage = densityError
+        } catch {
+            guard !Task.isCancelled else { return }
+            result = nil
+            errorMessage = error.localizedDescription
+        }
+        loadedKey = key
     }
 }
 
-private func formatNutrient(_ v: Double) -> String {
-    if v >= 100 { return String(Int(v.rounded())) }
-    if v >= 10 { return String(format: "%.0f", v) }
-    if v == 0 { return "0" }
-    return String(format: "%.1f", v)
+private func formatNutrient(_ value: Double) -> String {
+    guard value.isFinite else { return "—" }
+    if value >= 10 { return String(format: "%.0f", value) }
+    if value == 0 { return "0" }
+    return String(format: "%.1f", value)
 }
 
 // MARK: - Override sheet
@@ -284,29 +287,38 @@ struct IngredientMatchOverrideSheet: View {
 
     let row: IngredientNutritionRow
     let ingredient: Ingredient
-    let densityRules: [DensityRule]
-    let onChanged: (IngredientNutritionRow) -> Void
+    let onChanged: () -> Void
 
     @State private var query: String
     @State private var includeBranded = false
     @State private var hits: [NutritionFact] = []
     @State private var selected: NutritionFact?
     @State private var gramsPerUnitText = ""
-    @State private var isSearching = false
+    @State private var loadedSearch: SearchKey?
+    @State private var searchError: String?
     @State private var isSaving = false
     @State private var errorMessage: String?
 
-    init(row: IngredientNutritionRow, ingredient: Ingredient, densityRules: [DensityRule], onChanged: @escaping (IngredientNutritionRow) -> Void) {
+    private struct SearchKey: Hashable {
+        let query: String
+        let includeBranded: Bool
+    }
+
+    init(row: IngredientNutritionRow, ingredient: Ingredient, onChanged: @escaping () -> Void) {
         self.row = row
         self.ingredient = ingredient
-        self.densityRules = densityRules
         self.onChanged = onChanged
         let terms = IngredientTermExtractor.extract(ingredient.name).normalized
         _query = State(initialValue: terms.isEmpty ? ingredient.name : terms)
         _selected = State(initialValue: row.fact)
+        let unit = ingredient.quantity?.unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if row.origin == .user, let grams = row.mapping?.customGramsPerUnit[unit] {
+            _gramsPerUnitText = State(initialValue: String(grams))
+        }
     }
 
-    private var unit: String { ingredient.quantity?.unit.trimmingCharacters(in: .whitespaces).lowercased() ?? "" }
+    private var unit: String { ingredient.quantity?.unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" }
+    private var searchKey: SearchKey { SearchKey(query: query, includeBranded: includeBranded) }
 
     var body: some View {
         NavigationStack {
@@ -323,13 +335,19 @@ struct IngredientMatchOverrideSheet: View {
                     Toggle("Include branded products", isOn: $includeBranded)
                 }
                 Section {
-                    if isSearching && hits.isEmpty {
+                    if loadedSearch != searchKey {
                         ProgressView()
+                    } else if let searchError {
+                        Text(searchError).foregroundStyle(.red)
                     } else if hits.isEmpty {
-                        Text("No foods found. Try a simpler name (e.g. \"butter\").").foregroundStyle(.secondary)
+                        Text("No foods found. Try a simpler name.").foregroundStyle(.secondary)
                     }
-                    ForEach(hits, id: \.self) { fact in
+                    ForEach(loadedSearch == searchKey ? hits : [], id: \.self) { fact in
                         Button {
+                            if selected.map(NutritionLookup.factKey) != NutritionLookup.factKey(fact) {
+                                gramsPerUnitText = row.origin == .user && row.fact.map(NutritionLookup.factKey) == NutritionLookup.factKey(fact)
+                                    ? row.mapping?.customGramsPerUnit[unit].map { String($0) } ?? "" : ""
+                            }
                             selected = fact
                         } label: {
                             HStack(alignment: .top) {
@@ -347,10 +365,7 @@ struct IngredientMatchOverrideSheet: View {
                         .buttonStyle(.plain)
                     }
                 } header: {
-                    HStack {
-                        Text("Results")
-                        if isSearching && !hits.isEmpty { ProgressView().controlSize(.mini) }
-                    }
+                    Text("Results")
                 }
                 if !unit.isEmpty {
                     Section {
@@ -364,15 +379,17 @@ struct IngredientMatchOverrideSheet: View {
                 }
                 Section {
                     Button("Clear My Match", role: .destructive) { Task { await clear() } }
-                        .disabled(isSaving || row.origin != .user)
+                        .disabled(isSaving || row.mapping?.origin != .user)
                 } footer: {
                     Text("Your choice applies to \"\(row.lookupKey)\" in every recipe.")
                 }
             }
             .formStyle(.grouped)
+            .disabled(isSaving)
+            .interactiveDismissDisabled(isSaving)
             .navigationTitle("Nutrition Match")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isSaving) }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSaving {
                         ProgressView()
@@ -382,7 +399,7 @@ struct IngredientMatchOverrideSheet: View {
                     }
                 }
             }
-            .task(id: "\(query)|\(includeBranded)") { await search() }
+            .task(id: searchKey) { await search(searchKey) }
             .alert("Couldn't update match", isPresented: Binding(
                 get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } }
@@ -392,7 +409,7 @@ struct IngredientMatchOverrideSheet: View {
                 Text(errorMessage ?? "")
             }
         }
-        .frame(minWidth: 480, minHeight: 600)
+        .cookingSheetSize(width: 480, height: 600)
     }
 
     private func factSubtitle(_ fact: NutritionFact) -> String {
@@ -406,43 +423,49 @@ struct IngredientMatchOverrideSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    private func search() async {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            hits = []
-            return
-        }
-        try? await Task.sleep(for: .milliseconds(300))
-        guard !Task.isCancelled else { return }
-        isSearching = true
-        defer { isSearching = false }
-        let client = model.supabaseClient
+    private func search(_ key: SearchKey) async {
         do {
-            hits = try await client.nutritionSearch(query: q, limit: 15, includeBranded: includeBranded)
+            try await Task.sleep(for: .milliseconds(300))
+            let found = try await model.supabaseClient.searchUsableNutritionFacts(
+                query: key.query, limit: 15, includeBranded: key.includeBranded
+            )
+            try Task.checkCancellation()
+            hits = found
+            searchError = nil
         } catch {
             guard !Task.isCancelled else { return }
-            // Edge Function down? Fall back to the direct lexical RPC.
-            hits = (try? await client.searchNutritionFoods(query: q, limit: 15, genericOnly: !includeBranded)) ?? []
+            hits = []
+            searchError = error.localizedDescription
         }
+        loadedSearch = key
     }
 
     private func save() async {
-        guard let selected else { return }
+        guard !isSaving, let selected else { return }
+        let sameFood = row.mapping?.source == selected.source && row.mapping?.sourceId == selected.sourceId
+        var custom = sameFood && row.mapping?.origin == .user ? row.mapping?.customGramsPerUnit ?? [:] : [:]
+        if !unit.isEmpty {
+            if let typed = gramsPerUnitText.trimmedNonEmpty {
+                guard let grams = Double(typed.replacingOccurrences(of: ",", with: ".")),
+                      grams.isFinite, grams > 0 else {
+                    errorMessage = "Enter a positive number of grams per unit."
+                    return
+                }
+                custom[unit] = grams
+            } else {
+                custom.removeValue(forKey: unit)
+            }
+        }
         isSaving = true
         defer { isSaving = false }
-        var custom: [String: Double] = [:]
-        if !unit.isEmpty, let g = Double(gramsPerUnitText.replacingOccurrences(of: ",", with: ".")), g > 0 {
-            custom[unit] = g
-        }
-        let client = model.supabaseClient
         do {
-            try await client.saveIngredientNutritionMapping(
+            try await model.supabaseClient.saveIngredientNutritionMapping(
                 ingredientKey: row.lookupKey,
                 source: selected.source,
                 sourceId: selected.sourceId,
                 customGramsPerUnit: custom
             )
-            onChanged(try await client.resolveIngredientNutrition(ingredient, densityRules: densityRules))
+            onChanged()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -450,12 +473,13 @@ struct IngredientMatchOverrideSheet: View {
     }
 
     private func clear() async {
+        guard !isSaving else { return }
         isSaving = true
         defer { isSaving = false }
         let client = model.supabaseClient
         do {
             try await client.deleteIngredientNutritionMapping(ingredientKey: row.lookupKey)
-            onChanged(try await client.resolveIngredientNutrition(ingredient, densityRules: densityRules))
+            onChanged()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

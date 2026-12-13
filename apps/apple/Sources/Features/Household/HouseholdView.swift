@@ -1,4 +1,5 @@
 import CookYourBooksSync
+import Foundation
 import SwiftUI
 
 /// Household sharing — native port of `HouseholdPage.tsx` / `HouseholdJoinPage.tsx`.
@@ -21,7 +22,10 @@ struct HouseholdView: View {
     // No-household state
     @State private var newName = ""
     @State private var joinToken = ""
-    @State private var preview: HouseholdInvitePreview?
+    @State private var invitePreview: (token: String, value: HouseholdInvitePreview)?
+    @State private var previewRequest: UUID?
+    @State private var reloadRequest: UUID?
+    @State private var autoPreview = false
 
     // In-household state
     @State private var inviteURL: URL?
@@ -29,6 +33,8 @@ struct HouseholdView: View {
     @State private var confirmDisableSharing = false
     @State private var confirmLeave = false
     @State private var confirmDelete = false
+    @State private var confirmRemove = false
+    @State private var confirmTransfer = false
     @State private var memberToRemove: HouseholdMember?
     @State private var memberToPromote: HouseholdMember?
     @State private var renameDraft = ""
@@ -36,7 +42,12 @@ struct HouseholdView: View {
 
     // ToS gate (opened when an RPC answers TOS_NOT_ACCEPTED:)
     @State private var showTosGate = false
-    @State private var retryAfterTos: (@MainActor () async -> Void)?
+    @State private var pendingTos: PendingTos?
+
+    private struct PendingTos {
+        let ownerId: String
+        let retry: @MainActor () async -> Void
+    }
 
     private var isOffline: Bool { model.session?.accessToken.isEmpty != false }
 
@@ -47,7 +58,13 @@ struct HouseholdView: View {
                     SettingsMessage(text: "Household sharing needs a signed-in account. Sign in to create or join a household.", kind: .info)
                 }
             } else if !loaded {
-                Section { ProgressView("Loading household…") }
+                Section {
+                    if error == nil {
+                        ProgressView("Loading household…")
+                    } else {
+                        Button("Reload Household") { Task { await reload() } }
+                    }
+                }
             } else if let household {
                 inHouseholdSections(household)
             } else {
@@ -68,26 +85,32 @@ struct HouseholdView: View {
         .overlay {
             if busy { ProgressView().controlSize(.large) }
         }
-        .task { await reload() }
+        .task(id: model.session?.userId) {
+            await reload()
+            consumePendingInvite(model.pendingHouseholdInviteToken)
+        }
         .refreshable { await reload() }
         .onChange(of: model.pendingHouseholdInviteToken, initial: true) { _, token in
             consumePendingInvite(token)
+        }
+        .onChange(of: busy) { _, isBusy in
+            if !isBusy, autoPreview { Task { await previewPendingInvite() } }
         }
         .sheet(isPresented: $showSharingSheet) {
             LibrarySharingAttestationSheet { attestation in
                 await setSharing(enabled: true, attestation: attestation)
             }
         }
-        .sheet(isPresented: $showTosGate) {
+        .sheet(isPresented: $showTosGate, onDismiss: { pendingTos = nil }) {
             AcceptTosSheet {
+                guard let pendingTos, model.session?.userId == pendingTos.ownerId else {
+                    throw SupabaseError.unauthenticated
+                }
+                try await model.supabaseClient.acceptTos(version: LegalContent.currentTosVersion)
+                self.pendingTos = nil
                 showTosGate = false
-                await perform {
-                    try await model.supabaseClient.acceptTos()
-                }
-                if let retry = retryAfterTos {
-                    retryAfterTos = nil
-                    await retry()
-                }
+                guard model.session?.userId == pendingTos.ownerId else { return }
+                await pendingTos.retry()
             }
         }
         .alert("Rename household", isPresented: $showRename) {
@@ -114,22 +137,22 @@ struct HouseholdView: View {
         }
         .confirmationDialog(
             "Remove \(memberToRemove?.label ?? "member")?",
-            isPresented: Binding(get: { memberToRemove != nil }, set: { if !$0 { memberToRemove = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Remove", role: .destructive) {
-                if let m = memberToRemove { Task { await remove(m) } }
-            }
+            isPresented: $confirmRemove,
+            titleVisibility: .visible,
+            presenting: memberToRemove
+        ) { member in
+            Button("Remove", role: .destructive) { Task { await remove(member) } }
+        } message: { member in
+            Text("\(member.label) will lose access to household libraries.")
         }
         .confirmationDialog(
             "Make \(memberToPromote?.label ?? "member") the owner?",
-            isPresented: Binding(get: { memberToPromote != nil }, set: { if !$0 { memberToPromote = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Transfer ownership") {
-                if let m = memberToPromote { Task { await transfer(to: m) } }
-            }
-        } message: {
+            isPresented: $confirmTransfer,
+            titleVisibility: .visible,
+            presenting: memberToPromote
+        ) { member in
+            Button("Transfer ownership") { Task { await transfer(to: member) } }
+        } message: { _ in
             Text("You'll become a regular member. Only the owner can invite, remove members, or delete the household.")
         }
     }
@@ -139,7 +162,7 @@ struct HouseholdView: View {
     @ViewBuilder
     private var noHouseholdSections: some View {
         Section {
-            Text("Create a household to share recipe collections with up to 6 family members. Members see each other's libraries; nobody can edit anyone else's recipes.")
+            Text("A household can have up to six members. Creating or joining shares your entire library with them. You can turn sharing off in Household settings.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -156,7 +179,6 @@ struct HouseholdView: View {
         Section("Join with an invite") {
             TextField("Invite link or code", text: $joinToken)
                 .settingsPlainInput()
-                .onChange(of: joinToken) { _, _ in preview = nil }
             if let preview {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(preview.householdName).font(.headline)
@@ -177,11 +199,11 @@ struct HouseholdView: View {
             }
             HStack {
                 Button("Preview") { Task { await previewInvite() } }
-                    .disabled(trimmedToken.isEmpty)
+                    .disabled(trimmedToken == nil)
                 Spacer()
                 Button("Join Household") { Task { await join() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(trimmedToken.isEmpty || previewBlocksJoin)
+                    .disabled(trimmedToken == nil || previewBlocksJoin)
             }
         }
 
@@ -192,7 +214,12 @@ struct HouseholdView: View {
         }
     }
 
-    private var trimmedToken: String { WebLinks.extractInviteToken(joinToken) }
+    private var trimmedToken: String? { householdInviteToken(from: joinToken) }
+
+    private var preview: HouseholdInvitePreview? {
+        guard let invitePreview, invitePreview.token == trimmedToken else { return nil }
+        return invitePreview.value
+    }
 
     private var previewBlocksJoin: Bool {
         guard let preview else { return false }
@@ -305,11 +332,13 @@ struct HouseholdView: View {
             if hh.isOwner && !isMe {
                 Button {
                     memberToPromote = member
+                    confirmTransfer = true
                 } label: {
                     Label("Make Owner", systemImage: "crown")
                 }
                 Button(role: .destructive) {
                     memberToRemove = member
+                    confirmRemove = true
                 } label: {
                     Label("Remove from Household", systemImage: "person.badge.minus")
                 }
@@ -318,7 +347,10 @@ struct HouseholdView: View {
         #if os(iOS)
         .swipeActions {
             if hh.isOwner && !isMe {
-                Button("Remove", role: .destructive) { memberToRemove = member }
+                Button("Remove", role: .destructive) {
+                    memberToRemove = member
+                    confirmRemove = true
+                }
             }
         }
         #endif
@@ -380,56 +412,120 @@ struct HouseholdView: View {
     // MARK: - Actions
 
     private func consumePendingInvite(_ token: String?) {
-        guard let token, !token.isEmpty else { return }
-        joinToken = token
+        guard !isOffline, let token, token == model.pendingHouseholdInviteToken else { return }
         model.pendingHouseholdInviteToken = nil
-        if loaded, household == nil {
-            Task { await previewInvite() }
+        guard householdInviteToken(from: token) != nil else {
+            error = "That invite link is missing a valid code."
+            return
+        }
+        joinToken = token
+        autoPreview = true
+        if loaded, !busy, reloadRequest == nil {
+            Task { await previewPendingInvite() }
         }
     }
 
-    private func reload() async {
-        guard !isOffline else { loaded = true; return }
-        do {
-            let hh = try await model.supabaseClient.fetchMyHousehold()
-            household = hh
-            if let hh, hh.isOwner {
-                invites = (try? await model.supabaseClient.listHouseholdInvites(householdId: hh.household.id)) ?? []
-            } else {
-                invites = []
-            }
-            cooldown = hh == nil ? (try? await model.supabaseClient.fetchHouseholdCooldown()) : nil
-            error = nil
-        } catch {
-            self.error = supabaseUserMessage(error)
-        }
-        loaded = true
-        if household == nil, !trimmedToken.isEmpty, preview == nil {
+    private func previewPendingInvite() async {
+        guard autoPreview else { return }
+        autoPreview = false
+        if household != nil {
+            notice = "Leave your current household before joining another."
+        } else {
             await previewInvite()
         }
     }
 
-    /// Runs `work`, routing a ToS rejection to the ToS gate (then retrying `work`).
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) async {
+    private func reload() async {
+        guard !isOffline else { return }
+        let request = UUID()
+        let userId = model.currentOwnerId
+        reloadRequest = request
+        defer { if reloadRequest == request { reloadRequest = nil } }
+        do {
+            let client = model.supabaseClient
+            let hh = try await client.fetchMyHousehold()
+            let cooldown = hh == nil ? try await client.fetchHouseholdCooldown() : nil
+            guard reloadRequest == request, model.currentOwnerId == userId, !Task.isCancelled else { return }
+            if household?.household.id != hh?.household.id || hh?.isOwner != true {
+                inviteURL = nil
+                invites = []
+            }
+            household = hh
+            self.cooldown = cooldown
+            error = nil
+            loaded = true
+            if let hh, hh.isOwner {
+                let ownerInvites = try await client.listHouseholdInvites(householdId: hh.household.id)
+                guard reloadRequest == request, model.currentOwnerId == userId, !Task.isCancelled else { return }
+                invites = ownerInvites
+                if let inviteURL, !ownerInvites.contains(where: {
+                    $0.isPending && householdInviteToken(from: inviteURL.absoluteString) == $0.token
+                }) {
+                    self.inviteURL = nil
+                }
+            }
+            await previewPendingInvite()
+        } catch {
+            guard reloadRequest == request, model.currentOwnerId == userId, !Task.isCancelled else { return }
+            self.error = supabaseUserMessage(error)
+        }
+    }
+
+    private func perform(allowTosGate: Bool = true, _ work: @escaping @MainActor () async throws -> Void) async {
+        guard !busy, !isOffline else { return }
+        let ownerId = model.currentOwnerId
+        reloadRequest = nil
+        previewRequest = nil
         busy = true
         error = nil
         notice = nil
         defer { busy = false }
         do {
             try await work()
-        } catch let err where isTosNotAcceptedError(err) {
-            retryAfterTos = { await perform(work) }
+        } catch let err where allowTosGate && isTosNotAcceptedError(err) {
+            guard model.currentOwnerId == ownerId else { return }
+            pendingTos = PendingTos(ownerId: ownerId) {
+                await perform(allowTosGate: false, work)
+            }
             showTosGate = true
         } catch {
             self.error = supabaseUserMessage(error)
         }
     }
 
-    /// Re-mint the JWT so the `household_id` claim reflects the new membership,
-    /// then pull. Best-effort, like `refreshClaims()` on the web.
-    private func refreshClaimsAndSync() async {
-        try? await model.refreshSession()
-        await model.syncNow()
+    /// The RPC has committed. Let any pull using the old membership finish
+    /// before evicting rows and starting a pull with the new claim.
+    private func finishMembershipChange(leaving: Bool = false, removing userId: String? = nil) async {
+        let ownerId = model.currentOwnerId
+        var refreshError: Error?
+        do {
+            try await model.refreshSession()
+        } catch {
+            refreshError = error
+        }
+        do {
+            try await model.waitForCurrentSync()
+            guard model.currentOwnerId == ownerId else { return }
+            if let repo = model.repository {
+                if leaving {
+                    try repo.purgeUnreadableHouseholdContent(householdId: nil, sharingOwnerIds: [])
+                } else if let userId, let household {
+                    let keep = household.members.filter { $0.userId != userId && $0.userId != ownerId && $0.libraryShared }
+                    try repo.purgeUnreadableHouseholdContent(householdId: household.household.id, sharingOwnerIds: keep.map(\.userId))
+                }
+                try repo.resetHouseholdWatermarks(ownerId: ownerId)
+            }
+            if leaving || userId != nil { await model.searchEngine?.invalidateVectors() }
+            if let refreshError { throw refreshError }
+            try await model.waitForCurrentSync()
+            guard model.currentOwnerId == ownerId else { return }
+            await model.syncNow()
+            await reload()
+            if let syncError = model.lastSyncError { error = syncError }
+        } catch {
+            await reload()
+            self.error = "Household changed. This device couldn't finish refreshing: \(supabaseUserMessage(error))"
+        }
     }
 
     private func create() async {
@@ -437,31 +533,37 @@ struct HouseholdView: View {
         await perform {
             try await model.supabaseClient.createHousehold(name: name)
             newName = ""
-            await refreshClaimsAndSync()
-            await reload()
+            await finishMembershipChange()
             notice = "Household created. Invite members below."
         }
     }
 
     private func previewInvite() async {
-        let token = trimmedToken
-        guard !token.isEmpty else { return }
+        guard let token = trimmedToken, !isOffline else { return }
+        let request = UUID()
+        previewRequest = request
+        invitePreview = nil
+        error = nil
         do {
-            preview = try await model.supabaseClient.previewHouseholdInvite(token: token)
-            if preview == nil { error = "That invite code wasn't found." }
+            let result = try await model.supabaseClient.previewHouseholdInvite(token: token)
+            guard previewRequest == request, trimmedToken == token, !Task.isCancelled else { return }
+            invitePreview = result.map { (token, $0) }
+            if result == nil { error = "That invite code wasn't found." }
         } catch {
+            guard previewRequest == request, trimmedToken == token, !Task.isCancelled else { return }
             self.error = supabaseUserMessage(error)
         }
     }
 
     private func join() async {
-        let token = trimmedToken
+        guard let token = trimmedToken, !previewBlocksJoin else { return }
         await perform {
             try await model.supabaseClient.acceptHouseholdInvite(token: token)
-            joinToken = ""
-            preview = nil
-            await refreshClaimsAndSync()
-            await reload()
+            if trimmedToken == token {
+                joinToken = ""
+                invitePreview = nil
+            }
+            await finishMembershipChange()
             notice = "You've joined the household."
         }
     }
@@ -487,7 +589,9 @@ struct HouseholdView: View {
     private func revoke(_ invite: HouseholdInvite) async {
         await perform {
             try await model.supabaseClient.revokeHouseholdInvite(inviteId: invite.id)
-            if inviteURL?.absoluteString.contains(invite.token) == true { inviteURL = nil }
+            if let inviteURL, householdInviteToken(from: inviteURL.absoluteString) == invite.token {
+                self.inviteURL = nil
+            }
             await reload()
         }
     }
@@ -500,8 +604,7 @@ struct HouseholdView: View {
                 enabled: enabled,
                 attestation: attestation
             )
-            await refreshClaimsAndSync()
-            await reload()
+            await finishMembershipChange()
             notice = enabled ? "Your library is now shared with the household." : "You've stopped sharing your library."
         }
     }
@@ -510,8 +613,7 @@ struct HouseholdView: View {
         await perform {
             try await model.supabaseClient.leaveHousehold()
             inviteURL = nil
-            await refreshClaimsAndSync()
-            await reload()
+            await finishMembershipChange(leaving: true)
             notice = "You've left the household."
         }
     }
@@ -521,8 +623,7 @@ struct HouseholdView: View {
         await perform {
             try await model.supabaseClient.deleteHousehold(householdId: hh.household.id)
             inviteURL = nil
-            await refreshClaimsAndSync()
-            await reload()
+            await finishMembershipChange(leaving: true)
             notice = "Household deleted."
         }
     }
@@ -530,15 +631,14 @@ struct HouseholdView: View {
     private func remove(_ member: HouseholdMember) async {
         await perform {
             try await model.supabaseClient.removeHouseholdMember(userId: member.userId)
-            await model.syncNow()
-            await reload()
+            await finishMembershipChange(removing: member.userId)
         }
     }
 
     private func transfer(to member: HouseholdMember) async {
         await perform {
             try await model.supabaseClient.transferHouseholdOwnership(newOwnerId: member.userId)
-            await reload()
+            await finishMembershipChange()
         }
     }
 }
@@ -608,9 +708,11 @@ private struct LibrarySharingAttestationSheet: View {
 /// Native `AcceptTosGate`: shown when a sharing/publishing RPC answers
 /// `TOS_NOT_ACCEPTED:`. Accepting records `accept_tos(CURRENT_TOS_VERSION)`.
 struct AcceptTosSheet: View {
-    let onAccept: @MainActor () async -> Void
+    let onAccept: @MainActor () async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var agreed = false
+    @State private var accepting = false
+    @State private var error: String?
 
     var body: some View {
         NavigationStack {
@@ -627,22 +729,33 @@ struct AcceptTosSheet: View {
                 Section {
                     Toggle("I have read and agree to the Terms of Service and Acceptable Use Policy", isOn: $agreed)
                 }
+                if let error { Section { SettingsMessage(text: error) } }
             }
             .formStyle(.grouped)
             .navigationTitle("Terms of Service")
             .settingsInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(accepting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Accept") {
-                        Task { await onAccept() }
+                    Button(accepting ? "Accepting…" : "Accept") {
+                        Task {
+                            guard agreed, !accepting else { return }
+                            accepting = true
+                            defer { accepting = false }
+                            do {
+                                try await onAccept()
+                            } catch {
+                                self.error = supabaseUserMessage(error)
+                            }
+                        }
                     }
-                    .disabled(!agreed)
+                    .disabled(!agreed || accepting)
                 }
             }
         }
+        .interactiveDismissDisabled(accepting)
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 420)
         #endif

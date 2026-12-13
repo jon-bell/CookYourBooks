@@ -24,6 +24,7 @@ struct ImportItemReviewView: View {
     @State private var errorMessage: String?
     @State private var infoMessage: String?
     @State private var showFullImage = false
+    @State private var currentAttempts: [ImportItemAttempt]?
 
     init(item: ImportItem, batch: ImportBatch?, savedModels: [SavedOcrModel], attempts: [ImportItemAttempt], onChange: @escaping @MainActor () -> Void) {
         _item = State(initialValue: item)
@@ -52,10 +53,18 @@ struct ImportItemReviewView: View {
                 }
             }
 
-            if let reason = ImportFailureReason.describe(item: item, attempts: attempts), !item.isReadyForReview {
+            if let reason = ImportFailureReason.describe(item: item, attempts: currentAttempts ?? attempts), !item.isReadyForReview {
                 Section("Problem") {
                     Label(reason, systemImage: item.isRecitationRefusal ? "hand.raised" : "exclamationmark.triangle")
                         .foregroundStyle(item.isRecitationRefusal ? .orange : .red)
+                }
+            }
+
+            if item.status == .awaitingGrouping || item.status == .bakeoffReady {
+                Section {
+                    Text(item.status == .awaitingGrouping
+                         ? "Confirm the page grouping on the web batch board to start OCR."
+                         : "Choose a model result on the web batch board to finish the comparison.")
                 }
             }
 
@@ -68,14 +77,13 @@ struct ImportItemReviewView: View {
             if item.kind != ImportPageKind.recipe.rawValue && item.status == .ocrDone {
                 Section {
                     Text(item.kind == ImportPageKind.toc.rawValue
-                         ? "This is a table-of-contents page. Its entries are matched to your cookbook's recipes on the web batch board."
-                         : "This notes page was filed as a collection note.")
+                         ? "Review table-of-contents entries and match them to recipes on the web batch board."
+                         : "Review the extracted text on the web batch board.")
                         .font(.footnote)
-                    Button("Mark Reviewed") { markReviewed() }
                 }
             }
 
-            if item.isReadyForReview, editor != nil {
+            if item.isReadyForReview, item.kind == ImportPageKind.recipe.rawValue, let currentEditor = editor {
                 if item.parsedDrafts.count > 1 {
                     Section("Recipes on this page") {
                         Picker("Recipe", selection: $draftIndex) {
@@ -90,7 +98,7 @@ struct ImportItemReviewView: View {
                     ImportCollectionPicker(selection: $collectionSelection)
                 }
                 ImportDraftEditorSections(
-                    state: Binding(get: { editor! }, set: { editor = $0 }),
+                    state: Binding(get: { editor ?? currentEditor }, set: { editor = $0 }),
                     leftover: item.parsedDrafts[importSafe: draftIndex]?.leftover ?? []
                 )
                 Section {
@@ -109,7 +117,7 @@ struct ImportItemReviewView: View {
 
             if item.canRetry || item.status == .ocrDone {
                 Section {
-                    ImportRetryModelPicker(models: savedModels, selection: $retryModelId)
+                    ImportRetryModelPicker(models: savedModels, selection: $retryModelId, defaultLabel: "Current settings")
                     Button(action: reOcr) {
                         Label(retryModelId.isEmpty ? "Re-OCR with Current Settings" : "Re-OCR with Selected Model", systemImage: "arrow.clockwise")
                     }
@@ -132,9 +140,9 @@ struct ImportItemReviewView: View {
                 }
             }
 
-            if !attempts.isEmpty {
+            if !(currentAttempts ?? attempts).isEmpty {
                 Section("Attempts") {
-                    ForEach(attempts) { a in
+                    ForEach(currentAttempts ?? attempts) { a in
                         VStack(alignment: .leading, spacing: 2) {
                             Text("#\(a.attemptNo) · \(a.model.isEmpty ? a.provider : a.model)").font(.caption.weight(.medium))
                             Text([a.errorKind, a.errorMessage].compactMap { $0 }.joined(separator: " — "))
@@ -153,10 +161,11 @@ struct ImportItemReviewView: View {
         .navigationTitle(item.parsedDrafts.first?.title ?? "Review Page")
         .sheet(isPresented: $showFullImage) {
             NavigationStack {
-                ScrollView([.horizontal, .vertical]) {
-                    ImportStorageThumbnail(path: item.storagePath)
-                        .scaledToFit()
-                        .frame(minWidth: 320, minHeight: 480)
+                ScrollView {
+                    ForEach([item.storagePath] + item.extraStoragePaths, id: \.self) { path in
+                        ImportStorageThumbnail(path: path, fits: true)
+                            .frame(minWidth: 320, minHeight: 480)
+                    }
                 }
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { showFullImage = false } }
@@ -164,6 +173,19 @@ struct ImportItemReviewView: View {
             }
         }
         .onAppear(perform: setUp)
+        .task {
+            repeat {
+                do {
+                    let previous = item.status
+                    if !isWorking { try await refresh() }
+                    if previous != item.status { onChange() }
+                    if item.status.isInFlight { try await Task.sleep(for: .seconds(3)) }
+                } catch {
+                    if !Task.isCancelled { errorMessage = importErrorMessage(error) }
+                    return
+                }
+            } while item.status.isInFlight && !Task.isCancelled
+        }
         .onChange(of: draftIndex) { _, idx in
             if let d = item.parsedDrafts[importSafe: idx] { editor = ImportDraftEditorState(draft: d) }
         }
@@ -174,53 +196,66 @@ struct ImportItemReviewView: View {
     private func setUp() {
         if editor == nil, let first = item.parsedDrafts.first { editor = ImportDraftEditorState(draft: first) }
         if collectionSelection.isEmpty {
-            let candidates = [item.assignedCollectionId, batch?.targetCollectionId].compactMap { $0 }
-            collectionSelection = candidates.first { id in model.collectionSummaries.contains { $0.id == id } }
+            collectionSelection = ImportSaver.destination(for: item, batch: batch, model: model)
                 ?? model.collectionSummaries.first { $0.ownerId == model.currentOwnerId }?.id
                 ?? ""
         }
     }
 
     private func acceptCurrent() {
-        guard let editor, let draft = item.parsedDrafts[importSafe: draftIndex] else { return }
-        let recipe = editor.recipe(from: draft, sourceUrl: nil)
-        accept(recipes: [recipe], indices: [draftIndex])
+        accept(indices: [draftIndex])
     }
 
     private func acceptAll() {
-        var recipes: [Recipe] = []
-        for (i, draft) in item.parsedDrafts.enumerated() {
-            let state = i == draftIndex ? (editor ?? ImportDraftEditorState(draft: draft)) : ImportDraftEditorState(draft: draft)
-            recipes.append(state.recipe(from: draft, sourceUrl: nil))
-        }
-        accept(recipes: recipes, indices: Set(item.parsedDrafts.indices))
+        accept(indices: Array(item.recipeDrafts.indices))
     }
 
-    private func accept(recipes: [Recipe], indices: Set<Int>) {
+    private func accept(indices: [Int]) {
         let collectionId = collectionSelection
         let current = item
+        let editedIndex = draftIndex
+        let currentEditor = editor
         run {
-            for r in recipes { try ImportSaver.save(r, model: model, collectionId: collectionId) }
-            try await model.supabaseClient.markImportItemAccepted(current, acceptedDraftIndices: indices, recipeIds: recipes.map(\.id))
-            ImportSaver.syncSoon(model: model)
-            infoMessage = recipes.count == 1 ? "Saved “\(recipes[0].title)”." : "Saved \(recipes.count) recipes."
-            let remaining = current.parsedDrafts.enumerated().filter { !indices.contains($0.offset) }.map(\.element)
-            if remaining.isEmpty {
+            let ids = try indices.map {
+                try ImportSaver.promote(current, index: $0, editor: $0 == editedIndex ? currentEditor : nil,
+                                        model: model, collectionId: collectionId)
+            }
+            try await ImportSaver.syncBeforeReview(model: model)
+            do {
+                try await model.supabaseClient.markImportItemAccepted(current, acceptedDraftIndices: Set(indices), recipeIds: ids)
+            } catch let error as ImportFunctionError where error.code == "REVIEW_CHANGED" {
+                try await refresh()
+                onChange()
+                throw error
+            }
+            infoMessage = "Saved \(ids.count) recipe\(ids.count == 1 ? "" : "s")."
+            if indices.count == current.recipeDrafts.count {
                 onChange()
                 dismiss()
             } else {
-                item = ImportItem(
-                    id: current.id, batchId: current.batchId, ownerId: current.ownerId, pageIndex: current.pageIndex,
-                    storagePath: current.storagePath, thumbPath: current.thumbPath, sourcePdfPage: current.sourcePdfPage,
-                    assignedCollectionId: current.assignedCollectionId, isToc: current.isToc, kind: current.kind,
-                    status: current.status, attempts: current.attempts, lastError: current.lastError,
-                    parsedDrafts: remaining, modelUsed: current.modelUsed, createdRecipeIds: current.createdRecipeIds + recipes.map(\.id),
-                    needsFallback: current.needsFallback, extraStoragePaths: current.extraStoragePaths
-                )
-                draftIndex = 0
-                editor = remaining.first.map(ImportDraftEditorState.init(draft:))
-                onChange()
+                do {
+                    try await refresh()
+                    onChange()
+                } catch {
+                    dismiss()
+                    onChange()
+                }
             }
+        }
+    }
+
+    private func refresh() async throws {
+        let client = model.supabaseClient
+        guard let fresh = try await client.fetchImportItem(id: item.id) else { return }
+        try Task.checkCancellation()
+        if item.updatedAt != fresh.updatedAt || item.status != fresh.status {
+            item = fresh
+            draftIndex = 0
+            editor = fresh.parsedDrafts.first.map(ImportDraftEditorState.init(draft:))
+        }
+        if !fresh.status.isInFlight {
+            let latest = try? await client.listImportItemAttempts(itemIds: [fresh.id])
+            if !Task.isCancelled { currentAttempts = latest }
         }
     }
 
@@ -228,15 +263,6 @@ struct ImportItemReviewView: View {
         let id = item.id
         run {
             try await model.supabaseClient.discardImportItem(itemId: id)
-            onChange()
-            dismiss()
-        }
-    }
-
-    private func markReviewed() {
-        let id = item.id
-        run {
-            try await model.supabaseClient.updateImportItemReview(itemId: id, status: .reviewed)
             onChange()
             dismiss()
         }
@@ -255,13 +281,14 @@ struct ImportItemReviewView: View {
                 try? await client.kickOcr(batchId: current.batchId)
             }
             infoMessage = "Re-OCR queued\(pick.map { " with \($0.displayName)" } ?? "")."
-            if let refreshed = try? await client.fetchImportItem(id: current.id) { item = refreshed }
-            editor = nil
+            try await refresh()
             onChange()
+            dismiss()
         }
     }
 
     private func run(_ op: @escaping @MainActor () async throws -> Void) {
+        guard !isWorking else { return }
         isWorking = true
         errorMessage = nil
         infoMessage = nil

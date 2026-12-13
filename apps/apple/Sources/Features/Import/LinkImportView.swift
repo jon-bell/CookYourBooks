@@ -10,7 +10,6 @@ import UIKit
 /// web `ImportLinkPage` + `saveSingleShot`.
 struct LinkImportView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
 
     @State private var urlText: String
     @State private var caption = ""
@@ -19,7 +18,11 @@ struct LinkImportView: View {
     @State private var errorMessage: String?
     @State private var result: VideoImportResult?
     @State private var selectedDraftIndex = 0
-    @State private var editor: ImportDraftEditorState?
+    @State private var editors: [Int: ImportDraftEditorState] = [:]
+    @State private var savedDrafts: Set<Int> = []
+    @State private var didAutoStart = false
+    @State private var extraction: Task<Void, Never>?
+    @State private var captionSource: String?
     @State private var collectionSelection = ImportCollectionChoice.automatic
     @State private var savedMessage: String?
     private let autoStart: Bool
@@ -39,14 +42,16 @@ struct LinkImportView: View {
                     .keyboardType(.URL)
                 #endif
                     .onSubmit(extract)
+                    .disabled(isExtracting)
                 #if os(iOS)
                     Button {
                         if let s = UIPasteboard.general.string { urlText = s.trimmingCharacters(in: .whitespacesAndNewlines) }
                     } label: {
                         Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
                     }
+                    .disabled(isExtracting)
                 #endif
-                if needsCaption {
+                if needsCaption, captionSource == trimmedURL {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("This post's caption couldn't be fetched automatically. Paste the caption (or recipe text) below.")
                             .font(.footnote)
@@ -76,21 +81,19 @@ struct LinkImportView: View {
             }
 
             if let result {
-                if result.drafts.count > 1 {
+                let pending = result.recipeDrafts.indices.filter { !savedDrafts.contains($0) }
+                if pending.count > 1 {
                     Section("Recipes found") {
                         Picker("Recipe", selection: $selectedDraftIndex) {
-                            ForEach(Array(result.drafts.enumerated()), id: \.offset) { i, d in
-                                Text(d.title ?? "Recipe \(i + 1)").tag(i)
+                            ForEach(pending, id: \.self) { index in
+                                Text(result.recipeDrafts[index].draft.title ?? "Recipe \(index + 1)").tag(index)
                             }
-                        }
-                        .onChange(of: selectedDraftIndex) { _, idx in
-                            editor = ImportDraftEditorState(draft: result.drafts[idx])
                         }
                     }
                 }
                 Section("Source") {
                     LabeledContent("Platform", value: result.platformTitle)
-                    if let url = URL(string: result.sourceUrl) {
+                    if let url = importWebURL(result.sourceUrl) {
                         Link(result.sourceUrl, destination: url).font(.footnote).lineLimit(2)
                     }
                     ImportCollectionPicker(
@@ -99,20 +102,22 @@ struct LinkImportView: View {
                         automaticLabel: "“\(result.platformTitle)” collection"
                     )
                 }
-                if editor != nil {
+                if let draft = result.recipeDrafts[importSafe: selectedDraftIndex]?.draft {
+                    let index = selectedDraftIndex
                     ImportDraftEditorSections(
-                        state: Binding(get: { editor! }, set: { editor = $0 }),
-                        leftover: result.drafts[importSafe: selectedDraftIndex]?.leftover ?? []
+                        state: Binding(get: { editors[index] ?? ImportDraftEditorState(draft: draft) },
+                                       set: { editors[index] = $0 }),
+                        leftover: draft.leftover
                     )
                 }
                 Section {
-                    Button(action: save) {
+                    Button { save(indices: [selectedDraftIndex]) } label: {
                         Label("Save to Library", systemImage: "tray.and.arrow.down")
                     }
-                    .disabled(editor == nil)
-                    if result.drafts.count > 1 {
-                        Button(action: saveAll) {
-                            Label("Save All \(result.drafts.count) Recipes", systemImage: "tray.full")
+                    .disabled(!pending.contains(selectedDraftIndex))
+                    if pending.count > 1 {
+                        Button { save(indices: pending) } label: {
+                            Label("Save All \(pending.count) Recipes", systemImage: "tray.full")
                         }
                     }
                 }
@@ -125,81 +130,92 @@ struct LinkImportView: View {
         .formStyle(.grouped)
         .navigationTitle("Import from Link")
         .task {
-            if autoStart, result == nil, !isExtracting { extract() }
+            if autoStart, !didAutoStart, model.canUseCloudImport {
+                didAutoStart = true
+                extract()
+            }
         }
+        .onDisappear { extraction?.cancel() }
     }
 
     private var trimmedURL: String { urlText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func extract() {
-        let url = trimmedURL
-        guard !url.isEmpty, !isExtracting else { return }
+        guard !isExtracting, model.canUseCloudImport else { return }
+        guard let url = importWebURL(trimmedURL)?.absoluteString else {
+            errorMessage = "Enter a valid website or video URL."
+            return
+        }
+        let submittedURL = trimmedURL
+        let suppliedCaption = captionSource == submittedURL ? caption.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         isExtracting = true
         errorMessage = nil
         savedMessage = nil
-        Task {
+        resetResult()
+        extraction = Task {
             defer { isExtracting = false }
             do {
-                let r = try await model.supabaseClient.importFromLink(url: url, caption: needsCaption ? caption : nil)
-                guard let first = r.drafts.first else {
+                let response = try await model.supabaseClient.importFromLink(url: url, caption: suppliedCaption)
+                try Task.checkCancellation()
+                guard !response.recipeDrafts.isEmpty else {
                     errorMessage = "No recipe found at that link."
                     return
                 }
-                result = r
-                selectedDraftIndex = 0
-                editor = ImportDraftEditorState(draft: first)
+                result = response
                 needsCaption = false
-            } catch let err as ImportFunctionError where err.code == "NEEDS_CAPTION" {
+                captionSource = nil
+                caption = ""
+            } catch let error as ImportFunctionError where error.code == "NEEDS_CAPTION" {
+                guard !Task.isCancelled else { return }
+                if captionSource != submittedURL { caption = "" }
+                captionSource = submittedURL
                 needsCaption = true
-                errorMessage = err.localizedDescription
-            } catch {
                 errorMessage = importErrorMessage(error)
+            } catch {
+                if !Task.isCancelled { errorMessage = importErrorMessage(error) }
             }
         }
     }
 
-    private func save() {
-        guard let result, let editor, let draft = result.drafts[importSafe: selectedDraftIndex] else { return }
-        do {
-            let collectionId = try ImportSaver.resolveCollection(
-                model: model, selection: collectionSelection,
-                platformTitle: result.platformTitle, sourceUrl: result.sourceUrl
-            )
-            let recipe = editor.recipe(from: draft, sourceUrl: result.sourceUrl)
-            try ImportSaver.save(recipe, model: model, collectionId: collectionId)
-            ImportSaver.syncSoon(model: model)
-            savedMessage = "Saved “\(recipe.title)”."
-            if result.drafts.count <= 1 { reset() }
-        } catch {
-            errorMessage = importErrorMessage(error)
-        }
-    }
-
-    private func saveAll() {
+    private func save(indices: [Int]) {
         guard let result else { return }
+        var saved = 0
+        errorMessage = nil
         do {
             let collectionId = try ImportSaver.resolveCollection(
                 model: model, selection: collectionSelection,
                 platformTitle: result.platformTitle, sourceUrl: result.sourceUrl
             )
-            for (i, draft) in result.drafts.enumerated() {
-                let state = i == selectedDraftIndex ? (editor ?? ImportDraftEditorState(draft: draft)) : ImportDraftEditorState(draft: draft)
-                try ImportSaver.save(state.recipe(from: draft, sourceUrl: result.sourceUrl), model: model, collectionId: collectionId)
+            for index in indices where !savedDrafts.contains(index) {
+                guard var entry = result.recipeDrafts[importSafe: index] else { continue }
+                if let editor = editors[index] { entry.draft = editor.editedDraft(entry.draft) }
+                try ImportSaver.save(entry.recipe(sourceUrl: result.sourceUrl), model: model, collectionId: collectionId)
+                savedDrafts.insert(index)
+                saved += 1
             }
-            ImportSaver.syncSoon(model: model)
-            savedMessage = "Saved \(result.drafts.count) recipes."
-            reset()
         } catch {
             errorMessage = importErrorMessage(error)
         }
+        if let next = result.recipeDrafts.indices.first(where: { !savedDrafts.contains($0) }) {
+            selectedDraftIndex = next
+        } else {
+            resetResult()
+            urlText = ""
+        }
+        if saved > 0 {
+            ImportSaver.syncSoon(model: model)
+            savedMessage = "Saved \(saved) recipe\(saved == 1 ? "" : "s")."
+        }
     }
 
-    private func reset() {
+    private func resetResult() {
         result = nil
-        editor = nil
-        urlText = ""
-        caption = ""
+        editors = [:]
+        savedDrafts = []
+        selectedDraftIndex = 0
+        collectionSelection = ImportCollectionChoice.automatic
     }
+
 }
 
 extension Array {

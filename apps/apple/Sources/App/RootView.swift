@@ -7,14 +7,25 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if model.session == nil {
-                AuthView()
+            if model.isRestoringSession && model.session == nil {
+                ProgressView("Opening library…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let session = model.session {
+                Group {
+                    #if os(macOS)
+                    MacSplitShell()
+                    #else
+                    IOSShell()
+                    #endif
+                }
+                .id(session.userId)
             } else {
-                #if os(macOS)
-                MacSplitShell()
-                #else
-                IOSShell()
-                #endif
+                AuthView()
+                    .safeAreaInset(edge: .bottom) {
+                        if let error = model.sessionSetupError {
+                            Text(error).foregroundStyle(.red).padding()
+                        }
+                    }
             }
         }
         .preferredColorScheme(preferredColorScheme)
@@ -98,13 +109,17 @@ private struct MacSplitShell: View {
                             Label("Sync", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
+                    .disabled(!model.canSync)
                     .help("Sync with Supabase")
                 }
             }
         } detail: {
+            let destination = model.selectedSidebarItem ?? .library
             NavigationStack {
-                detailDestination(for: model.selectedSidebarItem ?? .library)
+                detailDestination(for: destination)
             }
+            .id(destination)
+            .id(destination == .importHub ? model.importNavigationID : nil)
         }
     }
 
@@ -157,6 +172,7 @@ private struct IOSShell: View {
             NavigationStack {
                 ImportHubView()
             }
+            .id(model.importNavigationID)
             .tabItem { Label("Import", systemImage: "camera.viewfinder") }
             .tag(AppModel.IOSTab.importHub)
 

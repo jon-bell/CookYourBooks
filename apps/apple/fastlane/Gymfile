@@ -5,6 +5,8 @@
 project("CookYourBooks.xcodeproj")
 scheme("CookYourBooks")
 configuration("Release")
+destination("generic/platform=iOS")
+sdk("iphoneos")
 export_method("app-store")
 output_directory("build")
 output_name("CookYourBooks.ipa")

@@ -84,6 +84,7 @@ extension Recipe {
     /// A full copy with fresh recipe / ingredient / instruction ids (step refs
     /// remapped). Unlike `adapted()` it keeps the title, links and cover.
     func duplicatedForCopy() -> Recipe {
+        let copyId = UUID().uuidString.lowercased()
         var idMap: [String: String] = [:]
         let newIngredients = ingredients.map { ing -> Ingredient in
             let newId = UUID().uuidString.lowercased()
@@ -96,7 +97,7 @@ extension Recipe {
                 preparation: ing.preparation,
                 notes: ing.notes,
                 description: ing.description,
-                linkedRecipeId: ing.linkedRecipeId,
+                linkedRecipeId: ing.linkedRecipeId == id ? copyId : ing.linkedRecipeId,
                 linkSource: ing.linkSource
             )
         }
@@ -114,10 +115,71 @@ extension Recipe {
             )
         }
         var fields = RecipeFields(self)
-        fields.id = UUID().uuidString.lowercased()
+        fields.id = copyId
         fields.ingredients = newIngredients
         fields.instructions = newInstructions
         fields.starred = false
+        return fields.recipe
+    }
+
+    /// Apply display conversions to ingredient amounts and to quantities
+    /// assigned to individual instructions.
+    func forCooking(scale: Double, units: UnitSystem?, registry: ConversionRegistry) -> Recipe {
+        let factor = scale.isFinite && scale > 0 ? scale : 1
+        guard factor != 1 || units != nil else { return self }
+        func displayQuantity(_ quantity: Quantity, ingredientName: String?) -> Quantity {
+            let scaled = factor == 1 ? quantity : (try? quantity.scaled(by: factor)) ?? quantity
+            let unit = Units.canonicalName(quantity.unit).lowercased()
+            let singular = unit.hasSuffix("s") ? String(unit.dropLast()) : unit
+            guard let units, let definition = Units.find(unit) ?? Units.find(singular),
+                  definition.system != units else { return scaled }
+            let target: String
+            switch definition.dimension {
+            case .weight: target = units == .metric ? "gram" : "ounce"
+            case .volume: target = units == .metric ? "milliliter" : "cup"
+            case .count, .taste: return scaled
+            }
+            var ratio = registry.findFactor(from: definition.name, to: target, ingredientName: ingredientName)
+            if ratio == nil, definition.dimension == .volume, target == "milliliter" {
+                let intoCups = definition.name == "gallon" ? 16.0 : definition.name == "quart" ? 4.0 : nil
+                if let intoCups, let cupFactor = registry.findFactor(from: "cup", to: target, ingredientName: ingredientName) {
+                    ratio = intoCups * cupFactor
+                }
+            }
+            guard let ratio, let converted = try? scaled.converted(factor: ratio, toUnit: target) else { return scaled }
+            return converted
+        }
+
+        var fields = RecipeFields(self)
+        if factor != 1, let servings {
+            fields.servings = try? Servings(
+                amount: servings.amount * factor, description: servings.description,
+                amountMax: servings.amountMax.map { $0 * factor }
+            )
+        }
+        let names = Dictionary(ingredients.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        fields.ingredients = ingredients.map { item in
+            guard item.isMeasured, let quantity = item.quantity else { return item }
+            return Ingredient(
+                id: item.id, type: item.type, name: item.name,
+                quantity: displayQuantity(quantity, ingredientName: item.name),
+                preparation: item.preparation, notes: item.notes, description: item.description,
+                linkedRecipeId: item.linkedRecipeId, linkSource: item.linkSource
+            )
+        }
+        fields.instructions = instructions.map { step in
+            Instruction(
+                id: step.id, stepNumber: step.stepNumber, text: step.text,
+                ingredientRefs: step.ingredientRefs.map { ref in
+                    IngredientRef(
+                        ingredientId: ref.ingredientId,
+                        quantity: ref.quantity.map { displayQuantity($0, ingredientName: names[ref.ingredientId]) }
+                    )
+                },
+                temperature: step.temperature, subInstructions: step.subInstructions,
+                simplifiedSteps: step.simplifiedSteps, notes: step.notes
+            )
+        }
         return fields.recipe
     }
 
@@ -139,31 +201,50 @@ enum RecipeIngredientText {
     }
 }
 
+extension View {
+    func cookingSheetSize(width: CGFloat, height: CGFloat) -> some View {
+        #if os(macOS)
+        frame(minWidth: width, minHeight: height)
+        #else
+        self
+        #endif
+    }
+}
+
 // MARK: - Day-only ISO dates (`cooking_events.event_date`)
 
 enum CookingDay {
+    private static var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }
+
     static func iso(_ date: Date) -> String {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", c.year ?? 1970, c.month ?? 1, c.day ?? 1)
     }
 
     static func date(_ iso: String) -> Date? {
-        let parts = iso.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return Calendar.current.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        let day = String(iso.prefix(10))
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let date = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])),
+              self.iso(date) == day else { return nil }
+        return date
     }
 
     static var todayISO: String { iso(Date()) }
 
     static func addingDays(_ days: Int, to iso: String) -> String {
-        guard let d = date(iso), let next = Calendar.current.date(byAdding: .day, value: days, to: d) else { return iso }
+        guard let d = date(iso), let next = calendar.date(byAdding: .day, value: days, to: d) else { return iso }
         return self.iso(next)
     }
 
     /// "Today", "Tomorrow", "Yesterday", else e.g. "Sat, Dec 14".
     static func display(_ iso: String) -> String {
         guard let d = date(iso) else { return iso }
-        let cal = Calendar.current
+        let cal = calendar
         if cal.isDateInToday(d) { return "Today" }
         if cal.isDateInTomorrow(d) { return "Tomorrow" }
         if cal.isDateInYesterday(d) { return "Yesterday" }
@@ -266,9 +347,9 @@ struct PickableRecipe: Identifiable, Hashable, Sendable {
 
 @MainActor
 enum RecipeLibraryIndex {
-    static func all(_ model: AppModel, limit: Int = 5000) -> [PickableRecipe] {
+    static func all(_ model: AppModel) -> [PickableRecipe] {
         guard let repo = model.repository else { return [] }
-        let cards = (try? repo.listAllRecipeCards(ownerId: model.currentOwnerId, limit: limit)) ?? []
+        let cards = (try? repo.listAllRecipeCards(ownerId: model.currentOwnerId, limit: Int.max)) ?? []
         return cards
             .map { PickableRecipe(id: $0.id, title: $0.title, collectionTitle: $0.collectionTitle, hasContent: $0.hasContent) }
             .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -286,4 +367,12 @@ enum RecipeLibraryIndex {
 extension AppModel {
     /// Signed in with a real (non-offline) Supabase session.
     var isOnlineAccount: Bool { !(session?.accessToken.isEmpty ?? true) }
+
+    /// Local saves already enqueue durable outbox entries. Start a sync
+    /// promptly when signed in; a failed push remains queued for retry.
+    func syncCookingChanges() {
+        refreshOutboxCount()
+        guard isOnlineAccount else { return }
+        Task { await syncNow() }
+    }
 }

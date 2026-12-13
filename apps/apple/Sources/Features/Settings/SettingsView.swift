@@ -6,10 +6,9 @@ import SwiftUI
 /// and the danger zone.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @State private var showInviteHousehold = false
+    @State private var showHousehold = false
 
     enum SettingsRoute: Hashable {
-        case household
         case llm
         case conversions
         case usage
@@ -25,7 +24,7 @@ struct SettingsView: View {
                 if let email = model.session?.email {
                     LabeledContent("Email", value: email)
                 }
-                NavigationLink(value: SettingsRoute.household) {
+                Button { showHousehold = true } label: {
                     LabeledContent("Household") {
                         Text(model.session?.householdId == nil ? "Not in a household" : "Member")
                     }
@@ -45,7 +44,7 @@ struct SettingsView: View {
             }
 
             Section {
-                NavigationLink(value: SettingsRoute.household) {
+                Button { showHousehold = true } label: {
                     Label("Household Sharing", systemImage: "person.2")
                 }
                 NavigationLink(value: SettingsRoute.llm) {
@@ -115,7 +114,6 @@ struct SettingsView: View {
         .navigationTitle("Settings")
         .navigationDestination(for: SettingsRoute.self) { route in
             switch route {
-            case .household: HouseholdView()
             case .llm: LlmSettingsView()
             case .conversions: ConversionsSettingsView()
             case .usage: CostAndDataUsageView()
@@ -124,13 +122,15 @@ struct SettingsView: View {
             case .dangerZone: DangerZoneView()
             }
         }
-        .navigationDestination(isPresented: $showInviteHousehold) {
+        .navigationDestination(isPresented: $showHousehold) {
             HouseholdView()
         }
         // Auto-open the household screen when an invite deep link arrives; the
         // household screen consumes (clears) the token once it has prefilled it.
+        #if os(iOS)
         .onChange(of: model.pendingHouseholdInviteToken, initial: true) { _, token in
-            if token != nil { showInviteHousehold = true }
+            if token != nil { showHousehold = true }
         }
+        #endif
     }
 }

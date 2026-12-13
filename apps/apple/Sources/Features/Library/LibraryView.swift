@@ -49,6 +49,8 @@ struct LibraryView: View {
 
     private var filtered: [CollectionSummary] {
         let matches = model.collectionSummaries.filter { item in
+            guard item.ownerId == model.currentOwnerId || (item.sharedWithHouseholdId != nil
+                && item.sharedWithHouseholdId == model.session?.householdId) else { return false }
             if let type = selectedSourceType, item.typedSourceType != type { return false }
             if filterText.isEmpty { return true }
             return item.title.localizedCaseInsensitiveContains(filterText)
@@ -203,7 +205,6 @@ private struct QuickAccessStrip: View {
 // MARK: - Collection card
 
 private struct CollectionCardView: View {
-    @Environment(AppModel.self) private var model
     let summary: CollectionSummary
 
     var body: some View {
@@ -214,9 +215,7 @@ private struct CollectionCardView: View {
                     .aspectRatio(4 / 3, contentMode: .fit)
                     .overlay {
                         if let cover = summary.coverImagePath, !cover.isEmpty {
-                            AsyncImage(url: model.supabaseClient.config.coverImageURL(path: cover, width: 400)) { image in
-                                image.resizable().scaledToFill()
-                            } placeholder: {
+                            RemoteCoverImage(path: cover, width: 400) {
                                 Image(systemName: "book.closed.fill")
                                     .font(.largeTitle)
                                     .foregroundStyle(.orange.opacity(0.6))
@@ -301,21 +300,34 @@ struct NewCollectionSheet: View {
 
     @State private var stagedCover: PreparedCover?
     @State private var removeCover = false
+    @State private var isPreparingCover = false
     @State private var catalogCoverPath: String?
 
     @State private var catalogQuery = ""
     @State private var catalogResults: [GlobalCookbookSummary] = []
     @State private var isSearchingCatalog = false
+    @State private var catalogTask: Task<Void, Never>?
+    @State private var hasMoreCatalogResults = false
     @State private var catalogMessage: String?
     @State private var selectedCatalogBook: GlobalCookbookSummary?
     @State private var tocEntries: [GlobalTocEntry] = []
+    @State private var loadedTocId: String?
+    @State private var tocError: String?
+    @State private var tocAttempt = 0
     @State private var seedToc = true
 
     @State private var isSaving = false
     @State private var errorMessage: String?
 
-    private var isOnline: Bool { !(model.session?.accessToken.isEmpty ?? true) }
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isLoadingToc: Bool {
+        sourceType == .publishedBook && seedToc && tocError == nil
+            && selectedCatalogBook.map { $0.id != loadedTocId } == true
+    }
+    private var canCreate: Bool {
+        !trimmedTitle.isEmpty && !isSaving && !isPreparingCover && !isLoadingToc
+            && !(sourceType == .publishedBook && seedToc && tocError != nil)
+    }
 
     var body: some View {
         NavigationStack {
@@ -328,7 +340,7 @@ struct NewCollectionSheet: View {
                     }
                 }
 
-                if sourceType == .publishedBook && isOnline {
+                if sourceType == .publishedBook {
                     catalogSection
                 }
 
@@ -342,7 +354,7 @@ struct NewCollectionSheet: View {
                                 #if os(iOS)
                                 .keyboardType(.numbersAndPunctuation)
                                 #endif
-                            if isOnline, SupabaseClient.normalizeIsbn(isbn) != nil {
+                            if SupabaseClient.normalizeIsbn(isbn) != nil {
                                 Button("Look Up") { lookUpIsbn() }
                                     .buttonStyle(.borderless)
                                     .disabled(isSearchingCatalog)
@@ -368,20 +380,27 @@ struct NewCollectionSheet: View {
 
                 Section("Cover") {
                     CoverImagePickerRow(
-                        existingPath: catalogCoverPath,
+                        existingPath: sourceType == .publishedBook ? catalogCoverPath : nil,
                         staged: $stagedCover,
-                        removeExisting: $removeCover
+                        removeExisting: $removeCover,
+                        isLoading: $isPreparingCover
                     )
                 }
 
-                if sourceType == .publishedBook, !tocEntries.isEmpty {
-                    Section {
-                        Toggle(
-                            "Seed \(tocEntries.count) placeholder \(tocEntries.count == 1 ? "recipe" : "recipes") from the table of contents",
-                            isOn: $seedToc
-                        )
-                    } footer: {
-                        Text("Placeholders appear as TOC entries you can fill in later by importing or typing the recipe.")
+                if sourceType == .publishedBook, selectedCatalogBook != nil {
+                    Section("Table of Contents") {
+                        Toggle("Seed placeholder recipes", isOn: $seedToc)
+                        if isLoadingToc {
+                            ProgressView("Loading table of contents")
+                        } else if let tocError, seedToc {
+                            Text(tocError).font(.footnote).foregroundStyle(.red)
+                            Button("Retry") {
+                                self.tocError = nil
+                                tocAttempt += 1
+                            }
+                        } else if seedToc {
+                            Text("\(tocEntries.count) entries").foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -392,22 +411,39 @@ struct NewCollectionSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(isSaving)
             .navigationTitle("New Collection")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSaving {
                         ProgressView()
                     } else {
                         Button("Create") { createCollection() }
-                            .disabled(trimmedTitle.isEmpty)
+                            .disabled(!canCreate)
                     }
                 }
             }
         }
+        .interactiveDismissDisabled(isSaving)
+        .onDisappear { catalogTask?.cancel() }
+        .onChange(of: catalogQuery) { _, _ in clearCatalogResults() }
+        .onChange(of: sourceType) { _, _ in clearCatalogResults() }
+        .onChange(of: isbn) { _, newValue in
+            if let book = selectedCatalogBook, SupabaseClient.normalizeIsbn(newValue) != book.isbn {
+                selectedCatalogBook = nil
+                catalogCoverPath = nil
+                tocEntries = []
+                loadedTocId = nil
+                tocError = nil
+            }
+        }
+        .task(id: [selectedCatalogBook?.id ?? "", String(tocAttempt)]) { await loadToc() }
+        #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
+        #endif
     }
 
     private var catalogSection: some View {
@@ -446,6 +482,11 @@ struct NewCollectionSheet: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isSearchingCatalog)
+            }
+            if hasMoreCatalogResults {
+                Button("More Catalog Matches") { searchCatalog(append: true) }
+                    .disabled(isSearchingCatalog)
             }
         } header: {
             Text("Find in Cookbook Catalog")
@@ -454,73 +495,102 @@ struct NewCollectionSheet: View {
         }
     }
 
-    private func searchCatalog() {
+    private func clearCatalogResults() {
+        catalogTask?.cancel()
+        isSearchingCatalog = false
+        catalogResults = []
+        catalogMessage = nil
+        hasMoreCatalogResults = false
+    }
+
+    private func searchCatalog(append: Bool = false) {
         let query = catalogQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty, !isSearchingCatalog else { return }
+        let offset = append ? catalogResults.count : 0
         isSearchingCatalog = true
         catalogMessage = nil
-        Task {
-            defer { isSearchingCatalog = false }
+        catalogTask = Task {
+            defer { if !Task.isCancelled { isSearchingCatalog = false } }
             do {
-                catalogResults = try await model.supabaseClient.lookupGlobalCookbooks(query: query)
-                if catalogResults.isEmpty { catalogMessage = "No catalog matches. You can still fill in the details yourself." }
+                let page = try await model.supabaseClient.lookupGlobalCookbooks(query: query, offset: offset)
+                guard !Task.isCancelled else { return }
+                catalogResults = append ? catalogResults + page : page
+                hasMoreCatalogResults = page.count == 50
+                if catalogResults.isEmpty { catalogMessage = "No catalog matches." }
             } catch {
-                catalogMessage = error.localizedDescription
+                if !Task.isCancelled { catalogMessage = error.localizedDescription }
             }
         }
     }
 
     private func lookUpIsbn() {
-        isSearchingCatalog = true
-        catalogMessage = nil
         let raw = isbn
-        Task {
-            defer { isSearchingCatalog = false }
+        guard !isSearchingCatalog else { return }
+        clearCatalogResults()
+        isSearchingCatalog = true
+        catalogTask = Task {
+            defer { if !Task.isCancelled { isSearchingCatalog = false } }
             do {
-                if let book = try await model.supabaseClient.findGlobalCookbook(isbn: raw) {
+                let book = try await model.supabaseClient.findGlobalCookbook(isbn: raw)
+                guard !Task.isCancelled, isbn == raw else { return }
+                if let book {
                     catalogResults = [book]
                     apply(book)
                 } else {
                     catalogMessage = "That ISBN isn't in the catalog yet."
                 }
             } catch {
-                catalogMessage = error.localizedDescription
+                if !Task.isCancelled { catalogMessage = error.localizedDescription }
             }
         }
     }
 
     private func apply(_ book: GlobalCookbookSummary) {
-        selectedCatalogBook = book
+        if selectedCatalogBook?.id != book.id {
+            tocEntries = []
+            tocError = nil
+            loadedTocId = nil
+            selectedCatalogBook = book
+        }
         title = book.title
         author = book.author ?? ""
-        isbn = book.isbn ?? isbn
+        isbn = book.isbn ?? ""
         publisher = book.publisher ?? ""
         publicationYear = book.publicationYear.map(String.init) ?? ""
-        if stagedCover == nil, let cover = book.coverImagePath, !cover.isEmpty {
-            catalogCoverPath = cover
-            removeCover = false
-        }
-        tocEntries = []
-        Task {
-            let entries = (try? await model.supabaseClient.listGlobalTocEntries(cookbookId: book.id)) ?? []
-            if selectedCatalogBook?.id == book.id { tocEntries = entries }
+        catalogCoverPath = book.coverImagePath
+        if stagedCover == nil { removeCover = false }
+    }
+
+    private func loadToc() async {
+        guard let book = selectedCatalogBook else { return }
+        do {
+            let entries = try await model.supabaseClient.listGlobalTocEntries(cookbookId: book.id)
+            guard !Task.isCancelled, selectedCatalogBook?.id == book.id else { return }
+            tocEntries = entries
+            loadedTocId = book.id
+            tocError = nil
+        } catch {
+            if !Task.isCancelled, selectedCatalogBook?.id == book.id { tocError = error.localizedDescription }
         }
     }
 
     private func createCollection() {
-        guard let repo = model.repository, !trimmedTitle.isEmpty else { return }
+        guard let repo = model.repository, canCreate else { return }
+        let owner = model.currentOwnerId
+        let entries = sourceType == .publishedBook && seedToc ? tocEntries : []
         isSaving = true
         errorMessage = nil
         Task {
             defer { isSaving = false }
             do {
-                let owner = model.currentOwnerId
                 let cover = try await model.resolveCoverPath(
+                    ownerId: owner,
                     entityId: collectionId,
-                    existing: catalogCoverPath,
+                    existing: sourceType == .publishedBook ? catalogCoverPath : nil,
                     staged: stagedCover,
                     removeExisting: removeCover
                 )
+                guard model.repository === repo, model.currentOwnerId == owner else { return }
                 let col: RecipeCollection
                 switch sourceType {
                 case .publishedBook:
@@ -540,13 +610,9 @@ struct NewCollectionSheet: View {
                 case .website:
                     col = .web(id: collectionId, ownerId: owner, title: trimmedTitle, sourceUrl: sourceUrl.nilIfEmpty, coverImagePath: cover)
                 }
-                try repo.saveCollection(col, ownerId: owner)
-                if sourceType == .publishedBook, seedToc, !tocEntries.isEmpty {
-                    try repo.seedPlaceholderRecipes(
-                        collectionId: col.id,
-                        entries: tocEntries.map { ($0.title, $0.pageNumber) }
-                    )
-                }
+                try repo.createCollectionWithToc(
+                    col, ownerId: owner, entries: entries.map { ($0.title, $0.pageNumber) }
+                )
                 model.refreshOutboxCount()
                 dismiss()
             } catch {
@@ -563,6 +629,7 @@ struct AllRecipesView: View {
     let starredOnly: Bool
     @State private var cards: [RecipeCard] = []
     @State private var filterText = ""
+    @State private var loadError: String?
 
     private var visible: [RecipeCard] {
         filterText.isEmpty ? cards : cards.filter { $0.title.localizedCaseInsensitiveContains(filterText) }
@@ -577,28 +644,33 @@ struct AllRecipesView: View {
             }
         }
         .overlay {
-            if cards.isEmpty {
+            if let loadError {
+                ContentUnavailableView("Couldn't Load Recipes", systemImage: "exclamationmark.triangle", description: Text(loadError))
+            } else if cards.isEmpty {
                 ContentUnavailableView(
                     starredOnly ? "No Favorites Yet" : "No Recipes Yet",
                     systemImage: starredOnly ? "heart" : "fork.knife",
                     description: Text(starredOnly ? "Tap the heart on any recipe to save it here." : "Recipes you add or import appear here.")
                 )
+            } else if visible.isEmpty {
+                ContentUnavailableView.search(text: filterText)
             }
         }
         .navigationTitle(starredOnly ? "Favorites" : "All Recipes")
         .searchable(text: $filterText, prompt: "Filter recipes")
-        .task { load() }
-    }
-
-    private func load() {
-        guard let repo = model.repository else { return }
-        cards = (try? repo.listAllRecipeCards(ownerId: model.currentOwnerId, starredOnly: starredOnly, limit: 500)) ?? []
+        .onLibraryChanges(model, onError: { loadError = $0 }) { repo in
+            let visibleCollections = try repo.visibleCollectionIDs(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
+            cards = try repo.listAllRecipeCards(ownerId: model.currentOwnerId, starredOnly: starredOnly, limit: -1)
+                .filter { visibleCollections.contains($0.collectionId) }
+            loadError = nil
+        }
     }
 }
 
 struct RecentlyViewedView: View {
     @Environment(AppModel.self) private var model
     @State private var cards: [RecipeCard] = []
+    @State private var loadError: String?
 
     var body: some View {
         List(cards) { card in
@@ -609,13 +681,16 @@ struct RecentlyViewedView: View {
             }
         }
         .overlay {
-            if cards.isEmpty {
+            if let loadError {
+                ContentUnavailableView("Couldn't Load History", systemImage: "exclamationmark.triangle", description: Text(loadError))
+            } else if cards.isEmpty {
                 ContentUnavailableView("Nothing Viewed Yet", systemImage: "clock", description: Text("Recipes you open show up here."))
             }
         }
         .navigationTitle("Recently Viewed")
-        .task {
-            cards = (try? model.repository?.listRecentlyViewed(ownerId: model.currentOwnerId)) ?? []
+        .onLibraryChanges(model, onError: { loadError = $0 }) { repo in
+            cards = try repo.listVisibleRecentlyViewed(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
+            loadError = nil
         }
     }
 }
@@ -663,5 +738,31 @@ extension String {
     var nilIfEmpty: String? {
         let t = trimmingCharacters(in: .whitespacesAndNewlines)
         return t.isEmpty ? nil : t
+    }
+}
+
+private struct LibraryObservationKey: Hashable {
+    let repository: ObjectIdentifier?
+    let householdId: String?
+}
+
+extension View {
+    @MainActor
+    func onLibraryChanges(
+        _ model: AppModel,
+        onError: @escaping @MainActor (String) -> Void,
+        perform: @escaping @MainActor (LibraryRepository) throws -> Void
+    ) -> some View {
+        task(id: LibraryObservationKey(repository: model.repository.map(ObjectIdentifier.init), householdId: model.session?.householdId)) {
+            guard let repo = model.repository else { return }
+            do {
+                for try await _ in repo.observeLibraryChanges() {
+                    guard !Task.isCancelled else { return }
+                    do { try perform(repo) } catch { onError(error.localizedDescription) }
+                }
+            } catch {
+                if !Task.isCancelled { onError(error.localizedDescription) }
+            }
+        }
     }
 }
