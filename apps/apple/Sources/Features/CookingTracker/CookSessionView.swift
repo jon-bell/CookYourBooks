@@ -2,9 +2,6 @@ import CookYourBooksData
 import CookYourBooksDomain
 import CookYourBooksSync
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// Multi-recipe workspace for everything planned on one day
 /// (`CookSessionPage.tsx` parity): switch between recipes, one shared set of
@@ -24,7 +21,7 @@ struct CookSessionView: View {
     @State private var recipes: [Recipe] = []
     @State private var tab: Tab = .combined
     @State private var timers = CookTimerStore()
-    @State private var ingredientChecks: Set<String> = []
+    @State private var ingredientChecks: [String: Set<String>] = [:]
     @State private var combinedChecks: Set<String> = []
     @State private var stepChecks: Set<String> = []
     @State private var cookModeRecipe: Recipe?
@@ -40,9 +37,11 @@ struct CookSessionView: View {
             VStack(spacing: 12) {
                 if recipes.isEmpty {
                     ContentUnavailableView(
-                        "Nothing planned",
+                        events.isEmpty ? "Nothing planned" : "No recipes available",
                         systemImage: "calendar",
-                        description: Text("Plan recipes for \(CookingDay.display(dateISO)) to cook them together here.")
+                        description: Text(events.isEmpty
+                            ? "Plan recipes for \(CookingDay.display(dateISO)) to cook them together here."
+                            : "Recipes may still be downloading or may have been removed.")
                     )
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -66,8 +65,8 @@ struct CookSessionView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    CookTimersBar(store: timers)
                 }
+                CookTimersBar(store: timers)
             }
             .padding()
             .navigationTitle("Cook Session · \(CookingDay.display(dateISO))")
@@ -115,14 +114,15 @@ struct CookSessionView: View {
                 Text(errorMessage ?? "")
             }
             .task { load() }
-            .onAppear { setIdleTimerDisabled(true) }
-            .onDisappear { setIdleTimerDisabled(false) }
+            .onChange(of: model.lastSyncReport) { _, _ in load() }
         }
-        .frame(minWidth: 640, minHeight: 600)
+        .cookingSheetSize(width: 640, height: 600)
+        .modifier(CookIdleTimerModifier())
+        .onDisappear { timers.stop() }
     }
 
     private var ownedPlannedEvents: [CookingEvent] {
-        events.filter { $0.status == .planned && $0.sharedWithHouseholdId == nil }
+        events.filter { $0.status == .planned && $0.ownerId == model.currentOwnerId && $0.sharedWithHouseholdId == nil }
     }
 
     private func tabChip(_ title: String, _ value: Tab) -> some View {
@@ -194,7 +194,14 @@ struct CookSessionView: View {
             }
 
             Text("Ingredients").font(.headline)
-            CookIngredientChecklist(ingredients: recipe.ingredients, checked: $ingredientChecks, textScale: textScale)
+            CookIngredientChecklist(
+                ingredients: recipe.ingredients,
+                checked: Binding(
+                    get: { ingredientChecks[recipe.id, default: []] },
+                    set: { ingredientChecks[recipe.id] = $0 }
+                ),
+                textScale: textScale
+            )
 
             Text("Steps").font(.headline)
             ForEach(recipe.instructions) { step in
@@ -204,11 +211,12 @@ struct CookSessionView: View {
     }
 
     private func stepRow(_ step: Instruction, recipe: Recipe) -> some View {
-        let done = stepChecks.contains(step.id)
+        let key = "\(recipe.id)|\(step.id)"
+        let done = stepChecks.contains(key)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Button {
-                    if done { stepChecks.remove(step.id) } else { stepChecks.insert(step.id) }
+                    if done { stepChecks.remove(key) } else { stepChecks.insert(key) }
                 } label: {
                     Image(systemName: done ? "checkmark.square.fill" : "square")
                         .foregroundStyle(done ? .orange : .secondary)
@@ -251,7 +259,8 @@ struct CookSessionView: View {
             .filter { $0.eventDate == dateISO }
         var seen: Set<String> = []
         recipes = events.compactMap(\.recipeId).filter { seen.insert($0).inserted }.compactMap {
-            try? repo.fetchRecipe(id: $0)?.recipe
+            guard let detail = try? repo.fetchRecipeDetail(id: $0), detail.isBodyLoaded else { return nil }
+            return detail.recipe
         }
         if case .recipe(let id) = tab, !recipes.contains(where: { $0.id == id }) {
             tab = .combined
@@ -260,22 +269,40 @@ struct CookSessionView: View {
 
     private func markAllCooked() {
         guard let repo = model.repository else { return }
-        for event in ownedPlannedEvents {
-            let snapshot = recipes.first { $0.id == event.recipeId }.map(RecipeSnapshot.of)
-                ?? RecipeSnapshot(title: event.occasionNote ?? "Meal", ingredients: [], instructions: [])
-            do {
-                try repo.saveCookingEvent(event.markedCooked(snapshot: snapshot), ownerId: model.currentOwnerId)
-            } catch {
-                errorMessage = error.localizedDescription
+        let selectedIds = Set(ownedPlannedEvents.map(\.id))
+        let ownerId = model.currentOwnerId
+        var failures: [String] = []
+        do {
+            let latest = try repo.listCookingEvents(ownerId: ownerId, status: .planned)
+            for event in latest where selectedIds.contains(event.id) && event.ownerId == ownerId
+                && event.eventDate == dateISO && event.sharedWithHouseholdId == nil {
+                do {
+                    let snapshot: RecipeSnapshot
+                    if let recipeId = event.recipeId {
+                        guard let detail = try repo.fetchRecipeDetail(id: recipeId), detail.isBodyLoaded else {
+                            failures.append("A planned recipe is unavailable or still downloading.")
+                            continue
+                        }
+                        snapshot = .of(detail.recipe)
+                    } else {
+                        snapshot = event.recipeSnapshot ?? RecipeSnapshot(
+                            title: event.occasionNote ?? "Meal", ingredients: [], instructions: []
+                        )
+                    }
+                    try repo.saveCookingEvent(event.markedCooked(snapshot: snapshot), ownerId: ownerId)
+                } catch {
+                    failures.append(error.localizedDescription)
+                }
             }
+        } catch {
+            failures.append(error.localizedDescription)
         }
-        model.refreshOutboxCount()
-        dismiss()
-    }
-
-    private func setIdleTimerDisabled(_ disabled: Bool) {
-        #if os(iOS)
-        UIApplication.shared.isIdleTimerDisabled = disabled
-        #endif
+        model.syncCookingChanges()
+        load()
+        if failures.isEmpty {
+            dismiss()
+        } else {
+            errorMessage = failures.joined(separator: "\n")
+        }
     }
 }

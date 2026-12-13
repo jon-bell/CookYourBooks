@@ -14,7 +14,7 @@ struct RecipeLinkPickerSheet: View {
     var preselectedIds: Set<String> = []
     var allowsMultipleSelection = false
     var onPick: ((PickableRecipe) -> Void)?
-    var onPickMany: (([PickableRecipe]) -> Void)?
+    var onPickMany: ((Set<String>) -> Void)?
 
     @State private var query = ""
     @State private var all: [PickableRecipe] = []
@@ -33,12 +33,13 @@ struct RecipeLinkPickerSheet: View {
     init(
         title: String,
         preselectedIds: Set<String>,
-        onPickMany: @escaping ([PickableRecipe]) -> Void
+        onPickMany: @escaping (Set<String>) -> Void
     ) {
         self.title = title
         self.preselectedIds = preselectedIds
         self.allowsMultipleSelection = true
         self.onPickMany = onPickMany
+        _selection = State(initialValue: preselectedIds)
     }
 
     private var results: [PickableRecipe] {
@@ -94,8 +95,7 @@ struct RecipeLinkPickerSheet: View {
                 if allowsMultipleSelection {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done (\(selection.count))") {
-                            let byId = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                            onPickMany?(selection.compactMap { byId[$0] })
+                            onPickMany?(selection)
                             dismiss()
                         }
                     }
@@ -103,9 +103,8 @@ struct RecipeLinkPickerSheet: View {
             }
             .task {
                 all = RecipeLibraryIndex.all(model)
-                selection = preselectedIds
             }
         }
-        .frame(minWidth: 420, minHeight: 520)
+        .cookingSheetSize(width: 420, height: 520)
     }
 }

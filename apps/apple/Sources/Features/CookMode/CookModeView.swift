@@ -27,7 +27,10 @@ struct CookTimer: Identifiable, Hashable, Sendable {
 
     func remaining(at now: Date) -> Int {
         if finished { return 0 }
-        if let endDate { return max(0, Int(endDate.timeIntervalSince(now).rounded(.up))) }
+        if let endDate {
+            let seconds = endDate.timeIntervalSince(now).rounded(.up)
+            return Int(max(0, min(seconds, Double(CookingDurationParser.maximumSeconds))))
+        }
         return pausedRemaining
     }
 }
@@ -40,10 +43,8 @@ final class CookTimerStore {
     private(set) var timers: [CookTimer] = []
     private var ticker: Task<Void, Never>?
 
-    var hasActive: Bool { timers.contains { $0.isRunning || $0.finished } }
-
     func add(label: String, seconds: Int, start: Bool = true) {
-        guard seconds > 0 else { return }
+        guard (1...CookingDurationParser.maximumSeconds).contains(seconds) else { return }
         let t = CookTimer(
             id: UUID(),
             label: label,
@@ -57,14 +58,16 @@ final class CookTimerStore {
     }
 
     func toggle(_ id: UUID) {
+        let now = Date()
+        _ = tick(at: now)
         guard let i = timers.firstIndex(where: { $0.id == id }) else { return }
         var t = timers[i]
         if t.finished {
             t.finished = false
             t.pausedRemaining = t.totalSeconds
             t.endDate = Date().addingTimeInterval(TimeInterval(t.totalSeconds))
-        } else if let end = t.endDate {
-            t.pausedRemaining = max(0, Int(end.timeIntervalSinceNow.rounded(.up)))
+        } else if t.isRunning {
+            t.pausedRemaining = t.remaining(at: now)
             t.endDate = nil
         } else {
             t.endDate = Date().addingTimeInterval(TimeInterval(t.pausedRemaining))
@@ -74,17 +77,20 @@ final class CookTimerStore {
     }
 
     func addMinute(_ id: UUID) {
+        _ = tick()
         guard let i = timers.firstIndex(where: { $0.id == id }) else { return }
         var t = timers[i]
+        let added = min(60, CookingDurationParser.maximumSeconds - t.totalSeconds)
+        guard added > 0 else { return }
         if t.finished {
             t.finished = false
-            t.endDate = Date().addingTimeInterval(60)
+            t.endDate = Date().addingTimeInterval(TimeInterval(added))
         } else if let end = t.endDate {
-            t.endDate = end.addingTimeInterval(60)
+            t.endDate = end.addingTimeInterval(TimeInterval(added))
         } else {
-            t.pausedRemaining += 60
+            t.pausedRemaining += added
         }
-        t.totalSeconds += 60
+        t.totalSeconds += added
         timers[i] = t
         ensureTicker()
     }
@@ -104,11 +110,21 @@ final class CookTimerStore {
         timers.removeAll(where: \.finished)
     }
 
+    func stop() {
+        ticker?.cancel()
+        ticker = nil
+        timers.removeAll()
+    }
+
     private func ensureTicker() {
         guard ticker == nil, timers.contains(where: \.isRunning) else { return }
         ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return
+                }
                 guard let self else { return }
                 if !self.tick() {
                     self.ticker = nil
@@ -118,9 +134,8 @@ final class CookTimerStore {
         }
     }
 
-    /// Marks expired timers finished (alerting once each). Returns whether any still run.
-    private func tick() -> Bool {
-        let now = Date()
+    /// Mark each expired timer once and sound one alert per tick.
+    private func tick(at now: Date = .now) -> Bool {
         var fired = false
         for i in timers.indices {
             if let end = timers[i].endDate, end <= now {
@@ -270,7 +285,7 @@ struct AddCookTimerSheet: View {
                 }
             }
         }
-        .frame(minWidth: 360, minHeight: 360)
+        .cookingSheetSize(width: 360, height: 360)
     }
 }
 
@@ -307,6 +322,7 @@ struct CookIngredientChecklist: View {
 struct CookModeView: View {
     @Environment(\.dismiss) private var dismiss
     let recipe: Recipe
+    var plannedEvent: CookingEvent?
     /// Externally owned timers (Cook Session shares one store across recipes).
     var timerStore: CookTimerStore?
     /// When false the "Done Cooking — Log Cook" finish is hidden (e.g. read-only previews).
@@ -344,7 +360,6 @@ struct CookModeView: View {
                         stepBody(step)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    CookTimersBar(store: timers)
                     navigationButtons
                 } else {
                     ContentUnavailableView("No Instructions", systemImage: "list.number")
@@ -354,6 +369,7 @@ struct CookModeView: View {
                             .tint(.orange)
                     }
                 }
+                CookTimersBar(store: timers)
             }
             .padding(24)
             .navigationTitle(recipe.title)
@@ -366,12 +382,12 @@ struct CookModeView: View {
                 AddCookTimerSheet { label, secs in timers.add(label: label, seconds: secs) }
             }
             .sheet(isPresented: $showingLogCook) {
-                LogOrPlanCookSheet(mode: .log, recipeId: recipe.id) { dismiss() }
+                LogOrPlanCookSheet(mode: .log, recipeId: recipe.id, existing: plannedEvent, cookedRecipe: recipe) { dismiss() }
             }
         }
-        .frame(minWidth: 560, minHeight: 520)
-        .onAppear { setIdleTimerDisabled(true) }
-        .onDisappear { setIdleTimerDisabled(false) }
+        .cookingSheetSize(width: 560, height: 520)
+        .modifier(CookIdleTimerModifier())
+        .onDisappear { if timerStore == nil { ownTimers.stop() } }
     }
 
     @ToolbarContentBuilder
@@ -498,7 +514,7 @@ struct CookModeView: View {
             if let temp = sub.temperature {
                 Text(temp.formatted).font(.caption.bold()).foregroundStyle(.red)
             }
-            if let dur = sub.durationSec, dur > 0 {
+            if let dur = sub.durationSec, (1...CookingDurationParser.maximumSeconds).contains(dur) {
                 Button {
                     timers.add(label: sub.text, seconds: dur)
                     CookTimerAlert.tick()
@@ -519,7 +535,8 @@ struct CookModeView: View {
         if !referenced.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("For this step").font(.caption.uppercaseSmallCaps()).foregroundStyle(.secondary)
-                ForEach(referenced, id: \.0.id) { ing, overrideQty in
+                ForEach(Array(referenced.enumerated()), id: \.offset) { _, pair in
+                    let (ing, overrideQty) = pair
                     let qty = overrideQty ?? ing.quantity
                     Button {
                         if ingredientChecks.contains(ing.id) { ingredientChecks.remove(ing.id) } else { ingredientChecks.insert(ing.id) }
@@ -607,15 +624,38 @@ struct CookModeView: View {
                 }
             }
         }
-        .frame(minWidth: 380, minHeight: 440)
+        .cookingSheetSize(width: 380, height: 440)
         #if os(iOS)
         .presentationDetents([.medium, .large])
         #endif
     }
 
-    private func setIdleTimerDisabled(_ disabled: Bool) {
+}
+
+@MainActor
+struct CookIdleTimerModifier: ViewModifier {
+    #if os(iOS)
+    @State private var id = UUID()
+    private static var activeViews: Set<UUID> = []
+    private static var previousValue = false
+    #endif
+
+    func body(content: Content) -> some View {
         #if os(iOS)
-        UIApplication.shared.isIdleTimerDisabled = disabled
+        content.onAppear {
+            if Self.activeViews.isEmpty {
+                Self.previousValue = UIApplication.shared.isIdleTimerDisabled
+            }
+            Self.activeViews.insert(id)
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            if Self.activeViews.remove(id) != nil, Self.activeViews.isEmpty {
+                UIApplication.shared.isIdleTimerDisabled = Self.previousValue
+            }
+        }
+        #else
+        content
         #endif
     }
 }
@@ -627,7 +667,7 @@ struct CookChipFlow<Item: Hashable, Content: View>: View {
 
     var body: some View {
         CookChipFlowLayout(spacing: 8) {
-            ForEach(items, id: \.self) { item in
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 content(item)
             }
         }

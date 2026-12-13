@@ -11,13 +11,25 @@ struct CookingTrackerView: View {
     @State private var planned: [CookingEvent] = []
     @State private var cooked: [CookingEvent] = []
     @State private var titles: [String: String] = [:]
-    @State private var newSheet: LogOrPlanCookSheet.Mode?
+    @State private var newSheet: NewTarget?
     @State private var editing: EditTarget?
     @State private var session: SessionTarget?
-    @State private var cookingRecipe: Recipe?
+    @State private var cookingTarget: CookingTarget?
     @State private var showPast = false
     @State private var flash: String?
     @State private var errorMessage: String?
+
+    private struct CookingTarget: Identifiable {
+        let recipe: Recipe
+        let plan: CookingEvent?
+        var id: String { plan?.id ?? recipe.id }
+    }
+
+    private struct NewTarget: Identifiable {
+        let id = UUID()
+        let mode: LogOrPlanCookSheet.Mode
+        var recipeId: String? = nil
+    }
 
     private struct EditTarget: Identifiable {
         let event: CookingEvent
@@ -43,8 +55,8 @@ struct CookingTrackerView: View {
     /// Upcoming plans grouped by day, soonest first; within a day by meal slot.
     private var upcomingByDay: [(date: String, events: [CookingEvent])] {
         let grouped = Dictionary(grouping: upcoming, by: \.eventDate)
-        return grouped.keys.sorted().map { day in
-            (day, grouped[day]!.sorted { slotRank($0.mealSlot) < slotRank($1.mealSlot) })
+        return grouped.sorted { $0.key < $1.key }.map { day, events in
+            (day, events.sorted { slotRank($0.mealSlot) < slotRank($1.mealSlot) })
         }
     }
 
@@ -58,13 +70,13 @@ struct CookingTrackerView: View {
             Section {
                 HStack(spacing: 10) {
                     Button {
-                        newSheet = .plan
+                        newSheet = NewTarget(mode: .plan)
                     } label: {
                         Label("Plan a Meal", systemImage: "calendar.badge.plus").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     Button {
-                        newSheet = .log
+                        newSheet = NewTarget(mode: .log)
                     } label: {
                         Label("Log a Cook", systemImage: "checkmark.seal").frame(maxWidth: .infinity)
                     }
@@ -147,15 +159,15 @@ struct CookingTrackerView: View {
                     Label("Shopping List", systemImage: "cart")
                 }
                 Menu {
-                    Button("Plan a Meal…") { newSheet = .plan }
-                    Button("Log a Cook…") { newSheet = .log }
+                    Button("Plan a Meal…") { newSheet = NewTarget(mode: .plan) }
+                    Button("Log a Cook…") { newSheet = NewTarget(mode: .log) }
                 } label: {
                     Label("Add", systemImage: "plus")
                 }
             }
         }
-        .sheet(item: $newSheet, onDismiss: load) { mode in
-            LogOrPlanCookSheet(mode: mode)
+        .sheet(item: $newSheet, onDismiss: load) { target in
+            LogOrPlanCookSheet(mode: target.mode, recipeId: target.recipeId)
         }
         .sheet(item: $editing, onDismiss: load) { target in
             LogOrPlanCookSheet(mode: target.mode, existing: target.event)
@@ -163,8 +175,8 @@ struct CookingTrackerView: View {
         .sheet(item: $session, onDismiss: load) { target in
             CookSessionView(dateISO: target.dateISO)
         }
-        .sheet(item: $cookingRecipe) { recipe in
-            CookModeView(recipe: recipe)
+        .sheet(item: $cookingTarget, onDismiss: load) { target in
+            CookModeView(recipe: target.recipe, plannedEvent: target.plan)
         }
         .alert("Couldn't update", isPresented: Binding(
             get: { errorMessage != nil },
@@ -175,6 +187,7 @@ struct CookingTrackerView: View {
             Text(errorMessage ?? "")
         }
         .task { load() }
+        .onChange(of: model.lastSyncReport) { _, _ in load() }
         .task(id: flash) {
             guard flash != nil else { return }
             try? await Task.sleep(for: .seconds(4))
@@ -193,47 +206,51 @@ struct CookingTrackerView: View {
         return event.recipeSnapshot?.title ?? event.occasionNote ?? "Meal"
     }
 
-    private func isOwned(_ event: CookingEvent) -> Bool { event.sharedWithHouseholdId == nil }
+    private func isOwned(_ event: CookingEvent) -> Bool {
+        event.ownerId == model.currentOwnerId && event.sharedWithHouseholdId == nil
+    }
 
     private func plannedRow(_ event: CookingEvent) -> some View {
-        Button {
-            editing = EditTarget(event: event, mode: .plan)
-        } label: {
-            HStack {
-                if let slot = event.mealSlot {
-                    Image(systemName: slot.symbol).foregroundStyle(.orange).frame(width: 22)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title(for: event)).font(.headline).foregroundStyle(.primary)
-                    HStack(spacing: 8) {
-                        if let slot = event.mealSlot {
-                            Text(slot.label).font(.caption).foregroundStyle(.orange)
-                        }
-                        if event.eventDate < todayISO {
-                            Text(CookingDay.display(event.eventDate)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let note = event.occasionNote, !note.isEmpty {
-                            Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        if !isOwned(event) {
-                            Label("Household", systemImage: "person.2").font(.caption).foregroundStyle(.secondary)
+        HStack {
+            Button {
+                editing = EditTarget(event: event, mode: .plan)
+            } label: {
+                HStack {
+                    if let slot = event.mealSlot {
+                        Image(systemName: slot.symbol).foregroundStyle(.orange).frame(width: 22)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title(for: event)).font(.headline).foregroundStyle(.primary)
+                        HStack(spacing: 8) {
+                            if let slot = event.mealSlot {
+                                Text(slot.label).font(.caption).foregroundStyle(.orange)
+                            }
+                            if event.eventDate < todayISO {
+                                Text(CookingDay.display(event.eventDate)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let note = event.occasionNote, !note.isEmpty {
+                                Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            if !isOwned(event) {
+                                Label("Household", systemImage: "person.2").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    Spacer()
                 }
-                Spacer()
-                if isOwned(event) {
-                    Button("Cooked") { editing = EditTarget(event: event, mode: .log) }
-                        .buttonStyle(.bordered)
-                        .font(.caption)
-                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            if isOwned(event) {
+                Button("Cooked") { editing = EditTarget(event: event, mode: .log) }
+                    .buttonStyle(.bordered)
+                    .font(.caption)
+            }
         }
-        .buttonStyle(.plain)
         .deleteDisabled(!isOwned(event))
         .contextMenu {
             if let rid = event.recipeId {
-                Button("Cook Now") { openCookMode(rid) }
+                Button("Cook Now") { openCookMode(rid, plan: isOwned(event) ? event : nil) }
                 Button("Add to Shopping List") { model.selectedShoppingRecipeIds.insert(rid) }
             }
             if isOwned(event) {
@@ -287,8 +304,7 @@ struct CookingTrackerView: View {
             if let rid = event.recipeId {
                 Button("Cook Again") { openCookMode(rid) }
                 Button("Plan Again…") {
-                    editing = nil
-                    newSheetForRecipe(rid)
+                    newSheet = NewTarget(mode: .plan, recipeId: rid)
                 }
             }
             if isOwned(event) {
@@ -304,10 +320,10 @@ struct CookingTrackerView: View {
         planned = ((try? repo.listCookingEvents(ownerId: model.currentOwnerId, status: .planned)) ?? [])
             .sorted { ($0.eventDate, slotRank($0.mealSlot)) < ($1.eventDate, slotRank($1.mealSlot)) }
         cooked = (try? repo.listCookingEvents(ownerId: model.currentOwnerId, status: .cooked)) ?? []
-        titles = Dictionary(
-            RecipeLibraryIndex.all(model).map { ($0.id, $0.title) },
-            uniquingKeysWith: { a, _ in a }
-        )
+        titles = Dictionary(uniqueKeysWithValues: Set((planned + cooked).compactMap(\.recipeId)).compactMap { id in
+            guard let record = try? repo.fetchRecipeRecord(id: id), !record.deleted else { return nil }
+            return (id, record.title)
+        })
     }
 
     private func slotRank(_ slot: MealSlot?) -> Int {
@@ -336,24 +352,31 @@ struct CookingTrackerView: View {
 
     private func delete(_ events: [CookingEvent]) {
         guard let repo = model.repository else { return }
+        let ownerId = model.currentOwnerId
+        var removedPhotos: [String] = []
         for event in events where isOwned(event) {
             do {
                 try repo.deleteCookingEvent(id: event.id)
+                removedPhotos += event.photoPaths
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
-        model.refreshOutboxCount()
+        model.syncCookingChanges()
         load()
+        if model.isOnlineAccount, !removedPhotos.isEmpty {
+            let client = model.supabaseClient
+            let paths = removedPhotos
+            Task { try? await client.deleteCookingPhotos(paths: paths, ownerId: ownerId) }
+        }
     }
 
-    private func openCookMode(_ recipeId: String) {
-        cookingRecipe = try? model.repository?.fetchRecipe(id: recipeId)?.recipe
-    }
-
-    private func newSheetForRecipe(_ recipeId: String) {
-        // Plan the same recipe again (today by default, editable in the sheet).
-        let draft = CookingEvent.plan(ownerId: model.currentOwnerId, recipeId: recipeId, eventDate: todayISO)
-        editing = EditTarget(event: draft, mode: .plan)
+    private func openCookMode(_ recipeId: String, plan: CookingEvent? = nil) {
+        guard let detail = try? model.repository?.fetchRecipeDetail(id: recipeId),
+              detail.isBodyLoaded else {
+            errorMessage = "This recipe is unavailable or still downloading."
+            return
+        }
+        cookingTarget = CookingTarget(recipe: detail.recipe, plan: plan)
     }
 }

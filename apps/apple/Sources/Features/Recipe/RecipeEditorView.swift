@@ -44,8 +44,8 @@ struct RecipeEditorView: View {
         self.onSaved = onSaved
         let base = existing ?? Recipe(title: "")
         _fields = State(initialValue: RecipeFields(base))
-        _servingsText = State(initialValue: base.servings.map { Quantity.formatNumber($0.amount) } ?? "")
-        _servingsMaxText = State(initialValue: base.servings?.amountMax.map { Quantity.formatNumber($0) } ?? "")
+        _servingsText = State(initialValue: base.servings.map { editorNumber($0.amount) } ?? "")
+        _servingsMaxText = State(initialValue: base.servings?.amountMax.map(editorNumber) ?? "")
         _servingsUnit = State(initialValue: base.servings?.description ?? "")
         _equipmentText = State(initialValue: (base.equipment ?? []).joined(separator: ", "))
         _pagesText = State(initialValue: (base.pageNumbers ?? []).map(String.init).joined(separator: ", "))
@@ -89,7 +89,7 @@ struct RecipeEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save() }
-                        .disabled(fields.title.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(fields.title.trimmedNonEmpty == nil)
                 }
                 #if os(iOS)
                 if mode == .structured {
@@ -139,7 +139,7 @@ struct RecipeEditorView: View {
                 Text(saveError ?? "")
             }
         }
-        .frame(minWidth: 540, minHeight: 640)
+        .cookingSheetSize(width: 540, height: 640)
     }
 
     // MARK: Sections
@@ -329,46 +329,87 @@ struct RecipeEditorView: View {
         instructionsText = fields.instructions.map(\.text).joined(separator: "\n")
     }
 
-    /// Rebuilds the structured lists from the text, reusing the existing item
-    /// for every line that is unchanged (so ids, refs, links survive).
     private func importFromText() {
-        var unusedIngredients = fields.ingredients
-        var newIngredients: [Ingredient] = []
-        for raw in ingredientsText.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            if let i = unusedIngredients.firstIndex(where: { RecipeIngredientText.line($0) == line }) {
-                newIngredients.append(unusedIngredients.remove(at: i))
-            } else if let parsed = IngredientParser.parseLine(line) {
-                newIngredients.append(parsed)
+        let previousIngredients = fields.ingredients
+        fields.ingredients = reconcileLines(
+            ingredientsText, existing: previousIngredients, text: RecipeIngredientText.line,
+            identity: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() },
+            preserveEdit: { previous, edited in
+                Ingredient(
+                    id: previous.id, type: edited.type, name: edited.name,
+                    quantity: edited.quantity, preparation: edited.preparation, notes: previous.notes,
+                    description: previous.description, linkedRecipeId: previous.linkedRecipeId,
+                    linkSource: previous.linkSource
+                )
+            },
+            parse: IngredientParser.parseLine
+        )
+        fields.instructions = reconcileLines(
+            instructionsText, existing: fields.instructions, text: { $0.text }
+        ) { Instruction(stepNumber: 1, text: $0) }
+        let removed = Set(previousIngredients.map(\.id)).subtracting(fields.ingredients.map(\.id))
+        if !removed.isEmpty {
+            fields.instructions = fields.instructions.map { step in
+                replacingRefs(in: step, with: step.ingredientRefs.filter { !removed.contains($0.ingredientId) })
             }
         }
-        let keptIds = Set(newIngredients.map(\.id))
+    }
 
-        var unusedSteps = fields.instructions
-        var newSteps: [Instruction] = []
-        for raw in instructionsText.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            if let i = unusedSteps.firstIndex(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == line }) {
-                newSteps.append(unusedSteps.remove(at: i))
+    /// Consume complete existing entries before parsing new lines. This keeps
+    /// multiline instructions intact when another line is edited or reordered.
+    private func reconcileLines<Item>(
+        _ input: String, existing: [Item], text: (Item) -> String,
+        identity: ((Item) -> String)? = nil, preserveEdit: ((Item, Item) -> Item)? = nil,
+        parse: (String) -> Item?
+    ) -> [Item] {
+        let exported = existing.map(text).joined(separator: "\n")
+        guard input != exported else { return existing }
+        func lines(_ value: String) -> [String] {
+            value.replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        let inputLines = lines(input)
+        var entries = existing.map { (lines: lines(text($0)), item: $0) }
+        entries.sort { $0.lines.count > $1.lines.count }
+        var output: [(item: Item, parsed: Bool)] = []
+        var index = 0
+        while index < inputLines.count {
+            let remaining = inputLines[index...]
+            if let match = entries.firstIndex(where: { remaining.starts(with: $0.lines) }) {
+                let entry = entries.remove(at: match)
+                output.append((entry.item, false))
+                index += entry.lines.count
             } else {
-                newSteps.append(Instruction(stepNumber: newSteps.count + 1, text: line))
+                if let line = inputLines[index].trimmedNonEmpty, let item = parse(line) {
+                    output.append((item, true))
+                }
+                index += 1
             }
         }
-        fields.ingredients = newIngredients
-        fields.instructions = newSteps.map { step in
-            Instruction(
-                id: step.id,
-                stepNumber: step.stepNumber,
-                text: step.text,
-                ingredientRefs: step.ingredientRefs.filter { keptIds.contains($0.ingredientId) },
-                temperature: step.temperature,
-                subInstructions: step.subInstructions,
-                simplifiedSteps: step.simplifiedSteps,
-                notes: step.notes
-            )
+        guard let identity, let preserveEdit else { return output.map(\.item) }
+        let remainingByName = Dictionary(grouping: entries.map(\.item), by: identity)
+        let parsedByName = Dictionary(grouping: output.filter(\.parsed).map(\.item), by: identity)
+        return output.map { entry in
+            let name = identity(entry.item)
+            guard entry.parsed, parsedByName[name]?.count == 1,
+                  let previous = remainingByName[name], previous.count == 1,
+                  let match = previous.first else { return entry.item }
+            return preserveEdit(match, entry.item)
         }
+    }
+
+    private func replacingRefs(in step: Instruction, with refs: [IngredientRef], number: Int? = nil) -> Instruction {
+        Instruction(
+            id: step.id,
+            stepNumber: number ?? step.stepNumber,
+            text: step.text,
+            ingredientRefs: refs,
+            temperature: step.temperature,
+            subInstructions: step.subInstructions,
+            simplifiedSteps: step.simplifiedSteps,
+            notes: step.notes
+        )
     }
 
     // MARK: Save
@@ -377,64 +418,118 @@ struct RecipeEditorView: View {
         guard let repo = model.repository else { return }
         if mode == .paste { importFromText() }
 
-        let amount = Double(servingsText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
-        let maxAmount = Double(servingsMaxText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
-        if let amount {
-            do {
-                fields.servings = try Servings(
-                    amount: amount,
-                    description: servingsUnit.trimmedNonEmpty,
-                    amountMax: maxAmount.flatMap { $0 > amount ? $0 : nil }
-                )
-            } catch {
-                saveError = error.localizedDescription
-                return
-            }
-        } else {
-            fields.servings = nil
-        }
-
-        let equipment = equipmentText.split(separator: ",").compactMap { String($0).trimmedNonEmpty }
-        fields.equipment = equipment.isEmpty ? nil : equipment
-        let pages = pagesText.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { Int($0) }
-        fields.pageNumbers = pages.isEmpty ? nil : pages
-        fields.title = fields.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        fields.sourceUrl = fields.sourceUrl?.trimmedNonEmpty
-        fields.timeEstimate = fields.timeEstimate?.trimmedNonEmpty
-        fields.description = fields.description?.trimmedNonEmpty
-        fields.notes = fields.notes?.trimmedNonEmpty
-
-        // Renumber steps and drop refs to ingredients that no longer exist.
-        let ingredientIds = Set(fields.ingredients.map(\.id))
-        fields.ingredients = fields.ingredients.filter { !$0.name.trimmingCharacters(in: .whitespaces).isEmpty }
-        fields.instructions = fields.instructions
-            .filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
-            .enumerated()
-            .map { idx, step in
-                Instruction(
-                    id: step.id,
-                    stepNumber: idx + 1,
-                    text: step.text,
-                    ingredientRefs: step.ingredientRefs.filter { ingredientIds.contains($0.ingredientId) },
-                    temperature: step.temperature,
-                    subInstructions: step.subInstructions,
-                    simplifiedSteps: step.simplifiedSteps,
-                    notes: step.notes
-                )
-            }
-
-        let recipe = fields.recipe
         do {
-            try repo.saveRecipe(recipe, collectionId: collectionId)
+            var draft = fields
+            let baseServings = existing?.servings
+            let originalAmount = baseServings.map { editorNumber($0.amount) } ?? ""
+            let originalMaximum = baseServings?.amountMax.map(editorNumber) ?? ""
+            if servingsText != originalAmount || servingsMaxText != originalMaximum || servingsUnit != (baseServings?.description ?? "") {
+                if servingsText.trimmedNonEmpty == nil && servingsMaxText.trimmedNonEmpty == nil {
+                    draft.servings = nil
+                } else {
+                    guard let amount = editorDouble(servingsText) else {
+                        throw EditorError("Enter a valid serving amount.")
+                    }
+                    let maximum = editorDouble(servingsMaxText)
+                    guard servingsMaxText.trimmedNonEmpty == nil || maximum != nil else {
+                        throw EditorError("Enter a valid maximum serving amount.")
+                    }
+                    draft.servings = try Servings(amount: amount, description: servingsUnit.trimmedNonEmpty, amountMax: maximum)
+                }
+            }
+
+            if equipmentText != (existing?.equipment ?? []).joined(separator: ", ") {
+                let equipment = equipmentText.split(separator: ",").compactMap { String($0).trimmedNonEmpty }
+                draft.equipment = equipment.isEmpty ? nil : equipment
+            }
+            if pagesText != (existing?.pageNumbers ?? []).map(String.init).joined(separator: ", ") {
+                let tokens = pagesText.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                let pages = tokens.compactMap { Int($0) }
+                guard pages.count == tokens.count else { throw EditorError("Enter page numbers as whole numbers.") }
+                draft.pageNumbers = pages.isEmpty ? nil : pages
+            }
+            guard let title = draft.title.trimmedNonEmpty else { throw EditorError("Enter a recipe title.") }
+            if draft.title != existing?.title { draft.title = title }
+
+            if draft.ingredients != existing?.ingredients || draft.instructions != existing?.instructions {
+                let removed = Set(existing?.ingredients.map(\.id) ?? []).subtracting(draft.ingredients.map(\.id))
+                draft.instructions = draft.instructions.enumerated().map { index, step in
+                    replacingRefs(in: step, with: step.ingredientRefs.filter { !removed.contains($0.ingredientId) }, number: index + 1)
+                }
+            }
+
+            var targetCollectionId = collectionId
+            var storedRecipe: Recipe?
+            if let existing {
+                guard let detail = try repo.fetchRecipeDetail(id: existing.id), detail.isBodyLoaded, !detail.isHouseholdShared else {
+                    throw EditorError("This recipe is no longer available to edit.")
+                }
+                targetCollectionId = detail.collectionId
+                storedRecipe = detail.recipe
+                draft = try merged(draft, original: RecipeFields(existing), current: RecipeFields(detail.recipe))
+            } else {
+                guard let collection = try repo.fetchCollectionRecord(id: collectionId), !collection.deleted,
+                      collection.ownerId == model.currentOwnerId, collection.sharedWithHouseholdId == nil
+                else { throw EditorError("Choose a collection you can edit.") }
+            }
+
+            // A concurrent edit may have added a reference to an ingredient
+            // deleted by this draft. Clean up only IDs removed by this save.
+            let removed = Set(storedRecipe?.ingredients.map(\.id) ?? []).subtracting(draft.ingredients.map(\.id))
+            if !removed.isEmpty {
+                draft.instructions = draft.instructions.map {
+                    replacingRefs(in: $0, with: $0.ingredientRefs.filter { !removed.contains($0.ingredientId) })
+                }
+            }
+            let recipe = draft.recipe
+            if recipe != storedRecipe {
+                try repo.saveRecipe(recipe, collectionId: targetCollectionId)
+                model.syncCookingChanges()
+            }
+            onSaved?(recipe)
+            dismiss()
         } catch {
-            // e.g. read-only household content, or the body is still downloading.
             saveError = error.localizedDescription
-            return
         }
-        model.refreshOutboxCount()
-        onSaved?(recipe)
-        dismiss()
     }
+
+    /// Keep concurrent updates to fields left untouched in this editor.
+    private func merged(_ draft: RecipeFields, original: RecipeFields, current: RecipeFields) throws -> RecipeFields {
+        var next = current
+        func merge<Value: Equatable>(_ field: WritableKeyPath<RecipeFields, Value>) throws {
+            let edited = draft[keyPath: field]
+            let before = original[keyPath: field]
+            let latest = current[keyPath: field]
+            guard edited != before else { return }
+            guard latest == before || latest == edited else {
+                throw EditorError("This recipe changed while you were editing it. Reopen the editor to see the latest version.")
+            }
+            next[keyPath: field] = edited
+        }
+        try merge(\.title)
+        try merge(\.servings)
+        try merge(\.ingredients)
+        try merge(\.instructions)
+        try merge(\.description)
+        try merge(\.timeEstimate)
+        try merge(\.equipment)
+        try merge(\.bookTitle)
+        try merge(\.pageNumbers)
+        try merge(\.sourceUrl)
+        try merge(\.notes)
+        return next
+    }
+}
+
+private func editorNumber(_ amount: Double) -> String {
+    let display = Quantity.formatNumber(amount)
+    return Double(display) == amount ? display : String(amount)
+}
+
+private func editorDouble(_ input: String) -> Double? {
+    guard let value = input.trimmedNonEmpty.flatMap({ Double($0.replacingOccurrences(of: ",", with: ".")) }),
+          value.isFinite else { return nil }
+    return value
 }
 
 private struct EditableIngredient: Identifiable {
@@ -501,7 +596,7 @@ private struct IngredientEditorSheet: View {
         var amount = "", whole = "", num = "", den = "", lo = "", hi = "", unit = ""
         switch ingredient.quantity {
         case .exact(let a, let u)?:
-            amount = Quantity.formatNumber(a)
+            amount = editorNumber(a)
             unit = u
         case .fractional(let w, let n, let d, let u)?:
             kind = .fraction
@@ -511,8 +606,8 @@ private struct IngredientEditorSheet: View {
             unit = u
         case .range(let mn, let mx, let u)?:
             kind = .range
-            lo = Quantity.formatNumber(mn)
-            hi = Quantity.formatNumber(mx)
+            lo = editorNumber(mn)
+            hi = editorNumber(mx)
             unit = u
         case nil:
             break
@@ -625,7 +720,7 @@ private struct IngredientEditorSheet: View {
                 Text(error ?? "")
             }
         }
-        .frame(minWidth: 440, minHeight: 520)
+        .cookingSheetSize(width: 440, height: 520)
     }
 
     private func numberField(_ title: String, _ text: Binding<String>) -> some View {
@@ -636,7 +731,7 @@ private struct IngredientEditorSheet: View {
     }
 
     private func num(_ s: String) -> Double? {
-        Double(s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
+        editorDouble(s)
     }
 
     private func commit() {
@@ -654,7 +749,11 @@ private struct IngredientEditorSheet: View {
                     guard let n = Int(numerator), let d = Int(denominator) else {
                         throw EditorError("Enter a numerator and denominator.")
                     }
-                    q = try .makeFractional(whole: Int(whole) ?? 0, numerator: n, denominator: d, unit: u)
+                    let wholeValue = whole.trimmedNonEmpty.flatMap(Int.init)
+                    guard whole.trimmedNonEmpty == nil || wholeValue != nil else {
+                        throw EditorError("Enter a whole number before the fraction.")
+                    }
+                    q = try .makeFractional(whole: wholeValue ?? 0, numerator: n, denominator: d, unit: u)
                 case .range:
                     guard let lo = num(minText), let hi = num(maxText) else { throw EditorError("Enter both ends of the range.") }
                     q = try .makeRange(min: lo, max: hi, unit: u)
@@ -663,12 +762,14 @@ private struct IngredientEditorSheet: View {
                 self.error = error.localizedDescription
                 return
             }
-            result = .measured(
+            result = Ingredient(
                 id: original.id,
+                type: .measured,
                 name: trimmedName,
                 quantity: q,
                 preparation: preparation.trimmedNonEmpty,
                 notes: notes.trimmedNonEmpty,
+                description: original.isMeasured ? original.description : nil,
                 linkedRecipeId: linkedRecipeId,
                 linkSource: linkSource
             )
@@ -712,6 +813,7 @@ private struct InstructionEditorSheet: View {
     @State private var notes: String
     @State private var refIds: Set<String>
     @State private var simplifiedSteps: [SimplifiedStep]?
+    @State private var errorMessage: String?
 
     init(instruction: Instruction, ingredients: [Ingredient], isNew: Bool, onSave: @escaping (Instruction) -> Void) {
         self.original = instruction
@@ -720,7 +822,7 @@ private struct InstructionEditorSheet: View {
         self.onSave = onSave
         _text = State(initialValue: instruction.text)
         _hasTemperature = State(initialValue: instruction.temperature != nil)
-        _temperatureValue = State(initialValue: instruction.temperature.map { Quantity.formatNumber($0.value) } ?? "350")
+        _temperatureValue = State(initialValue: instruction.temperature.map { editorNumber($0.value) } ?? "350")
         _temperatureUnit = State(initialValue: instruction.temperature?.unit ?? .fahrenheit)
         _subInstructions = State(initialValue: instruction.subInstructions ?? [])
         _notes = State(initialValue: instruction.notes ?? "")
@@ -815,18 +917,29 @@ private struct InstructionEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 460, minHeight: 560)
+        .cookingSheetSize(width: 460, height: 560)
+        .alert("Invalid step", isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
     }
 
     private func commit() {
-        let temperature: Temperature? = hasTemperature
-            ? Double(temperatureValue.trimmingCharacters(in: .whitespaces)).map { Temperature(value: $0, unit: temperatureUnit) }
-            : nil
-        // Keep existing refs (with their per-step quantities) in ingredient order.
-        let existingRefs = Dictionary(original.ingredientRefs.map { ($0.ingredientId, $0) }, uniquingKeysWith: { a, _ in a })
-        let refs = ingredients.filter { refIds.contains($0.id) }.map { ing in
-            existingRefs[ing.id] ?? IngredientRef(ingredientId: ing.id)
+        var temperature: Temperature?
+        if hasTemperature {
+            guard let value = editorDouble(temperatureValue) else {
+                errorMessage = "Enter a valid temperature."
+                return
+            }
+            temperature = Temperature(value: value, unit: temperatureUnit)
         }
+        let existingIds = Set(original.ingredientRefs.map(\.ingredientId))
+        let refs = original.ingredientRefs.filter { refIds.contains($0.ingredientId) }
+            + ingredients.filter { refIds.contains($0.id) && !existingIds.contains($0.id) }
+                .map { IngredientRef(ingredientId: $0.id) }
         let subs = subInstructions.compactMap(\.trimmedNonEmpty)
         onSave(Instruction(
             id: original.id,
