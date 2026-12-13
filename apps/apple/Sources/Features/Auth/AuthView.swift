@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CryptoKit
 import SwiftUI
 
 struct AuthView: View {
@@ -17,11 +18,19 @@ struct AuthView: View {
     @State private var errorMessage: String?
     @State private var infoMessage: String?
     @State private var showingForgotPassword = false
+    @State private var recoveryGrant: PasswordRecoveryGrant?
+    @State private var appleNonce: String?
+    @State private var authorizingApple = false
+    @FocusState private var focus: Field?
+
+    private enum Field: Hashable { case email, password, confirmation }
+    private var credentialsLocked: Bool { isBusy || authorizingApple }
+    private var recovery: PasswordRecovery { PasswordRecovery(config: model.supabaseClient.config) }
 
     private var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var canSubmit: Bool {
-        guard !isBusy, !trimmedEmail.isEmpty, !password.isEmpty else { return false }
+        guard !credentialsLocked, Self.validEmail(trimmedEmail), !password.isEmpty else { return false }
         if mode == .signUp { return password.count >= 6 && password == confirmPassword }
         return true
     }
@@ -33,6 +42,8 @@ struct AuthView: View {
             get: { mode },
             set: { newValue in
                 mode = newValue
+                password = ""
+                confirmPassword = ""
                 errorMessage = nil
                 infoMessage = nil
             }
@@ -49,21 +60,28 @@ struct AuthView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 340)
+                .disabled(credentialsLocked)
 
                 credentialsForm
 
                 SignInWithAppleButton(mode == .signIn ? .signIn : .signUp) { request in
-                    request.requestedScopes = [.email, .fullName]
+                    startAppleSignIn(request)
                 } onCompletion: { result in
                     handleAppleSignIn(result)
                 }
                 .frame(maxWidth: 340, minHeight: 44, maxHeight: 44)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                .disabled(credentialsLocked)
 
                 Button("Continue Offline (Local Library)") {
-                    Task { await model.continueOffline() }
+                    isBusy = true
+                    Task {
+                        defer { isBusy = false }
+                        await model.continueOffline()
+                    }
                 }
                 .buttonStyle(.plain)
+                .disabled(credentialsLocked)
                 .foregroundStyle(.secondary)
                 .font(.footnote)
             }
@@ -71,11 +89,38 @@ struct AuthView: View {
             .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showingForgotPassword) {
-            ForgotPasswordSheet(initialEmail: trimmedEmail) { sentTo in
+            ForgotPasswordSheet(initialEmail: trimmedEmail, recovery: recovery) { sentTo in
                 infoMessage = "If an account exists for \(sentTo), a password reset link is on its way. Check your inbox."
                 errorMessage = nil
             }
         }
+        .sheet(item: $recoveryGrant) { grant in
+            NewPasswordSheet(recovery: recovery, grant: grant) {
+                mode = .signIn
+                password = ""
+                confirmPassword = ""
+                infoMessage = "Your password was updated. Sign in with your new password."
+                focus = .email
+            }
+        }
+        .onOpenURL { url in
+            guard PasswordRecovery.handles(url), !credentialsLocked, recoveryGrant == nil else { return }
+            isBusy = true
+            errorMessage = nil
+            infoMessage = nil
+            Task {
+                defer { isBusy = false }
+                do {
+                    recoveryGrant = try await recovery.exchange(url)
+                    showingForgotPassword = false
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .onChange(of: email) { _, _ in errorMessage = nil }
+        .onChange(of: password) { _, _ in errorMessage = nil }
+        .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
     }
 
     private var header: some View {
@@ -94,33 +139,47 @@ struct AuthView: View {
 
     private var credentialsForm: some View {
         VStack(spacing: 12) {
-            TextField("Email", text: $email)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textContentType(.username)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.emailAddress)
-                #endif
-            SecureField("Password", text: $password)
-                .textFieldStyle(.roundedBorder)
-                #if os(iOS)
-                .textContentType(mode == .signUp ? .newPassword : .password)
-                #endif
-                .onSubmit { if canSubmit && mode == .signIn { submit() } }
-
-            if mode == .signUp {
-                SecureField("Confirm Password", text: $confirmPassword)
+            Group {
+                TextField("Email", text: $email)
                     .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .focused($focus, equals: .email)
+                    .submitLabel(.next)
                     #if os(iOS)
-                    .textContentType(.newPassword)
+                    .textContentType(.username)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
                     #endif
-                if !password.isEmpty && password.count < 6 {
-                    hint("Passwords must be at least 6 characters.")
-                } else if !confirmPassword.isEmpty && confirmPassword != password {
-                    hint("Passwords don't match.")
+                    .onSubmit { focus = .password }
+
+                SecureField("Password", text: $password)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focus, equals: .password)
+                    .submitLabel(mode == .signUp ? .next : .go)
+                    #if os(iOS)
+                    .textContentType(mode == .signUp ? .newPassword : .password)
+                    #endif
+                    .onSubmit {
+                        if mode == .signUp { focus = .confirmation } else { submit() }
+                    }
+
+                if mode == .signUp {
+                    SecureField("Confirm Password", text: $confirmPassword)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focus, equals: .confirmation)
+                        .submitLabel(.go)
+                        #if os(iOS)
+                        .textContentType(.newPassword)
+                        #endif
+                        .onSubmit { submit() }
+                    if !password.isEmpty && password.count < 6 {
+                        hint("Passwords must be at least 6 characters.")
+                    } else if !confirmPassword.isEmpty && confirmPassword != password {
+                        hint("Passwords don't match.")
+                    }
                 }
             }
+            .disabled(credentialsLocked)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -151,7 +210,12 @@ struct AuthView: View {
             .keyboardShortcut(.defaultAction)
 
             if mode == .signIn {
-                Button("Forgot password?") { showingForgotPassword = true }
+                Button("Forgot password?") {
+                    errorMessage = nil
+                    infoMessage = nil
+                    showingForgotPassword = true
+                }
+                    .disabled(credentialsLocked)
                     .buttonStyle(.plain)
                     .font(.footnote)
                     .foregroundStyle(.orange)
@@ -174,16 +238,19 @@ struct AuthView: View {
         infoMessage = nil
         let submittedEmail = trimmedEmail
         let submittedMode = mode
+        let submittedPassword = password
+        focus = nil
         Task {
             defer { isBusy = false }
             do {
                 switch submittedMode {
                 case .signIn:
-                    try await model.signIn(email: submittedEmail, password: password)
+                    try await model.signIn(email: submittedEmail, password: submittedPassword)
                 case .signUp:
-                    let signedIn = try await model.signUp(email: submittedEmail, password: password)
+                    let signedIn = try await model.signUp(email: submittedEmail, password: submittedPassword)
                     if !signedIn {
                         mode = .signIn
+                        password = ""
                         confirmPassword = ""
                         infoMessage = "Almost there! We sent a confirmation link to \(submittedEmail). Open it, then sign in here."
                     }
@@ -209,7 +276,32 @@ struct AuthView: View {
         return raw
     }
 
+    static func validEmail(_ input: String) -> Bool {
+        let parts = input.split(separator: "@", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { !$0.isEmpty } && !input.contains(where: \.isWhitespace)
+    }
+
+    private func startAppleSignIn(_ request: ASAuthorizationAppleIDRequest) {
+        authorizingApple = true
+        errorMessage = nil
+        infoMessage = nil
+        focus = nil
+        do {
+            let nonce = try AuthNonce.make()
+            appleNonce = nonce
+            request.nonce = SHA256.hash(data: Data(nonce.utf8)).map { String(format: "%02x", $0) }.joined()
+            request.requestedScopes = [.email]
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func handleAppleSignIn(_ result: Result<ASAuthorization, Error>) {
+        authorizingApple = false
+        let nonce = appleNonce
+        appleNonce = nil
+        guard let nonce else { return }
+
         switch result {
         case .success(let auth):
             guard let credential = auth.credential as? ASAuthorizationAppleIDCredential,
@@ -220,13 +312,12 @@ struct AuthView: View {
                 return
             }
             isBusy = true
-            errorMessage = nil
             Task {
                 defer { isBusy = false }
                 do {
-                    try await model.signInWithApple(idToken: idToken, nonce: nil)
+                    try await model.signInWithApple(idToken: idToken, nonce: nonce)
                 } catch {
-                    errorMessage = error.localizedDescription
+                    errorMessage = Self.friendly(error)
                 }
             }
         case .failure(let error):
@@ -234,12 +325,13 @@ struct AuthView: View {
             errorMessage = error.localizedDescription
         }
     }
+
 }
 
 private struct ForgotPasswordSheet: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let initialEmail: String
+    let recovery: PasswordRecovery
     let onSent: (String) -> Void
 
     @State private var email = ""
@@ -259,8 +351,10 @@ private struct ForgotPasswordSheet: View {
                         .textInputAutocapitalization(.never)
                         .keyboardType(.emailAddress)
                         #endif
+                        .disabled(isBusy)
+                        .onSubmit(send)
                 } footer: {
-                    Text("We'll email you a link to choose a new password.")
+                    Text("Open the email link on this device to choose a new password.")
                 }
                 if let errorMessage {
                     Section {
@@ -271,31 +365,100 @@ private struct ForgotPasswordSheet: View {
             .navigationTitle("Reset Password")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(isBusy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isBusy {
                         ProgressView()
                     } else {
                         Button("Send Link") { send() }
-                            .disabled(!trimmed.contains("@"))
+                            .disabled(!AuthView.validEmail(trimmed))
                     }
                 }
             }
         }
         .onAppear { email = initialEmail }
+        .onChange(of: email) { _, _ in errorMessage = nil }
+        .interactiveDismissDisabled(isBusy)
+        #if os(macOS)
         .frame(minWidth: 360, minHeight: 220)
+        #endif
     }
 
     private func send() {
+        guard !isBusy, AuthView.validEmail(trimmed) else { return }
         isBusy = true
         errorMessage = nil
         let target = trimmed
         Task {
             defer { isBusy = false }
             do {
-                try await model.resetPassword(email: target)
+                try await recovery.sendLink(email: target)
                 onSent(target)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct NewPasswordSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let recovery: PasswordRecovery
+    let grant: PasswordRecoveryGrant
+    let onSaved: () -> Void
+    @State private var password = ""
+    @State private var confirmation = ""
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                SecureField("New Password", text: $password)
+                    #if os(iOS)
+                    .textContentType(.newPassword)
+                    #endif
+                SecureField("Confirm New Password", text: $confirmation)
+                    #if os(iOS)
+                    .textContentType(.newPassword)
+                    #endif
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                } else {
+                    Text("Use at least six characters and enter the same password twice.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(isSaving)
+            .navigationTitle("Choose a New Password")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save", action: save)
+                        .disabled(isSaving || password.count < 6 || password != confirmation)
+                }
+            }
+        }
+        .interactiveDismissDisabled(isSaving)
+        #if os(macOS)
+        .frame(minWidth: 360, minHeight: 240)
+        #endif
+    }
+
+    private func save() {
+        isSaving = true
+        errorMessage = nil
+        let newPassword = password
+        Task {
+            defer { isSaving = false }
+            do {
+                try await recovery.updatePassword(newPassword, grant: grant)
+                onSaved()
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription

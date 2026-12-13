@@ -39,10 +39,13 @@ struct LibraryParityTests {
         _ = try repo.addTag(recipeId: "gone", label: "comfort", ownerId: me)
         try repo.deleteRecipe(id: "gone")
 
-        let tags = try repo.listAllTagSummaries(ownerId: me)
+        let tags = try repo.listAllTagSummaries(ownerId: me, householdId: "hh")
         #expect(tags.map(\.normalized) == ["quick", "spicy", "comfort"])
         #expect(tags.map(\.recipeCount) == [2, 2, 1])
         #expect(tags.first?.id == "quick")
+        #expect(try repo.listAllTagSummaries(ownerId: me).map(\.recipeCount) == [2, 1, 1])
+        #expect(try repo.listRecipeCards(ownerId: me, tagNormalized: "spicy", householdId: "hh").map(\.id) == ["r1", "hr"])
+        #expect(try repo.listRecipeCards(ownerId: me, tagNormalized: "spicy", householdId: "old-household").map(\.id) == ["r1"])
     }
 
     @Test("listRecipeCards(ownerId:tagNormalized:) normalizes input and respects visibility")
@@ -173,4 +176,232 @@ struct LibraryParityTests {
         #expect(cards[1].isPlaceholder)
         #expect(cards[1].parsedPageNumbers == [42])
     }
+    @Test("Tag index groups legacy labels, excludes tombstones and matches special characters literally")
+    func legacyTags() throws {
+        let repo = try makeRepo()
+        let owner = "owner"
+        try repo.saveCollection(.personal(id: "live", ownerId: owner, title: "Live"), ownerId: owner)
+        try repo.saveCollection(.personal(id: "deleted", ownerId: owner, title: "Deleted"), ownerId: owner)
+        try repo.saveRecipe(Recipe(id: "a", title: "A"), collectionId: "live")
+        try repo.saveRecipe(Recipe(id: "b", title: "B"), collectionId: "live")
+        try repo.saveRecipe(Recipe(id: "c", title: "C"), collectionId: "deleted")
+        try repo.deleteCollection(id: "deleted")
+        let label = "Crème '%,_ (5)"
+        try repo.applyPulledRecipeTags([
+            RecipeTagRecord(id: "t1", ownerId: owner, recipeId: "a", label: "  CRÈME\t'%,_ (5)"),
+            RecipeTagRecord(id: "t2", ownerId: owner, recipeId: "a", label: label),
+            RecipeTagRecord(id: "t3", ownerId: owner, recipeId: "b", label: label),
+            RecipeTagRecord(id: "t4", ownerId: owner, recipeId: "b", label: "removed", deleted: true),
+            RecipeTagRecord(id: "t5", ownerId: owner, recipeId: "a", label: "  "),
+            RecipeTagRecord(id: "t6", ownerId: owner, recipeId: "c", label: "private"),
+            RecipeTagRecord(id: "t7", ownerId: "other", recipeId: "a", label: "old household", sharedWithHouseholdId: "old"),
+        ])
+
+        #expect(try repo.listAllTagSummaries(ownerId: owner, householdId: "active") == [
+            TagSummary(normalized: "crème '%,_ (5)", label: "crème '%,_ (5)", recipeCount: 2),
+        ])
+        #expect(try repo.listRecipeCards(ownerId: owner, tagNormalized: label).map(\.id) == ["a", "b"])
+        #expect(try repo.listRecipeCards(ownerId: owner, tagNormalized: "old household", householdId: "active").isEmpty)
+    }
+
+    @Test("A newly queued destination reaches the outbox before any save of its moved recipe")
+    func moveToPendingDestination() throws {
+        let repo = try makeRepo()
+        let owner = "owner"
+        try repo.saveCollection(.personal(id: "a", ownerId: owner, title: "A"), ownerId: owner)
+        try repo.saveRecipe(Recipe(id: "r", title: "Searchable soup"), collectionId: "a")
+        let tag = try repo.addTag(recipeId: "r", label: "test", ownerId: owner)
+        try repo.saveCollection(.personal(id: "b", ownerId: owner, title: "B"), ownerId: owner)
+        let before = try repo.listPendingOutbox()
+        let originalSave = try #require(before.first { $0.entityId == "r" })
+        let originalID = try #require(originalSave.id)
+        let original = try #require(try repo.fetchRecipeRecord(id: "r"))
+
+        try repo.moveRecipe(recipeId: "r", toCollectionId: "b", ownerId: owner)
+        // An acknowledgement for a snapshot taken before the edit cannot eat
+        // any of the reordered entries.
+        try repo.markOutboxDone(id: originalID)
+        let pending = try repo.listPendingOutbox()
+        #expect(pending.map(\.entityId) == ["a", "b", "r", tag.id, "r"])
+        #expect(pending.map(\.typedKind) == [.collectionSave, .collectionSave, .recipeSave, .recipeTagSave, .recipeSave])
+        #expect(pending.last?.collectionId == "b")
+        let updated = try #require(try repo.fetchRecipeRecord(id: "r"))
+        #expect(updated.updatedAt >= original.updatedAt)
+        #expect(updated.collectionId == "b")
+        #expect(try repo.searchRecipesFTS(ownerId: owner, query: "searchable").map(\.collectionId) == ["b"])
+        #expect(try repo.listRecipeCards(ownerId: owner, tagNormalized: "test").map(\.collectionId) == ["b"])
+    }
+
+    @Test("Deleting a moved recipe's old collection pushes the move before the cascade")
+    func deleteAfterMove() throws {
+        let repo = try makeRepo()
+        let owner = "owner"
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "source", ownerId: owner, title: "Source", sourceType: "PERSONAL"),
+            CollectionRecord(id: "target", ownerId: owner, title: "Target", sourceType: "PERSONAL"),
+        ])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "moved", collectionId: "source", title: "Unloaded", hasContent: true),
+        ])
+        try repo.saveCollection(.personal(id: "source", ownerId: owner, title: "Rename"), ownerId: owner)
+        try repo.moveRecipe(recipeId: "moved", toCollectionId: "target", ownerId: owner)
+        try repo.deleteCollection(id: "source", ownerId: owner)
+
+        let pending = try repo.listPendingOutbox()
+        #expect(pending.map(\.typedKind) == [.recipeSave, .collectionDelete])
+        #expect(pending.map(\.entityId) == ["moved", "source"])
+        #expect(try repo.listRecipeCards(collectionId: "target").map(\.id) == ["moved"])
+        #expect(try repo.fetchCollectionRecord(id: "source")?.deleted == true)
+    }
+
+    @Test("Deleting unsynced collections and recipes removes dependent saves and preserves cooking history")
+    func unsyncedDeleteCascade() throws {
+        let repo = try makeRepo()
+        let owner = "owner"
+        try repo.saveCollection(.personal(id: "old", ownerId: owner, title: "Old"), ownerId: owner)
+        try repo.saveCollection(.personal(id: "kept", ownerId: owner, title: "Kept"), ownerId: owner)
+        try repo.saveRecipe(Recipe(id: "parent", title: "Original"), collectionId: "old")
+        try repo.saveRecipe(Recipe(id: "moving", title: "Adaptation", parentRecipeId: "parent"), collectionId: "old")
+        _ = try repo.addTag(recipeId: "parent", label: "Removed", ownerId: owner)
+        let keptTag = try repo.addTag(recipeId: "moving", label: "Kept", ownerId: owner)
+        let note = CollectionNote(id: "note", collectionId: "old", ownerId: owner, body: "Delete with collection")
+        try repo.saveCollectionNote(note, ownerId: owner)
+        let event = CookingEvent(id: "event", ownerId: owner, recipeId: "parent", status: .cooked, eventDate: "2026-07-08")
+        try repo.saveCookingEvent(event, ownerId: owner)
+        try repo.moveRecipe(recipeId: "moving", toCollectionId: "kept", ownerId: owner)
+        try repo.deleteCollection(id: "old", ownerId: owner)
+
+        let queue = try repo.listPendingOutbox()
+        #expect(queue.map(\.entityId) == ["kept", "moving", keptTag.id, "event", "moving", "old"])
+        #expect(try repo.listCollectionNotes(collectionId: "old").isEmpty)
+        #expect(try repo.fetchRecipeRecord(id: "moving")?.parentRecipeId == nil)
+        let events = try repo.listCookingEvents(ownerId: owner)
+        #expect(events.map(\.id) == ["event"])
+        #expect(events.first?.recipeId == nil)
+        #expect(try repo.listRecipeCards(ownerId: owner, tagNormalized: "kept").map(\.id) == ["moving"])
+
+        try repo.deleteRecipe(id: "moving", ownerId: owner)
+        #expect(try repo.listPendingOutbox().map(\.typedKind) == [.collectionSave, .cookingEventSave, .collectionDelete, .recipeDelete])
+        #expect(try repo.listAllTagSummaries(ownerId: owner).isEmpty)
+    }
+
+    @Test("Metadata-only moves preserve unloaded body state and reject cross-owner destinations")
+    func moveUnloadedCard() throws {
+        let repo = try makeRepo()
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "a", ownerId: "owner", title: "A", sourceType: "PERSONAL"),
+            CollectionRecord(id: "b", ownerId: "owner", title: "B", sourceType: "PERSONAL"),
+            CollectionRecord(id: "foreign", ownerId: "different", title: "Foreign", sourceType: "PERSONAL"),
+        ])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "r", collectionId: "a", title: "Card", hasContent: true, updatedAt: 1),
+        ])
+        #expect(throws: LibraryParityError.collectionNotWritable) {
+            try repo.moveRecipe(recipeId: "r", toCollectionId: "foreign")
+        }
+        #expect(try repo.countPendingOutbox() == 0)
+        try repo.moveRecipe(recipeId: "r", toCollectionId: "b", ownerId: "owner")
+        let record = try #require(try repo.fetchRecipeRecord(id: "r"))
+        #expect(record.collectionId == "b")
+        #expect(record.updatedAt > 1)
+        #expect(!record.isBodyLoaded && record.hasContent)
+        #expect(try repo.listPendingOutbox().map(\.typedKind) == [.recipeSave])
+    }
+
+    @Test("TOC seeding rejects missing, deleted and read-only collections")
+    func seedTocGuards() throws {
+        let repo = try makeRepo()
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "shared", ownerId: "partner", title: "Shared", sourceType: "PUBLISHED_BOOK", sharedWithHouseholdId: "household"),
+            CollectionRecord(id: "deleted", ownerId: "owner", title: "Deleted", sourceType: "PUBLISHED_BOOK", deleted: true),
+        ])
+        #expect(throws: LibraryParityError.collectionNotFound) {
+            try repo.seedPlaceholderRecipes(collectionId: "missing", entries: [("Orphan", 12)])
+        }
+        #expect(throws: LibraryParityError.collectionNotFound) {
+            try repo.seedPlaceholderRecipes(collectionId: "deleted", entries: [("Orphan", 12)])
+        }
+        #expect(throws: LibraryRepositoryError.readOnlyHouseholdContent) {
+            try repo.seedPlaceholderRecipes(collectionId: "shared", entries: [("Read-only", 12)])
+        }
+        #expect(try repo.countPendingOutbox() == 0)
+        #expect(try repo.listRecipeCards(collectionId: "shared").isEmpty)
+    }
+
+    @Test("Creating a cookbook enqueues only one collection plus valid ordered TOC rows")
+    func atomicCookbookCreation() throws {
+        let repo = try makeRepo()
+        let collection = RecipeCollection.cookbook(id: "book", ownerId: "owner", title: "Book")
+        let entries: [(String, Int?)] = [("  Soup ", 10), (" ", nil), ("Soup", 14), ("Sauce", nil)]
+        try repo.createCollectionWithToc(collection, ownerId: "owner", entries: entries)
+        let cards = try repo.listRecipeCards(collectionId: collection.id)
+        #expect(cards.map(\.title) == ["Soup", "Soup", "Sauce"])
+        #expect(cards.map(\.sortOrder) == [0, 1, 2])
+        #expect(cards.map(\.parsedPageNumbers) == [[10], [14], []])
+        #expect(cards.allSatisfy { $0.isPlaceholder && $0.bookTitle == nil })
+        let pending = try repo.listPendingOutbox()
+        #expect(pending.map(\.typedKind) == [.collectionSave, .recipeSave, .recipeSave, .recipeSave])
+        #expect(pending.dropFirst().map(\.collectionId) == ["book", "book", "book"])
+        #expect(throws: (any Error).self) {
+            try repo.createCollectionWithToc(collection, ownerId: "owner", entries: entries)
+        }
+        #expect(try repo.listPendingOutbox() == pending)
+        #expect(try repo.listRecipeCards(collectionId: collection.id).map(\.id) == cards.map(\.id))
+    }
+
+    @Test("Visibility acknowledgements preserve metadata and never enqueue a second publish")
+    func mirrorVisibility() throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.personal(id: "book", ownerId: "owner", title: "Local title"), ownerId: "owner")
+        #expect(try repo.hasPendingCollectionWrite(id: "book"))
+        try repo.markOutboxDone(ids: repo.listPendingOutbox().compactMap(\.id))
+        #expect(try !repo.hasPendingCollectionWrite(id: "book"))
+        let prior = try #require(try repo.fetchCollectionRecord(id: "book"))
+        try repo.mirrorCollectionVisibility(id: "book", ownerId: "owner", isPublic: true, updatedAt: prior.updatedAt + 1)
+        let updated = try #require(try repo.fetchCollectionRecord(id: "book"))
+        #expect(updated.isPublic && updated.title == "Local title")
+        #expect(updated.updatedAt == prior.updatedAt + 1)
+        #expect(try repo.countPendingOutbox() == 0)
+        #expect(throws: LibraryParityError.collectionNotWritable) {
+            try repo.mirrorCollectionVisibility(id: "book", ownerId: "other", isPublic: false, updatedAt: 2)
+        }
+    }
+
+    @Test("History applies visibility and deletion filters before its result limit")
+    func visibleHistory() throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.personal(id: "mine", ownerId: "owner", title: "Mine"), ownerId: "owner")
+        try repo.saveRecipe(Recipe(id: "own", title: "Own"), collectionId: "mine")
+        try repo.saveRecipe(Recipe(id: "gone", title: "Gone"), collectionId: "mine")
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "old", ownerId: "other", title: "Old", sourceType: "PERSONAL", sharedWithHouseholdId: "old"),
+            CollectionRecord(id: "current", ownerId: "partner", title: "Partner", sourceType: "PERSONAL", sharedWithHouseholdId: "current"),
+        ])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "stale", collectionId: "old", title: "Stale"),
+            RecipeRecord(id: "partner", collectionId: "current", title: "Partner"),
+        ])
+        for recipe in ["own", "partner", "gone", "stale"] {
+            try repo.recordRecipeView(recipeId: recipe)
+        }
+        try repo.deleteRecipe(id: "gone")
+        #expect(try repo.visibleCollectionIDs(ownerId: "owner", householdId: "current") == ["mine", "current"])
+        #expect(try repo.listVisibleRecentlyViewed(ownerId: "owner", householdId: nil, limit: 1).map(\.id) == ["own"])
+        let visible = try repo.listVisibleRecentlyViewed(ownerId: "owner", householdId: "current")
+        #expect(Set(visible.map(\.id)) == ["own", "partner"])
+    }
+
+    @Test("Library observation emits for tag-only updates")
+    func observeTagChanges() async throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.personal(id: "book", ownerId: "owner", title: "Book"), ownerId: "owner")
+        try repo.saveRecipe(Recipe(id: "r", title: "Recipe"), collectionId: "book")
+        var changes = repo.observeLibraryChanges().makeAsyncIterator()
+        _ = try await changes.next()
+        _ = try repo.addTag(recipeId: "r", label: "new", ownerId: "owner")
+        let event: Void? = try await changes.next()
+        #expect(event != nil)
+        #expect(try repo.listAllTagSummaries(ownerId: "owner").map(\.label) == ["new"])
+    }
+
 }

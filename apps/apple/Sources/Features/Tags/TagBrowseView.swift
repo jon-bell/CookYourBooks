@@ -9,6 +9,7 @@ struct TagBrowseView: View {
     @State private var tags: [TagSummary] = []
     @State private var filterText = ""
     @State private var didLoad = false
+    @State private var loadError: String?
 
     private var visible: [TagSummary] {
         let needle = RecipeTag.normalizeLabel(filterText)
@@ -35,7 +36,9 @@ struct TagBrowseView: View {
             }
         }
         .overlay {
-            if didLoad && tags.isEmpty {
+            if let loadError {
+                ContentUnavailableView("Couldn't Load Tags", systemImage: "exclamationmark.triangle", description: Text(loadError))
+            } else if didLoad && tags.isEmpty {
                 ContentUnavailableView(
                     "No Tags Yet",
                     systemImage: "tag",
@@ -47,13 +50,12 @@ struct TagBrowseView: View {
         }
         .navigationTitle("Tags")
         .searchable(text: $filterText, prompt: "Filter tags")
-        .task { load() }
-        .refreshable { load() }
-    }
-
-    private func load() {
-        tags = (try? model.repository?.listAllTagSummaries(ownerId: model.currentOwnerId)) ?? []
-        didLoad = true
+        .onLibraryChanges(model, onError: { loadError = $0 }) { repo in
+            tags = try repo.listAllTagSummaries(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
+            loadError = nil
+            didLoad = true
+        }
+        .refreshable { await model.syncNow() }
     }
 }
 
@@ -62,6 +64,7 @@ struct TaggedRecipesView: View {
     let tag: TagSummary
     @State private var cards: [RecipeCard] = []
     @State private var didLoad = false
+    @State private var loadError: String?
 
     var body: some View {
         List(cards) { card in
@@ -72,14 +75,21 @@ struct TaggedRecipesView: View {
             }
         }
         .overlay {
-            if didLoad && cards.isEmpty {
+            if let loadError {
+                ContentUnavailableView("Couldn't Load Recipes", systemImage: "exclamationmark.triangle", description: Text(loadError))
+            } else if didLoad && cards.isEmpty {
                 ContentUnavailableView("No Recipes", systemImage: "tag.slash", description: Text("No recipes carry this tag anymore."))
             }
         }
         .navigationTitle("#\(tag.label)")
-        .task(id: tag.normalized) {
-            cards = (try? model.repository?.listRecipeCards(ownerId: model.currentOwnerId, tagNormalized: tag.normalized)) ?? []
+        .onLibraryChanges(model, onError: { loadError = $0 }) { repo in
+            cards = try repo.listRecipeCards(
+                ownerId: model.currentOwnerId, tagNormalized: tag.normalized, householdId: model.session?.householdId
+            )
+            loadError = nil
             didLoad = true
         }
+        .id(tag.normalized)
+        .refreshable { await model.syncNow() }
     }
 }
