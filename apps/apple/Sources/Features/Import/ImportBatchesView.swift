@@ -12,6 +12,8 @@ struct ImportBatchesView: View {
     @State private var errorMessage: String?
     @State private var showArchived = false
     @State private var pendingDelete: ImportBatch?
+    @State private var limit = 100
+    @State private var hasMore = false
 
     var body: some View {
         List {
@@ -29,6 +31,13 @@ struct ImportBatchesView: View {
             }
             if showArchived, !archived.isEmpty {
                 Section("Archived") { ForEach(archived) { row($0) } }
+            }
+            if hasMore {
+                Button("Show Older Batches") {
+                    limit += 100
+                    Task { await load() }
+                }
+                .disabled(isLoading)
             }
             if batches.isEmpty, !isLoading, model.canUseCloudImport {
                 ContentUnavailableView(
@@ -96,17 +105,21 @@ struct ImportBatchesView: View {
     }
 
     private func load() async {
-        guard model.canUseCloudImport else { return }
+        guard model.canUseCloudImport, !isLoading, !Task.isCancelled else { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            let list = try await model.supabaseClient.listImportBatches()
+            let requested = limit
+            let fetched = try await model.supabaseClient.listImportBatches(limit: requested + 1)
+            let list = Array(fetched.prefix(requested))
             let items = try await model.supabaseClient.listImportItems(batchIds: list.map(\.id))
+            try Task.checkCancellation()
             batches = list
+            hasMore = fetched.count > requested
             countsByBatch = Dictionary(grouping: items, by: \.batchId).mapValues(ImportBatchCounts.init(items:))
             errorMessage = nil
         } catch {
-            errorMessage = importErrorMessage(error)
+            if !Task.isCancelled { errorMessage = importErrorMessage(error) }
         }
     }
 
@@ -146,8 +159,8 @@ struct ImportBatchCounts: Hashable {
         for item in items {
             total += 1
             switch item.status {
-            case .pending, .claimed, .bakeoffPending, .awaitingGrouping: inFlight += 1
-            case .ocrDone, .bakeoffReady: ready += 1
+            case .pending, .claimed, .bakeoffPending: inFlight += 1
+            case .ocrDone, .bakeoffReady, .awaitingGrouping: ready += 1
             case .ocrFailed, .needsFallback:
                 failed += 1
                 if item.isRecitationRefusal { recitation += 1 }

@@ -1,5 +1,6 @@
 import CookYourBooksDomain
 import Foundation
+import CoreFoundation
 
 // Import & scanning API surface for the native apps — the Swift twin of
 // `apps/web/src/import/{api,uploadBatch,videoImport,pdfImport}.ts` and
@@ -178,7 +179,10 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
     public let status: ImportItemStatus
     public let attempts: Int
     public let lastError: String?
-    public let parsedDrafts: [ParsedRecipeDraft]
+    public var parsedDrafts: [ParsedRecipeDraft] { recipeDrafts.map(\.draft) }
+    public let recipeDrafts: [ImportRecipeDraft]
+    public let assignedPageNumber: Int?
+    public let assignedRecipeId: String?
     public let modelUsed: String?
     public let promptTokens: Int
     public let completionTokens: Int
@@ -195,7 +199,7 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
         lastError: String? = nil, parsedDrafts: [ParsedRecipeDraft] = [], modelUsed: String? = nil,
         promptTokens: Int = 0, completionTokens: Int = 0, costUsdMicros: Int64 = 0,
         createdRecipeIds: [String] = [], needsFallback: Bool = false, extraStoragePaths: [String] = [],
-        updatedAt: String? = nil
+        updatedAt: String? = nil, assignedPageNumber: Int? = nil, assignedRecipeId: String? = nil
     ) {
         self.id = id
         self.batchId = batchId
@@ -210,7 +214,9 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
         self.status = status
         self.attempts = attempts
         self.lastError = lastError
-        self.parsedDrafts = parsedDrafts
+        self.recipeDrafts = parsedDrafts.map { ImportRecipeDraft(draft: $0) }
+        self.assignedPageNumber = assignedPageNumber
+        self.assignedRecipeId = assignedRecipeId
         self.modelUsed = modelUsed
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
@@ -224,10 +230,10 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
     /// A recitation / content-filter refusal (Gemini `RECITATION`, OpenAI-compat
     /// `finish_reason=content_filter` — both classified as errorKind `RECITATION`).
     public var isRecitationRefusal: Bool {
-        if status == .needsFallback || needsFallback { return true }
+        if status == .needsFallback { return true }
         guard status == .ocrFailed, let lastError else { return false }
         let upper = lastError.uppercased()
-        return upper.contains("RECITATION") || upper.contains("CONTENT_FILTER") || upper.contains("CONTENT FILTER")
+        return upper.contains("RECITATION") || upper.contains("CONTENT_FILTER") || upper.contains("CONTENT FILTER") || upper.contains("CONTENT-FILTER")
     }
 
     public var isReadyForReview: Bool { status == .ocrDone && !parsedDrafts.isEmpty }
@@ -243,6 +249,8 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
         case thumbPath = "thumb_path"
         case sourcePdfPage = "source_pdf_page"
         case assignedCollectionId = "assigned_collection_id"
+        case assignedPageNumber = "assigned_page_number"
+        case assignedRecipeId = "assigned_recipe_id"
         case isToc = "is_toc"
         case lastError = "last_error"
         case parsedDrafts = "parsed_drafts_json"
@@ -266,16 +274,15 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
         thumbPath = try? c.decodeIfPresent(String.self, forKey: .thumbPath)
         sourcePdfPage = try? c.decodeIfPresent(Int.self, forKey: .sourcePdfPage)
         assignedCollectionId = try? c.decodeIfPresent(String.self, forKey: .assignedCollectionId)
+        assignedPageNumber = try c.decodeIfPresent(Int.self, forKey: .assignedPageNumber)
+        assignedRecipeId = try c.decodeIfPresent(String.self, forKey: .assignedRecipeId)
         isToc = (try? c.decode(Bool.self, forKey: .isToc)) ?? false
         kind = (try? c.decode(String.self, forKey: .kind)) ?? (isToc ? "TOC" : "RECIPE")
         status = ImportItemStatus(wire: try? c.decode(String.self, forKey: .status))
         attempts = (try? c.decode(Int.self, forKey: .attempts)) ?? 0
         lastError = try? c.decodeIfPresent(String.self, forKey: .lastError)
-        if let raw = try? c.decodeIfPresent(ImportJSONValue.self, forKey: .parsedDrafts) {
-            parsedDrafts = ImportDraftDecoder.decodeDrafts(raw.foundationValue)
-        } else {
-            parsedDrafts = []
-        }
+        recipeDrafts = try c.decodeIfPresent(ImportJSONValue.self, forKey: .parsedDrafts)
+            .map(ImportRecipeDraft.decodeList) ?? []
         modelUsed = try? c.decodeIfPresent(String.self, forKey: .modelUsed)
         promptTokens = (try? c.decode(Int.self, forKey: .promptTokens)) ?? 0
         completionTokens = (try? c.decode(Int.self, forKey: .completionTokens)) ?? 0
@@ -301,7 +308,9 @@ public struct ImportItem: Sendable, Codable, Hashable, Identifiable {
         try c.encode(status.rawValue, forKey: .status)
         try c.encode(attempts, forKey: .attempts)
         try c.encodeIfPresent(lastError, forKey: .lastError)
-        try c.encode(parsedDrafts, forKey: .parsedDrafts)
+        try c.encode(recipeDrafts, forKey: .parsedDrafts)
+        try c.encodeIfPresent(assignedPageNumber, forKey: .assignedPageNumber)
+        try c.encodeIfPresent(assignedRecipeId, forKey: .assignedRecipeId)
         try c.encodeIfPresent(modelUsed, forKey: .modelUsed)
         try c.encode(promptTokens, forKey: .promptTokens)
         try c.encode(completionTokens, forKey: .completionTokens)
@@ -376,11 +385,12 @@ public struct OcrBatchConfig: Sendable, Hashable {
     public var fallbackEndpoint: String?
     public var keyOwnerId: String?
     public var source: Source
+    public var isConfigured: Bool
 
     public init(
         provider: String = OcrProvider.gemini.rawValue, model: String = "", endpoint: String? = nil,
         prompt: String? = nil, fallbackProvider: String? = nil, fallbackModel: String? = nil,
-        fallbackEndpoint: String? = nil, keyOwnerId: String? = nil, source: Source = .own
+        fallbackEndpoint: String? = nil, keyOwnerId: String? = nil, source: Source = .own, isConfigured: Bool = true
     ) {
         self.provider = provider
         self.model = model
@@ -391,11 +401,18 @@ public struct OcrBatchConfig: Sendable, Hashable {
         self.fallbackEndpoint = fallbackEndpoint
         self.keyOwnerId = keyOwnerId
         self.source = source
+        self.isConfigured = isConfigured
+    }
+
+    var resolvedModel: String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return (OcrProvider(rawValue: provider) ?? .gemini).defaultModel
     }
 
     /// The `p_*` override params shared by `import_reset_item` / `import_retry_failures`.
     func resetParams() -> [String: Any] {
-        var p: [String: Any] = ["p_provider": provider, "p_model": model]
+        var p: [String: Any] = ["p_provider": provider, "p_model": resolvedModel]
         if let endpoint { p["p_endpoint"] = endpoint }
         if let prompt { p["p_prompt"] = prompt }
         if let fallbackProvider { p["p_fallback_provider"] = fallbackProvider }
@@ -500,7 +517,8 @@ public struct VideoImportResult: Sendable, Codable, Hashable, Identifiable {
     /// Display title for the per-platform collection ("YouTube", or the site's name).
     public let platformTitle: String
     public let sourceUrl: String
-    public let drafts: [ParsedRecipeDraft]
+    public var drafts: [ParsedRecipeDraft] { recipeDrafts.map(\.draft) }
+    public let recipeDrafts: [ImportRecipeDraft]
 
     public var id: String { sourceUrl }
     public var platformKind: VideoPlatform { VideoPlatform(rawValue: platform) ?? .website }
@@ -509,21 +527,45 @@ public struct VideoImportResult: Sendable, Codable, Hashable, Identifiable {
         self.platform = platform
         self.platformTitle = platformTitle
         self.sourceUrl = sourceUrl
-        self.drafts = drafts
+        self.recipeDrafts = drafts.map { ImportRecipeDraft(draft: $0) }
+    }
+
+    init(platform: String, platformTitle: String, sourceUrl: String, recipeDrafts: [ImportRecipeDraft]) {
+        self.platform = platform
+        self.platformTitle = platformTitle
+        self.sourceUrl = sourceUrl
+        self.recipeDrafts = recipeDrafts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceUrl, platformTitle, platform
+        case recipeDrafts = "drafts"
     }
 }
 
 public struct PdfImportResult: Sendable, Codable, Hashable, Identifiable {
     public let sourceUrl: String?
     public let platformTitle: String
-    public let drafts: [ParsedRecipeDraft]
+    public var drafts: [ParsedRecipeDraft] { recipeDrafts.map(\.draft) }
+    public let recipeDrafts: [ImportRecipeDraft]
 
     public var id: String { sourceUrl ?? platformTitle }
 
     public init(sourceUrl: String?, platformTitle: String, drafts: [ParsedRecipeDraft]) {
         self.sourceUrl = sourceUrl
         self.platformTitle = platformTitle
-        self.drafts = drafts
+        self.recipeDrafts = drafts.map { ImportRecipeDraft(draft: $0) }
+    }
+
+    init(sourceUrl: String?, platformTitle: String, recipeDrafts: [ImportRecipeDraft]) {
+        self.sourceUrl = sourceUrl
+        self.platformTitle = platformTitle
+        self.recipeDrafts = recipeDrafts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceUrl, platformTitle
+        case recipeDrafts = "drafts"
     }
 }
 
@@ -565,12 +607,14 @@ public struct ImportFunctionError: Error, Sendable, LocalizedError, Hashable {
     public let message: String
     public let platform: String?
     public let statusCode: Int
+    public let sourceUrl: String?
 
-    public init(code: String, message: String, platform: String? = nil, statusCode: Int = 0) {
+    public init(code: String, message: String, platform: String? = nil, statusCode: Int = 0, sourceUrl: String? = nil) {
         self.code = code
         self.message = message
         self.platform = platform
         self.statusCode = statusCode
+        self.sourceUrl = sourceUrl
     }
 
     public var errorDescription: String? {
@@ -590,11 +634,104 @@ public struct ImportFunctionError: Error, Sendable, LocalizedError, Hashable {
         var code = (obj?["code"] as? String) ?? "UNKNOWN"
         if message.hasPrefix("OCR_WORKER_NOT_CONFIGURED") { code = "OCR_WORKER_NOT_CONFIGURED" }
         if status == 401 && code == "UNKNOWN" { code = "UNAUTHORIZED" }
-        return ImportFunctionError(code: code, message: message, platform: obj?["platform"] as? String, statusCode: status)
+        return ImportFunctionError(code: code, message: message, platform: obj?["platform"] as? String, statusCode: status, sourceUrl: obj?["sourceUrl"] as? String)
     }
 }
 
 // MARK: - Draft decoding
+
+/// The editable draft plus import wire metadata. Retain the original JSON when
+/// acknowledging a subset of an item's drafts so other clients keep all fields.
+public struct ImportRecipeDraft: Sendable, Codable, Hashable {
+    public var draft: ParsedRecipeDraft { didSet { raw = nil } }
+    public let sourceUrl: String?
+    public let notes: String?
+    private var raw: ImportJSONValue?
+
+    public init(draft: ParsedRecipeDraft, sourceUrl: String? = nil, notes: String? = nil) {
+        self.draft = draft
+        self.sourceUrl = sourceUrl
+        self.notes = notes
+        self.raw = nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try ImportJSONValue(from: decoder)
+        guard let obj = raw.foundationValue as? [String: Any] else {
+            throw DecodingError.typeMismatch(Self.self, .init(codingPath: decoder.codingPath, debugDescription: "Expected a recipe draft object"))
+        }
+        self.init(obj: obj, raw: raw)
+    }
+
+    private init(obj: [String: Any], raw: ImportJSONValue) {
+        self.raw = raw
+        draft = ImportDraftDecoder.decodeDraft(obj) ?? ParsedRecipeDraft()
+        sourceUrl = obj["sourceUrl"] as? String
+        notes = obj["notes"] as? String
+    }
+
+    fileprivate static func decodeList(_ raw: ImportJSONValue) -> [Self] {
+        let entries: [ImportJSONValue]
+        if case .array(let array) = raw { entries = array } else { entries = [raw] }
+        return entries.compactMap { entry in
+            guard let obj = entry.foundationValue as? [String: Any] else { return nil }
+            return Self(obj: obj, raw: entry)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        if let raw {
+            try raw.encode(to: encoder)
+        } else {
+            try draft.encode(to: encoder)
+            var container = encoder.container(keyedBy: MetadataKeys.self)
+            try container.encodeIfPresent(sourceUrl, forKey: .sourceUrl)
+            try container.encodeIfPresent(notes, forKey: .notes)
+        }
+    }
+
+    private enum MetadataKeys: String, CodingKey { case sourceUrl, notes }
+
+    /// Promote with fresh child IDs and remapped ingredient references.
+    public func recipe(
+        id: String = UUID().uuidString.lowercased(), sourceUrl: String? = nil,
+        bookTitle: String? = nil, pageNumbers: [Int]? = nil
+    ) -> Recipe {
+        var ids: [String: String] = [:]
+        let ingredients = draft.ingredients.map { ingredient in
+            let id = UUID().uuidString.lowercased()
+            ids[ingredient.id] = id
+            if let quantity = ingredient.quantity, ingredient.isMeasured {
+                return Ingredient.measured(
+                    id: id, name: ingredient.name, quantity: quantity, preparation: ingredient.preparation,
+                    notes: ingredient.notes, linkedRecipeId: ingredient.linkedRecipeId, linkSource: ingredient.linkSource
+                )
+            }
+            return Ingredient.vague(
+                id: id, name: ingredient.name, preparation: ingredient.preparation, notes: ingredient.notes,
+                description: ingredient.description, linkedRecipeId: ingredient.linkedRecipeId, linkSource: ingredient.linkSource
+            )
+        }
+        let instructions = draft.instructions.enumerated().map { index, instruction in
+            Instruction(
+                stepNumber: index + 1, text: instruction.text,
+                ingredientRefs: instruction.ingredientRefs.compactMap { ref in
+                    ids[ref.ingredientId].map { IngredientRef(ingredientId: $0, quantity: ref.quantity) }
+                },
+                temperature: instruction.temperature, subInstructions: instruction.subInstructions,
+                simplifiedSteps: instruction.simplifiedSteps, notes: instruction.notes
+            )
+        }
+        let title = draft.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Recipe(
+            id: id, title: title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled Recipe", servings: draft.servings,
+            ingredients: ingredients, instructions: instructions, notes: notes,
+            description: draft.description, timeEstimate: draft.timeEstimate, equipment: draft.equipment,
+            bookTitle: bookTitle ?? draft.bookTitle, pageNumbers: pageNumbers ?? draft.pageNumbers,
+            sourceImageText: draft.sourceImageText, sourceUrl: sourceUrl ?? self.sourceUrl
+        )
+    }
+}
 
 /// Tolerant decoder for `ParsedRecipeDraft` JSON as produced by `parseLlmJson`
 /// (camelCase domain field names). Malformed entries degrade rather than throw.
@@ -627,7 +764,7 @@ public enum ImportDraftDecoder {
 
         var servings: Servings?
         if let s = obj["servings"] as? [String: Any], let amount = number(s["amount"]), amount > 0 {
-            servings = Servings(uncheckedAmount: amount, description: s["description"] as? String, amountMax: number(s["amountMax"]))
+            servings = Servings(uncheckedAmount: amount, description: s["description"] as? String, amountMax: number(s["amountMax"]).flatMap { $0 >= amount ? $0 : nil })
         } else if let amount = number(obj["servings"]), amount > 0 {
             servings = Servings(uncheckedAmount: amount)
         }
@@ -650,7 +787,7 @@ public enum ImportDraftDecoder {
             }
         }
         let equipment = (obj["equipment"] as? [Any])?.compactMap { $0 as? String }
-        let pageNumbers = (obj["pageNumbers"] as? [Any])?.compactMap { number($0).map { Int($0) } }
+        let pageNumbers = (obj["pageNumbers"] as? [Any])?.compactMap { number($0).flatMap(Int.init(exactly:)) }
 
         let draft = ParsedRecipeDraft(
             title: string("title"),
@@ -673,32 +810,51 @@ public enum ImportDraftDecoder {
     }
 
     private static func number(_ v: Any?) -> Double? {
-        if let d = v as? Double { return d }
-        if let i = v as? Int { return Double(i) }
-        if let n = v as? NSNumber { return n.doubleValue }
-        if let s = v as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
-        return nil
+        let value: Double?
+        if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            value = n.doubleValue
+        } else if let s = v as? String {
+            value = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            value = nil
+        }
+        return value.flatMap { $0.isFinite ? $0 : nil }
     }
 }
 
 /// Minimal JSON tree so `Decodable` rows can carry an arbitrary JSONB column.
-private enum ImportJSONValue: Decodable {
-    case null, bool(Bool), number(Double), string(String), array([ImportJSONValue]), object([String: ImportJSONValue])
+private enum ImportJSONValue: Sendable, Codable, Hashable {
+    case null, bool(Bool), integer(Int64), number(Double), string(String), array([ImportJSONValue]), object([String: ImportJSONValue])
 
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() { self = .null }
         else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let i = try? c.decode(Int64.self) { self = .integer(i) }
         else if let n = try? c.decode(Double.self) { self = .number(n) }
         else if let s = try? c.decode(String.self) { self = .string(s) }
         else if let a = try? c.decode([ImportJSONValue].self) { self = .array(a) }
         else { self = .object(try c.decode([String: ImportJSONValue].self)) }
     }
 
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let b): try c.encode(b)
+        case .integer(let i): try c.encode(i)
+        case .number(let n): try c.encode(n)
+        case .string(let s): try c.encode(s)
+        case .array(let a): try c.encode(a)
+        case .object(let o): try c.encode(o)
+        }
+    }
+
     var foundationValue: Any {
         switch self {
         case .null: NSNull()
         case .bool(let b): b
+        case .integer(let i): i
         case .number(let n): n
         case .string(let s): s
         case .array(let a): a.map(\.foundationValue)
@@ -738,7 +894,7 @@ public enum PdfSourceURLExtractor {
     /// Pass a page's text lines in reading order; the last/first `band` lines are scanned.
     public static func findSourceURL(pageLines: [String], band: Int = 3) -> String? {
         let lines = pageLines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return nil }
+        guard !lines.isEmpty, band > 0 else { return nil }
         return firstURL(in: lines.suffix(band).joined(separator: " "))
             ?? firstURL(in: lines.prefix(band).joined(separator: " "))
     }
@@ -761,11 +917,22 @@ public enum PdfSourceURLExtractor {
 
 public enum OpenLibrary {
     public static func metadataURL(isbn: String) -> URL {
-        URL(string: "https://openlibrary.org/api/books?bibkeys=ISBN:\(isbn)&format=json&jscmd=data")!
+        var url = URLComponents()
+        url.scheme = "https"
+        url.host = "openlibrary.org"
+        url.path = "/api/books"
+        url.queryItems = [
+            URLQueryItem(name: "bibkeys", value: "ISBN:\(isbn)"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "jscmd", value: "data"),
+        ]
+        return url.url ?? URL(fileURLWithPath: "/")
     }
 
     public static func coverURL(isbn: String) -> URL {
-        URL(string: "https://covers.openlibrary.org/b/isbn/\(isbn)-L.jpg?default=false")!
+        let base = URL(string: "https://covers.openlibrary.org/b/isbn")!
+        return base.appending(component: "\(ISBN.normalize(isbn) ?? "")-L.jpg")
+            .appending(queryItems: [URLQueryItem(name: "default", value: "false")])
     }
 
     /// Parse the `jscmd=data` response (port of `fetchMetadata`).
@@ -820,7 +987,8 @@ private func importNullable(_ value: Any?) -> Any { value ?? NSNull() }
 
 extension SupabaseClient {
     public static let importsBucket = "imports"
-    static let importItemPushChunk = 100
+    static let importReadPageSize = 500
+    static let importFilterChunkSize = 50
     static let importUploadConcurrency = 4
 
     /// Storage paths for a page (matches `uploadBatch.ts`).
@@ -845,11 +1013,75 @@ extension SupabaseClient {
         guard !input.pages.isEmpty else {
             throw ImportFunctionError(code: "NO_PAGES", message: "Add at least one page to import.")
         }
+        guard input.config.isConfigured else {
+            throw ImportFunctionError(code: "OCR_NOT_CONFIGURED", message: "Set up an OCR key before importing pages.")
+        }
         let owner = input.ownerId
         let pageIds = input.pages.map { _ in makeId() }
         let plan = ImportPagePlanner.plan(input.pages)
 
-        // 1. Upload every page + thumb (leaders and continuations) with bounded concurrency.
+        let cfg = input.config
+        let prompt = cfg.prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let batchRow: [String: Any] = [
+            "id": batchId,
+            "owner_id": owner,
+            "name": input.name,
+            "batch_kind": "STANDARD",
+            "source_kind": input.sourceKind.rawValue,
+            "target_collection_id": importNullable(input.targetCollectionId),
+            "default_model": cfg.resolvedModel,
+            "default_provider": cfg.provider,
+            "default_prompt": importNullable(prompt?.isEmpty == false ? prompt : nil),
+            "fallback_model": importNullable(cfg.fallbackModel),
+            "fallback_provider": importNullable(cfg.fallbackProvider),
+            "default_endpoint": importNullable(cfg.endpoint),
+            "fallback_endpoint": importNullable(cfg.fallbackEndpoint),
+            "key_owner_id": importNullable(cfg.keyOwnerId),
+            "recitation_policy": "ASK",
+            "status": "OPEN",
+            "total_items": plan.count,
+            "is_planner": false,
+        ]
+        try await restInsert(
+            table: "import_batches",
+            jsonBody: JSONSerialization.data(withJSONObject: batchRow, options: [.sortedKeys]),
+            returnRepresentation: false
+        )
+
+        do {
+            return try await stageImportBatch(input, batchId: batchId, pageIds: pageIds, plan: plan, onProgress: onProgress)
+        } catch {
+            // Some uploads may already have reached storage, even if the
+            // request was cancelled. Use a separate task for the rollback.
+            let paths = plan.flatMap { entry in
+                let id = pageIds[entry.leaderIndex]
+                return [Self.importPagePath(ownerId: owner, batchId: batchId, itemId: id),
+                        Self.importThumbPath(ownerId: owner, batchId: batchId, itemId: id)]
+                    + entry.extraIndices.map { Self.importPagePath(ownerId: owner, batchId: batchId, itemId: pageIds[$0]) }
+            }
+            do {
+                try await Task.detached {
+                    try await self.restDelete(table: "import_batches", filterQuery: [
+                        URLQueryItem(name: "id", value: "eq.\(batchId)"),
+                        URLQueryItem(name: "owner_id", value: "eq.\(owner)"),
+                    ])
+                    try await self.removeImportPaths(paths)
+                }.value
+            } catch let cleanupError {
+                throw ImportFunctionError(code: "UPLOAD_CLEANUP_FAILED", message: "The import failed (\(error.localizedDescription)). Cleanup also failed for batch \(batchId): \(cleanupError.localizedDescription)")
+            }
+            throw error
+        }
+    }
+
+    private func stageImportBatch(
+        _ input: ImportBatchUploadInput, batchId: String, pageIds: [String], plan: [ImportPagePlanEntry],
+        onProgress: (@Sendable (ImportUploadProgress) -> Void)?
+    ) async throws -> ImportBatchUploadResult {
+        let owner = input.ownerId
+        let leaders = Set(plan.map(\.leaderIndex))
+        // Continuations only have a page reference, so upload thumbnails for leaders.
+
         let total = input.pages.count
         onProgress?(ImportUploadProgress(phase: .uploading, done: 0, total: total))
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -868,12 +1100,14 @@ extension SupabaseClient {
                         data: page.fullJpeg,
                         contentType: "image/jpeg"
                     )
-                    try await self.storageUpload(
-                        bucket: Self.importsBucket,
-                        path: Self.importThumbPath(ownerId: owner, batchId: batchId, itemId: id),
-                        data: page.thumbJpeg,
-                        contentType: "image/jpeg"
-                    )
+                    if leaders.contains(i) {
+                        try await self.storageUpload(
+                            bucket: Self.importsBucket,
+                            path: Self.importThumbPath(ownerId: owner, batchId: batchId, itemId: id),
+                            data: page.thumbJpeg,
+                            contentType: "image/jpeg"
+                        )
+                    }
                 }
             }
             for _ in 0..<min(Self.importUploadConcurrency, total) { addNext() }
@@ -884,36 +1118,7 @@ extension SupabaseClient {
             }
         }
 
-        // 2. Batch row (same shape as web `pushImportBatchInsert`).
         onProgress?(ImportUploadProgress(phase: .finalizing, done: 0, total: 1))
-        let cfg = input.config
-        let prompt = cfg.prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let batchRow: [String: Any] = [
-            "id": batchId,
-            "owner_id": owner,
-            "name": input.name,
-            "batch_kind": "STANDARD",
-            "source_kind": input.sourceKind.rawValue,
-            "target_collection_id": importNullable(input.targetCollectionId),
-            "default_model": cfg.model,
-            "default_provider": cfg.provider,
-            "default_prompt": importNullable(prompt?.isEmpty == false ? prompt : nil),
-            "fallback_model": importNullable(cfg.fallbackModel),
-            "fallback_provider": importNullable(cfg.fallbackProvider),
-            "default_endpoint": importNullable(cfg.endpoint),
-            "fallback_endpoint": importNullable(cfg.fallbackEndpoint),
-            "key_owner_id": importNullable(cfg.keyOwnerId),
-            "recitation_policy": "ASK",
-            "status": "OPEN",
-            "total_items": plan.count,
-            "is_planner": false,
-        ]
-        try await restUpsert(
-            table: "import_batches",
-            jsonBody: JSONSerialization.data(withJSONObject: batchRow, options: [.sortedKeys]),
-            onConflict: "id"
-        )
-
         // 3. Item rows (same shape as web `buildImportItemInsertPayload`).
         let itemRows: [[String: Any]] = plan.map { entry in
             let page = input.pages[entry.leaderIndex]
@@ -938,16 +1143,12 @@ extension SupabaseClient {
                 },
             ]
         }
-        var offset = 0
-        while offset < itemRows.count {
-            let slice = Array(itemRows[offset..<min(offset + Self.importItemPushChunk, itemRows.count)])
-            try await restUpsert(
-                table: "import_items",
-                jsonBody: JSONSerialization.data(withJSONObject: slice, options: [.sortedKeys]),
-                onConflict: "id"
-            )
-            offset += Self.importItemPushChunk
-        }
+        // One statement makes the whole item set visible to the worker at once.
+        try await restInsert(
+            table: "import_items",
+            jsonBody: JSONSerialization.data(withJSONObject: itemRows, options: [.sortedKeys]),
+            returnRepresentation: false
+        )
 
         // 4. Nudge the worker (best-effort; pg_cron's tick picks the batch up otherwise).
         var kickError: String?
@@ -979,11 +1180,10 @@ extension SupabaseClient {
     public func listImportBatches(includeArchived: Bool = true, limit: Int = 100) async throws -> [ImportBatch] {
         var q = [
             URLQueryItem(name: "select", value: "*"),
-            URLQueryItem(name: "order", value: "created_at.desc"),
-            URLQueryItem(name: "limit", value: String(limit)),
+            URLQueryItem(name: "order", value: "created_at.desc,id.asc"),
         ]
         if !includeArchived { q.append(URLQueryItem(name: "status", value: "eq.OPEN")) }
-        return try await decodeRows(restSelect(table: "import_batches", queryItems: q))
+        return try await listImportRows(table: "import_batches", query: q, limit: limit)
     }
 
     public func fetchImportBatch(id: String) async throws -> ImportBatch? {
@@ -995,20 +1195,19 @@ extension SupabaseClient {
     }
 
     public func listImportItems(batchId: String) async throws -> [ImportItem] {
-        try await decodeRows(restSelect(table: "import_items", queryItems: [
+        try await listImportRows(table: "import_items", query: [
             URLQueryItem(name: "select", value: "*"),
             URLQueryItem(name: "batch_id", value: "eq.\(batchId)"),
-            URLQueryItem(name: "order", value: "page_index.asc"),
-        ]))
+            URLQueryItem(name: "order", value: "page_index.asc,id.asc"),
+        ])
     }
 
     /// Items across many batches (for per-batch status counts on the list screen).
     public func listImportItems(batchIds: [String]) async throws -> [ImportItem] {
-        guard !batchIds.isEmpty else { return [] }
-        return try await decodeRows(restSelect(table: "import_items", queryItems: [
+        try await listImportRows(table: "import_items", field: "batch_id", ids: batchIds, query: [
             URLQueryItem(name: "select", value: "id,batch_id,status,needs_fallback,last_error,page_index"),
-            URLQueryItem(name: "batch_id", value: "in.(\(batchIds.joined(separator: ",")))"),
-        ]))
+            URLQueryItem(name: "order", value: "id.asc"),
+        ])
     }
 
     public func fetchImportItem(id: String) async throws -> ImportItem? {
@@ -1020,12 +1219,41 @@ extension SupabaseClient {
     }
 
     public func listImportItemAttempts(itemIds: [String]) async throws -> [ImportItemAttempt] {
-        guard !itemIds.isEmpty else { return [] }
-        return try await decodeRows(restSelect(table: "import_item_attempts", queryItems: [
+        try await listImportRows(table: "import_item_attempts", field: "item_id", ids: itemIds, query: [
             URLQueryItem(name: "select", value: "*"),
-            URLQueryItem(name: "item_id", value: "in.(\(itemIds.joined(separator: ",")))"),
-            URLQueryItem(name: "order", value: "attempt_no.asc"),
-        ]))
+            URLQueryItem(name: "order", value: "attempt_no.asc,id.asc"),
+        ])
+    }
+
+    private func listImportRows<T: Decodable>(
+        table: String, field: String, ids: [String], query: [URLQueryItem]
+    ) async throws -> [T] {
+        let unique = Array(Set(ids)).sorted()
+        var result: [T] = []
+        for start in stride(from: 0, to: unique.count, by: Self.importFilterChunkSize) {
+            let slice = unique[start..<min(start + Self.importFilterChunkSize, unique.count)]
+            result += try await listImportRows(table: table, query: query + [
+                URLQueryItem(name: field, value: "in.(\(slice.joined(separator: ",")))"),
+            ])
+        }
+        return result
+    }
+
+    private func listImportRows<T: Decodable>(
+        table: String, query: [URLQueryItem], limit: Int = .max
+    ) async throws -> [T] {
+        var result: [T] = []
+        while result.count < limit {
+            let pageSize = min(Self.importReadPageSize, limit - result.count)
+            let page: [T] = try await decodeRows(restSelect(table: table, queryItems: query + [
+                URLQueryItem(name: "limit", value: String(pageSize)),
+                URLQueryItem(name: "offset", value: String(result.count)),
+            ]))
+            result += page
+            if page.count < pageSize { break }
+            try Task.checkCancellation()
+        }
+        return result
     }
 
     /// Port of web `getEffectiveOcrConfig`: own prefs (with a matching key) win,
@@ -1042,17 +1270,23 @@ extension SupabaseClient {
         let prefs = (await prefsData).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [[String: Any]] }?.first
         let keys = (await keysData).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [[String: Any]] } ?? []
 
-        func own(provider: String, model: String, prompt: String?) -> OcrBatchConfig {
+        func own(provider: String, model: String, endpoint: String? = nil, prompt: String?, isConfigured: Bool = true) -> OcrBatchConfig {
             OcrBatchConfig(
-                provider: provider, model: model, endpoint: nil, prompt: prompt,
-                fallbackProvider: fallback?.provider.rawValue, fallbackModel: fallback?.model,
+                provider: provider, model: model, endpoint: endpoint, prompt: prompt,
+                fallbackProvider: fallback?.provider.rawValue ?? OcrProvider.openaiCompatible.rawValue,
+                fallbackModel: fallback?.model ?? "gpt-5.4",
                 fallbackEndpoint: fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
-                keyOwnerId: nil, source: .own
+                keyOwnerId: nil, source: .own, isConfigured: isConfigured
             )
         }
+        func endpoint(_ key: [String: Any]) -> String? {
+            let value = key["endpoint"] as? String
+            return value == "default" || value == "" ? nil : value
+        }
+        let rankedKeys = keys.sorted { (endpoint($0) ?? "") < (endpoint($1) ?? "") }
         if let prefs, let provider = prefs["provider"] as? String,
-           keys.contains(where: { ($0["provider"] as? String) == provider }) {
-            return own(provider: provider, model: prefs["model"] as? String ?? "", prompt: prefs["prompt"] as? String)
+           let key = rankedKeys.first(where: { ($0["provider"] as? String) == provider }) {
+            return own(provider: provider, model: prefs["model"] as? String ?? "", endpoint: endpoint(key), prompt: prefs["prompt"] as? String)
         }
         if let hhData = try? await restSelect(table: "household_ocr_config", queryItems: [
             URLQueryItem(name: "select", value: "household_id,ocr_share_enabled,provider,model,prompt,fallback_provider,fallback_model,key_owner_id,updated_at"),
@@ -1067,16 +1301,16 @@ extension SupabaseClient {
                 fallbackModel: hh["fallback_model"] as? String,
                 fallbackEndpoint: nil,
                 keyOwnerId: hh["key_owner_id"] as? String,
-                source: .household
+                source: .household, isConfigured: (hh["key_owner_id"] as? String) != nil
             )
         }
         if let prefs, let provider = prefs["provider"] as? String {
-            return own(provider: provider, model: prefs["model"] as? String ?? "", prompt: prefs["prompt"] as? String)
+            return own(provider: provider, model: prefs["model"] as? String ?? "", prompt: prefs["prompt"] as? String, isConfigured: false)
         }
-        if let first = keys.first {
+        if let first = rankedKeys.first {
             let provider = (first["provider"] as? String) == OcrProvider.openaiCompatible.rawValue
                 ? OcrProvider.openaiCompatible.rawValue : OcrProvider.gemini.rawValue
-            return own(provider: provider, model: "", prompt: nil)
+            return own(provider: provider, model: "", endpoint: endpoint(first), prompt: nil)
         }
         return nil
     }
@@ -1093,7 +1327,7 @@ extension SupabaseClient {
     /// fallback config (the per-item "retry with the model I picked" path).
     public func resetImportItem(itemId: String, config: OcrBatchConfig? = nil, useFallback: Bool = false) async throws {
         var body: [String: Any] = ["p_item_id": itemId]
-        if let config { body.merge(config.resetParams()) { _, new in new } }
+        if let config, config.isConfigured { body.merge(config.resetParams()) { _, new in new } }
         if useFallback { body["p_use_fallback"] = true }
         try await importRPC("import_reset_item", body)
     }
@@ -1126,16 +1360,25 @@ extension SupabaseClient {
             body["p_fallback_model"] = model.model
             body["p_fallback_endpoint"] = model.endpoint
         }
+        let parked: [ImportItem] = try await listImportRows(table: "import_items", query: [
+            URLQueryItem(name: "select", value: "id"),
+            URLQueryItem(name: "batch_id", value: "eq.\(batchId)"),
+            URLQueryItem(name: "status", value: "eq.NEEDS_FALLBACK"),
+            URLQueryItem(name: "order", value: "id.asc"),
+        ])
         let n = try await importRPCCount("import_retry_recitation_failures", body)
+        if !parked.isEmpty {
+            try await importRPC("import_set_recitation_policy", ["p_batch_id": batchId, "p_policy": "FALLBACK"])
+        }
         try? await kickOcr(batchId: batchId)
-        return n
+        return n + parked.count
     }
 
     /// `import_retry_failures` → number of OCR_FAILED items reset.
     @discardableResult
     public func retryFailures(batchId: String, config: OcrBatchConfig? = nil) async throws -> Int {
         var body: [String: Any] = ["p_batch_id": batchId]
-        if let config { body.merge(config.resetParams()) { _, new in new } }
+        if let config, config.isConfigured { body.merge(config.resetParams()) { _, new in new } }
         let n = try await importRPCCount("import_retry_failures", body)
         try? await kickOcr(batchId: batchId)
         return n
@@ -1173,13 +1416,34 @@ extension SupabaseClient {
     /// `created_recipe_ids`, drop the promoted drafts, and mark REVIEWED once
     /// no drafts remain.
     public func markImportItemAccepted(_ item: ImportItem, acceptedDraftIndices: Set<Int>, recipeIds: [String]) async throws {
-        let remaining = item.parsedDrafts.enumerated().filter { !acceptedDraftIndices.contains($0.offset) }.map(\.element)
-        try await updateImportItemReview(
-            itemId: item.id,
-            status: remaining.isEmpty ? .reviewed : nil,
-            createdRecipeIds: item.createdRecipeIds + recipeIds,
-            remainingDrafts: remaining
-        )
+        guard item.status == .ocrDone, !acceptedDraftIndices.isEmpty,
+              acceptedDraftIndices.count == recipeIds.count,
+              acceptedDraftIndices.allSatisfy(item.recipeDrafts.indices.contains)
+        else {
+            throw ImportFunctionError(code: "INVALID_REVIEW", message: "The recipe selection does not match this import item.")
+        }
+        let remaining = item.recipeDrafts.enumerated().filter { !acceptedDraftIndices.contains($0.offset) }.map(\.element)
+        let drafts = try JSONSerialization.jsonObject(with: JSONEncoder().encode(remaining))
+        var payload: [String: Any] = [
+            "parsed_drafts_json": drafts,
+            "created_recipe_ids": item.createdRecipeIds + recipeIds.filter { !item.createdRecipeIds.contains($0) },
+        ]
+        if remaining.isEmpty { payload["status"] = ImportItemStatus.reviewed.rawValue }
+        var query = [
+            URLQueryItem(name: "id", value: "eq.\(item.id)"),
+            URLQueryItem(name: "status", value: "eq.OCR_DONE"),
+            URLQueryItem(name: "select", value: "id"),
+        ]
+        if let revision = item.updatedAt {
+            query.append(URLQueryItem(name: "updated_at", value: "eq.\(revision)"))
+        }
+        let url = Self.restURL(base: config.url, path: "rest/v1/import_items", queryItems: query)
+        let response = try await send(method: "PATCH", url: url, extraHeaders: ["Prefer": "return=representation"],
+                                      body: JSONSerialization.data(withJSONObject: payload), requireAuth: true)
+        let changed: [ImportItem] = try decodeRows(response.body)
+        guard !changed.isEmpty else {
+            throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it before reviewing again.")
+        }
     }
 
     public func discardImportItem(itemId: String) async throws {
@@ -1198,15 +1462,46 @@ extension SupabaseClient {
     /// storage remove, as `deleteOcrStorage`), then delete the row (items and
     /// attempts cascade). Recipes already accepted from it are kept.
     public func deleteImportBatch(batchId: String) async throws {
+        guard let batch = try await fetchImportBatch(id: batchId) else { return }
         let data = try await importRPCData("clear_my_import_storage", ["p_scope": "batch", "p_id": batchId])
-        let paths = ((try? JSONSerialization.jsonObject(with: data)) as? [Any])?.compactMap { $0 as? String } ?? []
-        var offset = 0
-        while offset < paths.count {
-            let slice = Array(paths[offset..<min(offset + 500, paths.count)])
-            try? await storageRemove(bucket: Self.importsBucket, paths: slice)
-            offset += 500
-        }
+        let references = try JSONDecoder().decode([String].self, from: data)
+        // Include objects with no live row reference: worker raw output, older
+        // continuation thumbs, and files left by an interrupted deletion.
+        let prefix = "\(batch.ownerId)/\(batchId)"
+        let objects = try await listImportObjects(prefix: prefix)
+        try await removeImportPaths(Array(Set(references + objects)).sorted())
         try await restDelete(table: "import_batches", filterQuery: [URLQueryItem(name: "id", value: "eq.\(batchId)")])
+    }
+
+    private func listImportObjects(prefix: String) async throws -> [String] {
+        struct Entry: Decodable { let id: String?; let name: String }
+        let url = config.url.appendingPathComponent("storage/v1/object/list/\(Self.importsBucket)")
+        var paths: [String] = []
+        var offset = 0
+        while true {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "prefix": prefix, "offset": offset, "limit": Self.importReadPageSize,
+                "sortBy": ["column": "name", "order": "asc"],
+            ])
+            let response = try await send(method: "POST", url: url, body: body, requireAuth: true)
+            let page: [Entry] = try decodeRows(response.body)
+            for entry in page {
+                let path = "\(prefix)/\(entry.name)"
+                if entry.id == nil {
+                    paths += try await listImportObjects(prefix: path)
+                } else {
+                    paths.append(path)
+                }
+            }
+            if page.count < Self.importReadPageSize { return paths }
+            offset += page.count
+        }
+    }
+
+    private func removeImportPaths(_ paths: [String]) async throws {
+        for start in stride(from: 0, to: paths.count, by: 500) {
+            try await storageRemove(bucket: Self.importsBucket, paths: Array(paths[start..<min(start + 500, paths.count)]))
+        }
     }
 
     /// `DELETE /storage/v1/object/<bucket>` with `{ prefixes }` (supabase-js `remove`).
@@ -1232,7 +1527,7 @@ extension SupabaseClient {
             platform: obj["platform"] as? String ?? VideoPlatform.website.rawValue,
             platformTitle: obj["platformTitle"] as? String ?? "Web",
             sourceUrl: obj["sourceUrl"] as? String ?? url,
-            drafts: ImportDraftDecoder.decodeDrafts(obj["drafts"])
+            recipeDrafts: try decodeFunctionDrafts(obj["drafts"])
         )
     }
 
@@ -1240,8 +1535,15 @@ extension SupabaseClient {
     /// single recipe. `pagesBase64` are base64 JPEGs in page order. `filename`
     /// is used locally as a title fallback (the function doesn't take it).
     public func importFromPdf(pagesBase64: [String], sourceUrl: String? = nil, filename: String? = nil) async throws -> PdfImportResult {
+        let pages = pagesBase64.filter { !$0.isEmpty }
+        guard !pages.isEmpty, pages.count <= 20 else {
+            throw ImportFunctionError(code: "EXTRACTION_FAILED", message: "Supply between 1 and 20 PDF pages.")
+        }
+        guard pages.reduce(0, { $0 + $1.utf8.count }) <= 24 * 1024 * 1024 else {
+            throw ImportFunctionError(code: "EXTRACTION_FAILED", message: "The PDF is too large to import in one request.")
+        }
         let body: [String: Any] = [
-            "pages": pagesBase64,
+            "pages": pages,
             "sourceUrl": importNullable(sourceUrl),
             "mimeType": "image/jpeg",
         ]
@@ -1249,15 +1551,15 @@ extension SupabaseClient {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw ImportFunctionError(code: "UNKNOWN", message: "pdf-import returned an unreadable response.")
         }
-        var drafts = ImportDraftDecoder.decodeDrafts(obj["drafts"])
-        if let filename, !drafts.isEmpty, drafts[0].title == nil {
+        var drafts = try decodeFunctionDrafts(obj["drafts"])
+        if let filename, !drafts.isEmpty, drafts[0].draft.title == nil {
             let stem = (filename as NSString).deletingPathExtension.trimmingCharacters(in: .whitespaces)
-            if !stem.isEmpty { drafts[0].title = stem }
+            if !stem.isEmpty { drafts[0].draft.title = stem }
         }
         return PdfImportResult(
             sourceUrl: obj["sourceUrl"] as? String,
             platformTitle: obj["platformTitle"] as? String ?? "PDF Imports",
-            drafts: drafts
+            recipeDrafts: drafts
         )
     }
 
@@ -1267,14 +1569,28 @@ extension SupabaseClient {
         do {
             let data = try await importFunction("isbn-scan", ["imageBase64": imageBase64, "mimeType": mimeType])
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let raw = obj?["isbn"] as? String
-            return IsbnLookupResult(isbn: raw.map { ISBN.normalize($0) ?? $0 })
+            guard let raw = obj?["isbn"] as? String, let isbn = ISBN.normalize(raw) else {
+                throw ImportFunctionError(code: "SCAN_FAILED", message: "ISBN scan returned an invalid ISBN.")
+            }
+            return IsbnLookupResult(isbn: isbn)
         } catch let err as ImportFunctionError where err.code == "NO_ISBN_FOUND" {
             return IsbnLookupResult(isbn: nil)
         }
     }
 
     // MARK: Internals
+
+    private func decodeFunctionDrafts(_ raw: Any?) throws -> [ImportRecipeDraft] {
+        guard let raw, JSONSerialization.isValidJSONObject(raw) else {
+            throw ImportFunctionError(code: "EXTRACTION_FAILED", message: "The importer returned no recipe drafts.")
+        }
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        let drafts = ImportRecipeDraft.decodeList(try JSONDecoder().decode(ImportJSONValue.self, from: data))
+        guard !drafts.isEmpty else {
+            throw ImportFunctionError(code: "EXTRACTION_FAILED", message: "The importer returned no recipe drafts.")
+        }
+        return drafts
+    }
 
     private func importFunction(_ name: String, _ body: [String: Any]) async throws -> Data {
         let json = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])

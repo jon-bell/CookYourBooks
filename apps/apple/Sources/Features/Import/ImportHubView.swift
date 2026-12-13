@@ -8,6 +8,7 @@ import SwiftUI
 struct ImportHubView: View {
     @Environment(AppModel.self) private var model
     @State private var route: ImportRoute?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         List {
@@ -67,41 +68,84 @@ struct ImportHubView: View {
         .onAppear(perform: consumeShare)
         .onChange(of: model.pendingSharePayload) { _, _ in consumeShare() }
         .onChange(of: model.pendingSharedURL) { _, _ in consumeShare() }
+        #if os(iOS)
+        .onChange(of: model.selectedIOSTab) { _, _ in consumeShare() }
+        #endif
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { consumeShare() }
+        }
+        .onChange(of: route) { old, value in
+            if old != value {
+                switch old {
+                case .pdf(let url): ImportSharedFiles.remove([url])
+                case .images(let urls): ImportSharedFiles.remove(urls)
+                default: break
+                }
+            }
+            if value == nil { consumeShare() }
+        }
     }
 
     /// Route a pending share exactly once, then clear it on the model.
     private func consumeShare() {
+        #if os(iOS)
+        guard model.selectedIOSTab == .importHub else { return }
+        #endif
         if let payload = model.pendingSharePayload {
             model.pendingSharePayload = nil
             model.pendingSharedURL = nil
             switch payload.kind {
-            case .link:
-                route = .link(payload.value)
+            case .link, .text:
+                route = textRoute(payload.value)
             case .pdf:
-                if let url = payload.fileURLs.first ?? URL(string: payload.value) { route = .pdf(url) }
+                if let file = payload.fileURLs.first.flatMap(ImportSharedFiles.validatedFile) { route = .pdf(file) }
             case .images:
-                let urls = payload.fileURLs.isEmpty ? [URL(string: payload.value)].compactMap { $0 } : payload.fileURLs
-                if !urls.isEmpty { route = .images(urls) }
-            case .text:
-                // A shared "text" that is really a lone URL goes to the link importer.
-                let trimmed = payload.value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), !trimmed.contains(" ") {
-                    route = .link(trimmed)
-                } else {
-                    route = .text(payload.value)
-                }
+                let files = payload.fileURLs.compactMap(ImportSharedFiles.validatedFile)
+                if !files.isEmpty { route = .images(files) }
             }
             return
         }
         if let url = model.pendingSharedURL {
             model.pendingSharedURL = nil
-            if url.isFileURL {
-                route = url.pathExtension.lowercased() == "pdf" ? .pdf(url) : .images([url])
-            } else if let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
-                route = .link(url.absoluteString)
+            if let file = ImportSharedFiles.validatedFile(url) {
+                route = file.pathExtension.lowercased() == "pdf" ? .pdf(file) : .images([file])
+            } else if let link = importWebURL(url.absoluteString) {
+                route = .link(link.absoluteString)
+            }
+            return
+        }
+
+        guard route == nil else { return }
+        for pending in ImportSharedFiles.pending() {
+            let manifest = pending.folder.appendingPathComponent("share.json")
+            switch pending.share.kind {
+            case "link", "text":
+                if let value = pending.share.values.first { route = textRoute(value) }
+            case "pdf", "images":
+                let files = pending.share.values.compactMap { name -> URL? in
+                    guard !name.isEmpty, name == (name as NSString).lastPathComponent else { return nil }
+                    return ImportSharedFiles.validatedFile(pending.folder.appendingPathComponent(name))
+                }
+                if files.count == pending.share.values.count, let first = files.first {
+                    route = pending.share.kind == "pdf" ? .pdf(first) : .images(files)
+                }
+            default: break
+            }
+            if let route {
+                switch route {
+                case .link, .text: try? FileManager.default.removeItem(at: pending.folder)
+                case .pdf, .images: try? FileManager.default.removeItem(at: manifest)
+                }
+                return
             }
         }
     }
+
+    private func textRoute(_ value: String) -> ImportRoute {
+        if let link = importWebURL(value) { return .link(link.absoluteString) }
+        return .text(value)
+    }
+
 }
 
 enum ImportRoute: Hashable, Identifiable {
@@ -181,15 +225,15 @@ struct PlainTextImportView: View {
                 Text("Paste a recipe with a title, an ingredients list, and steps. Parsing happens on this device.")
             }
 
-            if let draft, editor != nil {
+            if let draft, let currentEditor = editor {
                 Section("Destination") {
-                    if model.collectionSummaries.isEmpty {
+                    if !model.collectionSummaries.contains { $0.ownerId == model.currentOwnerId } {
                         Text("Create a collection in Library first.").foregroundStyle(.secondary)
                     } else {
                         ImportCollectionPicker(selection: $collectionSelection)
                     }
                 }
-                ImportDraftEditorSections(state: Binding(get: { editor! }, set: { editor = $0 }), leftover: draft.leftover)
+                ImportDraftEditorSections(state: Binding(get: { editor ?? currentEditor }, set: { editor = $0 }), leftover: draft.leftover)
                 Section {
                     Button(action: save) {
                         Label("Save to Library", systemImage: "tray.and.arrow.down")
