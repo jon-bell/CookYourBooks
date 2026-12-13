@@ -47,9 +47,9 @@ struct CoverImagePickerRow: View {
     let existingPath: String?
     @Binding var staged: PreparedCover?
     @Binding var removeExisting: Bool
+    @Binding var isLoading: Bool
 
     @State private var item: PhotosPickerItem?
-    @State private var isLoading = false
     @State private var errorMessage: String?
 
     private var canUpload: Bool { !(model.session?.accessToken.isEmpty ?? true) }
@@ -72,6 +72,7 @@ struct CoverImagePickerRow: View {
                         staged = nil
                         item = nil
                         removeExisting = true
+                        errorMessage = nil
                     }
                     .font(.caption)
                 }
@@ -86,10 +87,14 @@ struct CoverImagePickerRow: View {
             }
             if isLoading { ProgressView().controlSize(.small) }
         }
-        .onChange(of: item) { _, newItem in
-            guard let newItem else { return }
-            load(newItem)
+        .task(id: item) {
+            guard let item else {
+                isLoading = false
+                return
+            }
+            await load(item)
         }
+        .onDisappear { isLoading = false }
     }
 
     private var hasCover: Bool {
@@ -101,10 +106,8 @@ struct CoverImagePickerRow: View {
         if let staged, let image = Self.image(from: staged.thumbnail ?? staged.full) {
             image.resizable().scaledToFill()
         } else if !removeExisting, let path = existingPath, !path.isEmpty {
-            AsyncImage(url: model.supabaseClient.config.coverImageURL(path: path, width: 200)) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                ProgressView()
+            RemoteCoverImage(path: path, width: 200) {
+                Image(systemName: "photo").foregroundStyle(.orange)
             }
         } else {
             Image(systemName: "photo")
@@ -113,28 +116,29 @@ struct CoverImagePickerRow: View {
         }
     }
 
-    private func load(_ pickerItem: PhotosPickerItem) {
+    private func load(_ pickerItem: PhotosPickerItem) async {
         isLoading = true
         errorMessage = nil
-        Task {
-            defer { isLoading = false }
-            do {
-                guard let data = try await pickerItem.loadTransferable(type: Data.self) else {
-                    errorMessage = "Couldn't read that image."
-                    return
-                }
-                let prepared = await Task.detached(priority: .userInitiated) {
-                    PreparedCover.prepare(from: data)
-                }.value
-                guard let prepared else {
-                    errorMessage = "That image format isn't supported."
-                    return
-                }
-                staged = prepared
-                removeExisting = false
-            } catch {
-                errorMessage = error.localizedDescription
+        defer { if item == pickerItem { isLoading = false } }
+        do {
+            let data = try await pickerItem.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, item == pickerItem else { return }
+            guard let data else {
+                errorMessage = "Couldn't read that image."
+                return
             }
+            let prepared = await Task.detached(priority: .userInitiated) {
+                PreparedCover.prepare(from: data)
+            }.value
+            guard !Task.isCancelled, item == pickerItem else { return }
+            guard let prepared else {
+                errorMessage = "That image format isn't supported."
+                return
+            }
+            staged = prepared
+            removeExisting = false
+        } catch {
+            if !Task.isCancelled, item == pickerItem { errorMessage = error.localizedDescription }
         }
     }
 
@@ -151,6 +155,7 @@ extension AppModel {
     /// (returning its content-addressed path), clears on removal, otherwise
     /// keeps the existing path.
     func resolveCoverPath(
+        ownerId: String,
         entityId: String,
         existing: String?,
         staged: PreparedCover?,
@@ -158,19 +163,38 @@ extension AppModel {
     ) async throws -> String? {
         if let staged {
             return try await supabaseClient.uploadCoverImage(
-                ownerId: currentOwnerId,
+                ownerId: ownerId,
                 entityId: entityId,
                 jpegData: staged.full,
-                thumbnailJpegData: staged.thumbnail,
-                previousPath: existing
+                thumbnailJpegData: staged.thumbnail
             )
         }
-        if removeExisting {
-            if let existing, existing.hasPrefix("\(currentOwnerId)/") {
-                try? await supabaseClient.removeCoverObjects(paths: [existing, SupabaseClient.thumbPath(for: existing)])
+        return removeExisting ? nil : existing
+    }
+}
+
+/// Falls back to the public object when image transforms are unavailable.
+struct RemoteCoverImage<Placeholder: View>: View {
+    @Environment(AppModel.self) private var model
+    let path: String
+    let width: Int
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    var body: some View {
+        let config = model.supabaseClient.config
+        AsyncImage(url: config.coverImageURL(path: path, width: width)) { phase in
+            switch phase {
+            case .success(let image):
+                image.resizable().scaledToFill()
+            case .failure:
+                AsyncImage(url: config.url.appendingPathComponent("storage/v1/object/public/covers/\(path)")) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    placeholder()
+                }
+            default:
+                placeholder()
             }
-            return nil
         }
-        return existing
     }
 }

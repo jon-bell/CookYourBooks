@@ -20,11 +20,15 @@ struct EditCollectionSheet: View {
     @State private var isPublic = false
     @State private var stagedCover: PreparedCover?
     @State private var removeCover = false
+    @State private var isPreparingCover = false
+    @State private var savedCoverPath: String?
 
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var pendingGate: PublishGate?
+    @State private var acceptedGate: PublishGate?
     @State private var didSeed = false
+    @State private var lastSavedFields: RecipeCollection?
 
     enum PublishGate: Identifiable {
         case terms
@@ -67,9 +71,10 @@ struct EditCollectionSheet: View {
 
                 Section("Cover") {
                     CoverImagePickerRow(
-                        existingPath: collection.coverImagePath,
+                        existingPath: savedCoverPath,
                         staged: $stagedCover,
-                        removeExisting: $removeCover
+                        removeExisting: $removeCover,
+                        isLoading: $isPreparingCover
                     )
                 }
 
@@ -95,42 +100,53 @@ struct EditCollectionSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(isSaving)
             .navigationTitle("Edit Collection")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSaving {
                         ProgressView()
                     } else {
                         Button("Save") { save() }
-                            .disabled(trimmedTitle.isEmpty)
+                            .disabled(trimmedTitle.isEmpty || isPreparingCover || (isPublic != collection.isPublic && model.isSyncing))
                     }
                 }
             }
-            .alert(
-                pendingGate == .attestation ? "Publish a household-shared collection?" : "Accept the Terms of Service",
-                isPresented: Binding(get: { pendingGate != nil }, set: { if !$0 { pendingGate = nil } }),
-                presenting: pendingGate
-            ) { gate in
-                switch gate {
-                case .terms:
-                    Button("Accept & Publish") { acceptTermsAndRetry() }
-                case .attestation:
-                    Button("I Agree") { attestAndRetry() }
+            .sheet(item: $pendingGate, onDismiss: submitGate) { gate in
+                NavigationStack {
+                    List {
+                        if gate == .terms {
+                            NavigationLink("Terms of Service") { LegalDocView(doc: LegalContent.doc(.terms)) }
+                            NavigationLink("Acceptable Use Policy") { LegalDocView(doc: LegalContent.doc(.aup)) }
+                        } else {
+                            Text(Self.attestationText)
+                        }
+                    }
+                    .navigationTitle(gate == .terms ? "Review Publishing Terms" : "Publish to Discover")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { pendingGate = nil }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(gate == .terms ? "Accept & Publish" : "I Agree") {
+                                acceptedGate = gate
+                                pendingGate = nil
+                            }
+                        }
+                    }
                 }
-                Button("Cancel", role: .cancel) { isPublic = collection.isPublic }
-            } message: { gate in
-                switch gate {
-                case .terms:
-                    Text("Publishing requires accepting the current CookYourBooks Terms of Service and Acceptable Use Policy.")
-                case .attestation:
-                    Text(Self.attestationText)
-                }
+                #if os(macOS)
+                .frame(minWidth: 440, minHeight: 260)
+                #endif
             }
         }
+        .interactiveDismissDisabled(isSaving)
+        #if os(macOS)
         .frame(minWidth: 420, minHeight: 480)
+        #endif
         .onAppear(perform: seed)
     }
 
@@ -145,73 +161,107 @@ struct EditCollectionSheet: View {
         description = collection.description ?? ""
         sourceUrl = collection.sourceUrl ?? ""
         isPublic = collection.isPublic
+        savedCoverPath = collection.coverImagePath
     }
 
-    private func edited(coverPath: String?, isPublic: Bool) -> RecipeCollection {
-        let isBook = collection.sourceType == .publishedBook
+    private func edited(_ current: RecipeCollection, coverPath: String?) -> RecipeCollection {
+        let original = lastSavedFields ?? collection
+        let isBook = current.sourceType == .publishedBook
+        let changedISBN = isBook && isbn != (original.isbn ?? "")
+        let changedYear = isBook && publicationYear != (original.publicationYear.map(String.init) ?? "")
         return RecipeCollection(
-            id: collection.id,
-            ownerId: collection.ownerId,
-            title: trimmedTitle,
-            sourceType: collection.sourceType,
+            id: current.id,
+            ownerId: current.ownerId,
+            title: title == original.title ? current.title : trimmedTitle,
+            sourceType: current.sourceType,
             coverImagePath: coverPath,
-            isPublic: isPublic,
-            forkedFrom: collection.forkedFrom,
-            moderationState: collection.moderationState,
-            moderationReason: collection.moderationReason,
-            sharedWithHouseholdId: collection.sharedWithHouseholdId,
-            author: isBook ? author.nilIfEmpty : collection.author,
-            isbn: isBook ? isbn.nilIfEmpty.map { SupabaseClient.normalizeIsbn($0) ?? $0 } : collection.isbn,
-            publisher: isBook ? publisher.nilIfEmpty : collection.publisher,
-            publicationYear: isBook
+            isPublic: current.isPublic,
+            forkedFrom: current.forkedFrom,
+            moderationState: current.moderationState,
+            moderationReason: current.moderationReason,
+            sharedWithHouseholdId: current.sharedWithHouseholdId,
+            author: isBook && author != (original.author ?? "") ? author.nilIfEmpty : current.author,
+            isbn: changedISBN ? isbn.nilIfEmpty.map { SupabaseClient.normalizeIsbn($0) ?? $0 } : current.isbn,
+            publisher: isBook && publisher != (original.publisher ?? "") ? publisher.nilIfEmpty : current.publisher,
+            publicationYear: changedYear
                 ? Int(publicationYear.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil }
-                : collection.publicationYear,
-            description: collection.sourceType == .personal ? description.nilIfEmpty : collection.description,
-            notes: collection.notes,
-            sourceUrl: collection.sourceType == .website ? sourceUrl.nilIfEmpty : collection.sourceUrl,
-            dateAccessed: collection.dateAccessed,
-            siteName: collection.siteName
+                : current.publicationYear,
+            description: current.sourceType == .personal && description != (original.description ?? "")
+                ? description.nilIfEmpty : current.description,
+            notes: current.notes,
+            sourceUrl: current.sourceType == .website && sourceUrl != (original.sourceUrl ?? "")
+                ? sourceUrl.nilIfEmpty : current.sourceUrl,
+            dateAccessed: current.dateAccessed,
+            siteName: current.siteName
         )
     }
 
     private func save() {
-        guard let repo = model.repository, !trimmedTitle.isEmpty else { return }
+        guard let repo = model.repository, !trimmedTitle.isEmpty, !isSaving, !isPreparingCover else { return }
+        let owner = model.currentOwnerId
+        let requestedVisibility = isPublic == collection.isPublic ? nil : isPublic
         isSaving = true
         errorMessage = nil
         Task {
             defer { isSaving = false }
             do {
+                let initial = try currentCollection(in: repo, owner: owner)
                 let cover = try await model.resolveCoverPath(
+                    ownerId: owner,
                     entityId: collection.id,
-                    existing: collection.coverImagePath,
+                    existing: initial.coverImagePath,
                     staged: stagedCover,
                     removeExisting: removeCover
                 )
-                // Persist field edits with the *current* visibility; a visibility
-                // change is applied server-first below so ToS / attestation
-                // rejections surface here instead of wedging the outbox.
-                try repo.saveCollection(edited(coverPath: cover, isPublic: collection.isPublic), ownerId: model.currentOwnerId)
-                model.refreshOutboxCount()
+                let current = try currentCollection(in: repo, owner: owner)
+                let newCover = stagedCover == nil && !removeCover ? current.coverImagePath : cover
+                let update = edited(current, coverPath: newCover)
+                if update != current {
+                    try repo.saveCollection(update, ownerId: owner)
+                    model.refreshOutboxCount()
+                }
+                lastSavedFields = update
+                savedCoverPath = newCover
                 stagedCover = nil
                 removeCover = false
 
-                if isPublic != collection.isPublic {
-                    try await applyVisibility()
-                } else {
-                    dismiss()
+                if let requestedVisibility, requestedVisibility != current.isPublic {
+                    try await applyVisibility(requestedVisibility, in: repo, owner: owner, flush: true)
+                } else if isOnline, current.coverImagePath != newCover, !model.isSyncing {
+                    await model.syncNow()
                 }
+                await removeOldCover(current.coverImagePath, replacement: newCover, in: repo, owner: owner)
+                if pendingGate == nil { dismiss() }
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    /// Push pending edits so the row exists server-side, flip `is_public` there,
-    /// then mirror it locally.
-    private func applyVisibility() async throws {
-        await model.syncNow()
+    private func currentCollection(in repo: LibraryRepository, owner: String) throws -> RecipeCollection {
+        guard model.repository === repo, model.currentOwnerId == owner,
+              let record = try repo.fetchCollectionRecord(id: collection.id), !record.deleted else {
+            throw LibraryParityError.collectionNotFound
+        }
+        guard record.ownerId == owner, record.sharedWithHouseholdId == nil else {
+            throw LibraryParityError.collectionNotWritable
+        }
+        return record.toDomain()
+    }
+
+    /// Flush older collection writes before applying the online visibility edit.
+    private func applyVisibility(_ requested: Bool, in repo: LibraryRepository, owner: String, flush: Bool) async throws {
+        if flush, try repo.hasPendingCollectionWrite(id: collection.id) { await model.syncNow() }
+        _ = try currentCollection(in: repo, owner: owner)
+        guard !model.isSyncing, try !repo.hasPendingCollectionWrite(id: collection.id) else {
+            throw SupabaseError.invalidResponse(model.lastSyncError ?? "The collection still has changes to sync. Try again after sync finishes.")
+        }
+
+        model.isSyncing = true
+        defer { model.isSyncing = false }
+        let updatedAt: Int64
         do {
-            try await model.supabaseClient.setCollectionPublic(collectionId: collection.id, isPublic: isPublic)
+            updatedAt = try await model.supabaseClient.setCollectionPublic(collectionId: collection.id, isPublic: requested)
         } catch let error where SupabaseClient.isTosNotAcceptedError(error) {
             pendingGate = .terms
             return
@@ -219,62 +269,45 @@ struct EditCollectionSheet: View {
             pendingGate = .attestation
             return
         }
-        guard let repo = model.repository, let current = try repo.fetchCollection(id: collection.id) else {
-            dismiss()
-            return
-        }
-        try repo.saveCollection(
-            RecipeCollection(
-                id: current.id,
-                ownerId: current.ownerId,
-                title: current.title,
-                sourceType: current.sourceType,
-                coverImagePath: current.coverImagePath,
-                isPublic: isPublic,
-                forkedFrom: current.forkedFrom,
-                moderationState: current.moderationState,
-                moderationReason: current.moderationReason,
-                sharedWithHouseholdId: current.sharedWithHouseholdId,
-                author: current.author,
-                isbn: current.isbn,
-                publisher: current.publisher,
-                publicationYear: current.publicationYear,
-                description: current.description,
-                notes: current.notes,
-                sourceUrl: current.sourceUrl,
-                dateAccessed: current.dateAccessed,
-                siteName: current.siteName
-            ),
-            ownerId: model.currentOwnerId
-        )
-        model.refreshOutboxCount()
-        dismiss()
+        _ = try currentCollection(in: repo, owner: owner)
+        try repo.mirrorCollectionVisibility(id: collection.id, ownerId: owner, isPublic: requested, updatedAt: updatedAt)
     }
 
-    private func retryVisibility(after step: @escaping @Sendable @MainActor () async throws -> Void) {
+    private func submitGate() {
+        guard let gate = acceptedGate, let repo = model.repository else {
+            isPublic = collection.isPublic
+            return
+        }
+        acceptedGate = nil
+        let owner = model.currentOwnerId
         isSaving = true
         errorMessage = nil
         Task {
             defer { isSaving = false }
             do {
-                try await step()
-                try await applyVisibility()
+                _ = try currentCollection(in: repo, owner: owner)
+                switch gate {
+                case .terms:
+                    try await model.supabaseClient.acceptCurrentTos(version: LegalContent.currentTosVersion)
+                case .attestation:
+                    try await model.supabaseClient.attestPublicShare(collectionId: collection.id, attestation: Self.attestationText)
+                }
+                try await applyVisibility(true, in: repo, owner: owner, flush: false)
+                if pendingGate == nil { dismiss() }
             } catch {
-                isPublic = collection.isPublic
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    private func acceptTermsAndRetry() {
-        let client = model.supabaseClient
-        retryVisibility { try await client.acceptCurrentTos() }
-    }
-
-    private func attestAndRetry() {
-        let client = model.supabaseClient
-        let id = collection.id
-        retryVisibility { try await client.attestPublicShare(collectionId: id, attestation: Self.attestationText) }
+    private func removeOldCover(_ oldPath: String?, replacement: String?, in repo: LibraryRepository, owner: String) async {
+        guard let oldPath, oldPath != replacement,
+              oldPath.hasPrefix("\(owner)/collections/\(collection.id)-"),
+              isOnline, model.repository === repo, model.currentOwnerId == owner,
+              (try? repo.hasPendingCollectionWrite(id: collection.id)) == false,
+              (try? await model.supabaseClient.collectionHasCoverPath(collectionId: collection.id, path: replacement)) == true,
+              model.repository === repo, model.currentOwnerId == owner else { return }
+        try? await model.supabaseClient.removeCoverObjects(paths: [oldPath, SupabaseClient.thumbPath(for: oldPath)])
     }
 }
 
@@ -295,13 +328,11 @@ struct CollectionNoteEditor: View {
     @State private var confirmingDelete = false
     @State private var didSeed = false
 
-    private var parsedPages: [Int]? {
-        let pages = pagesText
-            .split(whereSeparator: { $0 == "," || $0 == " " })
-            .compactMap { Int($0) }
-            .filter { $0 > 0 }
-        return pages.isEmpty ? nil : pages
+    private var pageTokens: [Substring] {
+        pagesText.split(whereSeparator: { $0 == "," || $0.isWhitespace })
     }
+
+    private var parsedPages: [Int] { pageTokens.compactMap { Int($0) } }
 
     var body: some View {
         NavigationStack {
@@ -346,7 +377,9 @@ struct CollectionNoteEditor: View {
                 Button("Delete", role: .destructive) { delete() }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 400, minHeight: 420)
+        #endif
         .onAppear {
             guard !didSeed else { return }
             didSeed = true
@@ -357,7 +390,13 @@ struct CollectionNoteEditor: View {
     }
 
     private func save() {
-        guard let repo = model.repository else { return }
+        guard !readOnly, let repo = model.repository else { return }
+        let pages = parsedPages
+        // Preserve signed page values already stored in older imports.
+        guard pages.count == pageTokens.count else {
+            errorMessage = "Enter page numbers separated by spaces or commas."
+            return
+        }
         let owner = model.currentOwnerId
         let note = CollectionNote(
             id: existing?.id ?? UUID().uuidString.lowercased(),
@@ -366,11 +405,12 @@ struct CollectionNoteEditor: View {
             importItemId: existing?.importItemId,
             title: title,
             body: bodyText,
-            pageNumbers: parsedPages,
+            pageNumbers: pages.isEmpty ? nil : pages,
             sourceImageText: existing?.sourceImageText,
             sortOrder: existing?.sortOrder ?? nextSortOrder
         )
         do {
+            try verifyWritableCollection(repo, owner: owner)
             try repo.saveCollectionNote(note, ownerId: owner)
             model.refreshOutboxCount()
             dismiss()
@@ -380,8 +420,9 @@ struct CollectionNoteEditor: View {
     }
 
     private func delete() {
-        guard let repo = model.repository, let existing else { return }
+        guard !readOnly, let repo = model.repository, let existing else { return }
         do {
+            try verifyWritableCollection(repo, owner: model.currentOwnerId)
             try repo.deleteCollectionNote(id: existing.id)
             model.refreshOutboxCount()
             dismiss()
@@ -389,4 +430,15 @@ struct CollectionNoteEditor: View {
             errorMessage = error.localizedDescription
         }
     }
+
+    private func verifyWritableCollection(_ repo: LibraryRepository, owner: String) throws {
+        guard let collection = try repo.fetchCollectionRecord(id: collectionId), !collection.deleted else {
+            throw LibraryParityError.collectionNotFound
+        }
+        guard collection.ownerId == owner, collection.sharedWithHouseholdId == nil,
+              existing.map({ $0.ownerId == owner && $0.sharedWithHouseholdId == nil }) != false else {
+            throw LibraryParityError.collectionNotWritable
+        }
+    }
+
 }

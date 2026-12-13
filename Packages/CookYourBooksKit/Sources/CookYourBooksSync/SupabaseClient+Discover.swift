@@ -187,7 +187,7 @@ extension SupabaseClient {
     /// `COVER_CACHE_CONTROL` as storage-js sends it (`max-age=<value>`).
     static let coverCacheControl = "max-age=31536000, immutable"
 
-    private static let snakeDecoder = JSONDecoder()
+    private static let readPageSize = 200
 
     // MARK: - Discover
 
@@ -203,24 +203,23 @@ extension SupabaseClient {
             items.append(URLQueryItem(name: "source_type", value: "eq.\(sourceType)"))
         }
         if let search = search?.trimmingCharacters(in: .whitespacesAndNewlines), !search.isEmpty {
-            items.append(URLQueryItem(name: "title", value: "ilike.%\(search)%"))
+            items.append(URLQueryItem(name: "title", value: "imatch.\(Self.literalSearchPattern(search))"))
         }
-        items.append(URLQueryItem(name: "order", value: "title.asc"))
+        items.append(URLQueryItem(name: "order", value: "title.asc,id.asc"))
         items.append(URLQueryItem(name: "offset", value: String(max(0, offset))))
         items.append(URLQueryItem(name: "limit", value: String(max(1, limit))))
-        let data = try await restSelect(table: "public_collections", queryItems: items)
-        return try Self.snakeDecoder.decode([PublicCollectionSummary].self, from: data)
+        let data = try await discoverSelect(table: "public_collections", queryItems: items)
+        return try JSONDecoder().decode([PublicCollectionSummary].self, from: data)
     }
 
     /// Recipes inside a public collection (RLS admits rows whose parent is public).
     public func listPublicRecipes(collectionId: String) async throws -> [PublicRecipePreview] {
-        let items = [
-            URLQueryItem(name: "select", value: "id,collection_id,title,sort_order,description,time_estimate,page_numbers,has_content"),
+        try await discoverSelectAll(table: "recipes", queryItems: [
+            URLQueryItem(name: "select", value: "id,collection_id,title,sort_order,description,time_estimate,page_numbers,has_content,recipe_collections!inner()"),
             URLQueryItem(name: "collection_id", value: "eq.\(collectionId)"),
-            URLQueryItem(name: "order", value: "sort_order.asc,title.asc"),
-        ]
-        let data = try await restSelect(table: "recipes", queryItems: items)
-        return try Self.snakeDecoder.decode([PublicRecipePreview].self, from: data)
+            URLQueryItem(name: "recipe_collections.is_public", value: "eq.true"),
+            URLQueryItem(name: "order", value: "sort_order.asc,title.asc,id.asc"),
+        ])
     }
 
     /// `fork_collection(source_collection_id)` → the new collection id. Callers
@@ -238,7 +237,7 @@ extension SupabaseClient {
 
     public func listBlockedUsers() async throws -> [BlockedUser] {
         let data = try await rpc("list_my_blocks", jsonBody: Data("{}".utf8))
-        return try Self.snakeDecoder.decode([BlockedUser].self, from: data)
+        return try JSONDecoder().decode([BlockedUser].self, from: data)
     }
 
     /// Blocks whoever owns this public collection. The owner id is never exposed
@@ -271,33 +270,36 @@ extension SupabaseClient {
         return nil
     }
 
-    /// Escapes `%`/`_` for ILIKE and drops characters that would break a
-    /// PostgREST `or=(…)` list.
-    static func ilikeTerm(_ raw: String) -> String {
-        var out = ""
-        for ch in raw.trimmingCharacters(in: .whitespacesAndNewlines) {
-            switch ch {
-            case "%", "_": out += "\\\(ch)"
-            case ",", "(", ")": out += " "
-            default: out.append(ch)
-            }
+    /// PostgREST maps every asterisk in LIKE values to a wildcard. A quoted,
+    /// escaped regex keeps literal substring matching for all title characters.
+    private static func literalSearchPattern(_ input: String) -> String {
+        let metacharacters = Set(#"\.^$|?*+()[]{}"#)
+        return input.reduce(into: "") { pattern, character in
+            if metacharacters.contains(character) { pattern.append("\\") }
+            pattern.append(character)
         }
-        return out
     }
 
-    /// `global_cookbooks` search over title / author / isbn (public-readable).
-    public func lookupGlobalCookbooks(query: String?) async throws -> [GlobalCookbookSummary] {
+    private static func quotedFilterValue(_ value: String) -> String {
+        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    /// `global_cookbooks` search over title, author and ISBN (public-readable).
+    public func lookupGlobalCookbooks(query: String?, limit: Int = 50, offset: Int = 0) async throws -> [GlobalCookbookSummary] {
         var items = [
             URLQueryItem(name: "select", value: "id,isbn,title,author,publisher,publication_year,cover_image_path"),
-            URLQueryItem(name: "order", value: "title.asc"),
-            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "order", value: "title.asc,id.asc"),
+            URLQueryItem(name: "limit", value: String(max(1, limit))),
+            URLQueryItem(name: "offset", value: String(max(0, offset))),
         ]
-        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let like = "%\(Self.ilikeTerm(query))%"
-            items.append(URLQueryItem(name: "or", value: "(title.ilike.\(like),author.ilike.\(like),isbn.ilike.\(like))"))
+        if let term = query?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty {
+            let value = Self.quotedFilterValue(Self.literalSearchPattern(term))
+            items.append(URLQueryItem(name: "or", value: "(title.imatch.\(value),author.imatch.\(value),isbn.imatch.\(value))"))
         }
-        let data = try await restSelect(table: "global_cookbooks", queryItems: items)
-        return try Self.snakeDecoder.decode([GlobalCookbookSummary].self, from: data)
+        let data = try await discoverSelect(table: "global_cookbooks", queryItems: items)
+        return try JSONDecoder().decode([GlobalCookbookSummary].self, from: data)
     }
 
     /// Exact lookup by normalized ISBN (web `findCookbookByIsbn`). `nil` on bad input or no match.
@@ -308,18 +310,37 @@ extension SupabaseClient {
             URLQueryItem(name: "isbn", value: "eq.\(isbn)"),
             URLQueryItem(name: "limit", value: "1"),
         ]
-        let data = try await restSelect(table: "global_cookbooks", queryItems: items)
-        return try Self.snakeDecoder.decode([GlobalCookbookSummary].self, from: data).first
+        let data = try await discoverSelect(table: "global_cookbooks", queryItems: items)
+        return try JSONDecoder().decode([GlobalCookbookSummary].self, from: data).first
     }
 
     public func listGlobalTocEntries(cookbookId: String) async throws -> [GlobalTocEntry] {
-        let items = [
+        try await discoverSelectAll(table: "global_toc_entries", queryItems: [
             URLQueryItem(name: "select", value: "title,page_number,sort_order"),
             URLQueryItem(name: "cookbook_id", value: "eq.\(cookbookId)"),
-            URLQueryItem(name: "order", value: "sort_order.asc"),
-        ]
-        let data = try await restSelect(table: "global_toc_entries", queryItems: items)
-        return try Self.snakeDecoder.decode([GlobalTocEntry].self, from: data)
+            URLQueryItem(name: "order", value: "sort_order.asc,id.asc"),
+        ])
+    }
+
+    private func discoverSelect(table: String, queryItems: [URLQueryItem]) async throws -> Data {
+        let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: queryItems)
+        let response = try await send(method: "GET", url: url, body: nil, requireAuth: session?.accessToken.isEmpty == false)
+        return response.body
+    }
+
+    private func discoverSelectAll<Row: Decodable & Sendable>(table: String, queryItems: [URLQueryItem]) async throws -> [Row] {
+        var result: [Row] = []
+        while true {
+            try Task.checkCancellation()
+            let items = queryItems + [
+                URLQueryItem(name: "offset", value: String(result.count)),
+                URLQueryItem(name: "limit", value: String(Self.readPageSize)),
+            ]
+            let data = try await discoverSelect(table: table, queryItems: items)
+            let page = try JSONDecoder().decode([Row].self, from: data)
+            result.append(contentsOf: page)
+            if page.count < Self.readPageSize { return result }
+        }
     }
 
     /// Seeds a local collection with placeholder recipes from a catalog cookbook's
@@ -369,24 +390,18 @@ extension SupabaseClient {
     /// Uploads an already-downscaled JPEG as a collection cover to the public
     /// `covers` bucket at `<owner>/collections/<id>-<hash>.jpg` and returns the
     /// path to store in `cover_image_path`. A thumbnail (if given) is uploaded
-    /// best-effort; a replaced `previousPath` is removed best-effort.
+    /// best-effort. The caller can remove replaced objects after persisting the path.
     public func uploadCoverImage(
         ownerId: String,
         entityId: String,
         jpegData: Data,
         thumbnailJpegData: Data? = nil,
-        kind: String = "collections",
-        previousPath: String? = nil
+        kind: String = "collections"
     ) async throws -> String {
         let path = Self.coverObjectKey(prefix: "\(ownerId)/\(kind)", id: entityId, bytes: jpegData, ext: "jpg")
         try await uploadCoverObject(path: path, data: jpegData)
         if let thumbnailJpegData {
             try? await uploadCoverObject(path: Self.thumbPath(for: path), data: thumbnailJpegData)
-        }
-        // Only ever remove our own objects (a cover may point at a shared
-        // catalog image, which storage RLS wouldn't let us delete anyway).
-        if let previousPath, previousPath != path, previousPath.hasPrefix("\(ownerId)/") {
-            try? await removeCoverObjects(paths: [previousPath, Self.thumbPath(for: previousPath)])
         }
         return path
     }
@@ -414,6 +429,17 @@ extension SupabaseClient {
         _ = try await send(method: "DELETE", url: url, body: body, requireAuth: true)
     }
 
+    /// Checks that a replacement or removal reached the server before deleting the old object.
+    public func collectionHasCoverPath(collectionId: String, path: String?) async throws -> Bool {
+        struct CoverRow: Decodable { let cover_image_path: String? }
+        let data = try await restSelect(table: "recipe_collections", queryItems: [
+            URLQueryItem(name: "id", value: "eq.\(collectionId)"),
+            URLQueryItem(name: "select", value: "cover_image_path"),
+        ])
+        guard let row = try JSONDecoder().decode([CoverRow].self, from: data).first else { return false }
+        return row.cover_image_path == path
+    }
+
     // MARK: - ToS + public-share attestation
 
     /// `accept_tos(p_version)`.
@@ -422,9 +448,7 @@ extension SupabaseClient {
         try await rpc("accept_tos", jsonBody: body)
     }
 
-    /// `attest_public_share(p_collection_id, p_attestation)` — bumps
-    /// `last_share_attested_at` so the cascade trigger admits the `is_public`
-    /// flip of a household-shared collection within the next 5 minutes.
+    /// `attest_public_share(p_collection_id, p_attestation)`.
     public func attestPublicShare(collectionId: String, attestation: String) async throws {
         let body = try JSONSerialization.data(withJSONObject: [
             "p_collection_id": collectionId,
@@ -438,13 +462,14 @@ extension SupabaseClient {
     /// FIFO outbox with a permanently-failing `collection_save`. The collection
     /// must already exist server-side (push pending edits first). Throws
     /// `SupabaseError.invalidResponse` when no row matched.
-    public func setCollectionPublic(collectionId: String, isPublic: Bool) async throws {
+    @discardableResult
+    public func setCollectionPublic(collectionId: String, isPublic: Bool) async throws -> Int64 {
         let url = Self.restURL(
             base: config.url,
             path: "rest/v1/recipe_collections",
             queryItems: [
                 URLQueryItem(name: "id", value: "eq.\(collectionId)"),
-                URLQueryItem(name: "select", value: "id"),
+                URLQueryItem(name: "select", value: "is_public,updated_at"),
             ]
         )
         let body = try JSONSerialization.data(withJSONObject: ["is_public": isPublic])
@@ -455,10 +480,17 @@ extension SupabaseClient {
             body: body,
             requireAuth: true
         )
-        let rows = (try? JSONSerialization.jsonObject(with: resp.body)) as? [Any]
-        if rows?.isEmpty ?? true {
-            throw SupabaseError.invalidResponse("Collection isn't on the server yet — sync, then try again.")
+        struct VisibilityRow: Decodable {
+            let is_public: Bool
+            let updated_at: String
         }
+        guard let row = try JSONDecoder().decode([VisibilityRow].self, from: resp.body).first else {
+            throw SupabaseError.invalidResponse("The collection isn't available to update on the server.")
+        }
+        guard row.is_public == isPublic, let date = parseSupabaseTimestamp(row.updated_at) else {
+            throw SupabaseError.invalidResponse("The server did not confirm the requested visibility.")
+        }
+        return Int64(date.timeIntervalSince1970 * 1000)
     }
 
     /// True iff the error came from the `require_current_tos()` guard (web `isTosNotAcceptedError`).

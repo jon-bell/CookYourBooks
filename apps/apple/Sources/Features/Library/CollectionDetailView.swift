@@ -84,7 +84,9 @@ struct CollectionDetailView: View {
     @State private var didLoad = false
 
     /// A co-member's household-shared collection is read-only.
-    private var isReadOnly: Bool { collection?.sharedWithHouseholdId != nil }
+    private var isReadOnly: Bool {
+        collection?.ownerId != model.currentOwnerId || collection?.sharedWithHouseholdId != nil
+    }
 
     private var visibleCards: [RecipeCard] {
         let matched = cards.filter { card in
@@ -101,7 +103,7 @@ struct CollectionDetailView: View {
     }
 
     private var moveTargets: [CollectionSummary] {
-        model.collectionSummaries.filter { $0.id != collectionId && !$0.isHouseholdShared }
+        model.collectionSummaries.filter { $0.id != collectionId && $0.ownerId == model.currentOwnerId && !$0.isHouseholdShared }
     }
 
     var body: some View {
@@ -133,7 +135,10 @@ struct CollectionDetailView: View {
             CollectionNoteEditor(collectionId: collectionId, existing: nil, nextSortOrder: (notes.map(\.sortOrder).max() ?? -1) + 1, readOnly: false)
         }
         .sheet(item: $editingNote, onDismiss: load) { note in
-            CollectionNoteEditor(collectionId: collectionId, existing: note, nextSortOrder: note.sortOrder, readOnly: isReadOnly)
+            CollectionNoteEditor(
+                collectionId: collectionId, existing: note, nextSortOrder: note.sortOrder,
+                readOnly: isReadOnly || note.ownerId != model.currentOwnerId || note.sharedWithHouseholdId != nil
+            )
         }
         .confirmationDialog(
             "Delete \"\(collection?.title ?? "this collection")\"?",
@@ -147,14 +152,14 @@ struct CollectionDetailView: View {
             Text("This removes the collection and every recipe in it from all your devices.")
         }
         .confirmationDialog(
-            "Delete \"\(recipePendingDelete?.title ?? "recipe")\"?",
+            "Delete Recipe?",
             isPresented: Binding(get: { recipePendingDelete != nil }, set: { if !$0 { recipePendingDelete = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Recipe", role: .destructive) {
-                if let card = recipePendingDelete { deleteRecipe(card) }
-                recipePendingDelete = nil
-            }
+            titleVisibility: .visible,
+            presenting: recipePendingDelete
+        ) { card in
+            Button("Delete Recipe", role: .destructive) { deleteRecipe(card) }
+        } message: { card in
+            Text("Delete \"\(card.title)\" from this collection?")
         }
         .sheet(item: $movingRecipe, onDismiss: load) { card in
             MoveRecipeSheet(card: card, targets: moveTargets)
@@ -169,8 +174,8 @@ struct CollectionDetailView: View {
                 ContentUnavailableView("Collection Not Found", systemImage: "questionmark.folder", description: Text("It may have been deleted on another device."))
             }
         }
-        .task(id: collectionId) { load() }
-        .onChange(of: model.collectionSummaries) { _, _ in load() }
+        .onLibraryChanges(model, onError: { errorMessage = $0 }) { _ in load() }
+        .id(collectionId)
     }
 
     // MARK: Sections
@@ -199,7 +204,7 @@ struct CollectionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .swipeActions(edge: .trailing) {
-                        if !isReadOnly {
+                        if canEdit(note) {
                             Button(role: .destructive) {
                                 deleteNote(note)
                             } label: {
@@ -208,7 +213,7 @@ struct CollectionDetailView: View {
                         }
                     }
                     .contextMenu {
-                        if !isReadOnly {
+                        if canEdit(note) {
                             Button("Edit Note", systemImage: "pencil") { editingNote = note }
                             Button("Delete Note", systemImage: "trash", role: .destructive) { deleteNote(note) }
                         }
@@ -342,24 +347,51 @@ struct CollectionDetailView: View {
                 Divider()
                 Button("Edit Collection", systemImage: "pencil") { showingEditCollection = true }
                 Button("Delete Collection", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                    .disabled(model.isSyncing)
             } label: {
                 Label("Actions", systemImage: "ellipsis.circle")
             }
-            .disabled(isReadOnly || collection == nil)
+            .disabled(isReadOnly)
         }
+        #if os(iOS)
+        if canReorder && cards.count > 1 {
+            ToolbarItem(placement: .automatic) { EditButton() }
+        }
+        #endif
     }
 
     // MARK: Actions
 
     private func load() {
         guard let repo = model.repository else { return }
-        collection = try? repo.fetchCollection(id: collectionId)
-        cards = (try? repo.listRecipeCards(collectionId: collectionId)) ?? []
-        notes = (try? repo.listCollectionNotes(collectionId: collectionId)) ?? []
-        didLoad = true
+        do {
+            let record = try repo.fetchCollectionRecord(id: collectionId)
+            let visible = record.flatMap { row -> CollectionRecord? in
+                guard !row.deleted, row.ownerId == model.currentOwnerId
+                    || (row.sharedWithHouseholdId != nil && row.sharedWithHouseholdId == model.session?.householdId)
+                else { return nil }
+                return row
+            }
+            collection = visible?.toDomain()
+            cards = try visible.map { _ in try repo.listRecipeCards(collectionId: collectionId) } ?? []
+            notes = try visible.map { _ in
+                try repo.listCollectionNotes(collectionId: collectionId).filter { note in
+                    note.ownerId == model.currentOwnerId || (note.sharedWithHouseholdId != nil
+                        && note.sharedWithHouseholdId == model.session?.householdId)
+                }
+            } ?? []
+            didLoad = true
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func canEdit(_ note: CollectionNote) -> Bool {
+        !isReadOnly && note.ownerId == model.currentOwnerId && note.sharedWithHouseholdId == nil
     }
 
     private func perform(_ action: () throws -> Void) {
+        guard !isReadOnly else { return }
         do {
             try action()
             model.refreshOutboxCount()
@@ -380,17 +412,26 @@ struct CollectionDetailView: View {
     }
 
     private func deleteRecipe(_ card: RecipeCard) {
-        perform { try model.repository?.deleteRecipe(id: card.id) }
+        guard !model.isSyncing else {
+            errorMessage = "Try deleting the recipe again after sync finishes."
+            return
+        }
+        perform { try model.repository?.deleteRecipe(id: card.id, ownerId: model.currentOwnerId) }
     }
 
     private func deleteNote(_ note: CollectionNote) {
+        guard canEdit(note) else { return }
         perform { try model.repository?.deleteCollectionNote(id: note.id) }
     }
 
     private func deleteCollection() {
-        guard let repo = model.repository else { return }
+        guard !isReadOnly, let repo = model.repository else { return }
+        guard !model.isSyncing else {
+            errorMessage = "Try deleting the collection again after sync finishes."
+            return
+        }
         do {
-            try repo.deleteCollection(id: collectionId)
+            try repo.deleteCollection(id: collectionId, ownerId: model.currentOwnerId)
             model.refreshOutboxCount()
             if model.selectedSidebarItem == .collection(collectionId) {
                 model.selectedSidebarItem = .library
@@ -405,16 +446,13 @@ struct CollectionDetailView: View {
 // MARK: - Header
 
 private struct CollectionHeader: View {
-    @Environment(AppModel.self) private var model
     let collection: RecipeCollection
     let cards: [RecipeCard]
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             if let cover = collection.coverImagePath, !cover.isEmpty {
-                AsyncImage(url: model.supabaseClient.config.coverImageURL(path: cover, width: 240)) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
+                RemoteCoverImage(path: cover, width: 240) {
                     Color.orange.opacity(0.12)
                 }
                 .frame(width: 72, height: 96)
@@ -427,7 +465,8 @@ private struct CollectionHeader: View {
                 if let description = collection.description, !description.isEmpty {
                     Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(4)
                 }
-                if let url = collection.sourceUrl, let link = URL(string: url) {
+                if let url = collection.sourceUrl, let link = URL(string: url),
+                   let scheme = link.scheme?.lowercased(), ["http", "https"].contains(scheme), link.host != nil {
                     Link(url, destination: link).font(.caption).lineLimit(1)
                 }
                 HStack(spacing: 10) {
@@ -472,6 +511,11 @@ private struct MoveRecipeSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.isSyncing)
+                }
+                if model.isSyncing {
+                    Text("Wait for the current sync to finish before moving the recipe.")
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Move \"\(card.title)\"")
@@ -481,12 +525,15 @@ private struct MoveRecipeSheet: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 340, minHeight: 360)
+        #endif
     }
 
     private func move(to target: CollectionSummary) {
+        guard !model.isSyncing, let repo = model.repository else { return }
         do {
-            try model.repository?.moveRecipe(recipeId: card.id, toCollectionId: target.id)
+            try repo.moveRecipe(recipeId: card.id, toCollectionId: target.id, ownerId: model.currentOwnerId)
             model.refreshOutboxCount()
             dismiss()
         } catch {

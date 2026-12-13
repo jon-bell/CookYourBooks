@@ -30,8 +30,8 @@ struct RecentSearchStore {
     static let key = "cookyourbooks.search.recent.v1"
     static let limit = 12
 
-    static func load() -> [String] {
-        UserDefaults.standard.stringArray(forKey: key) ?? []
+    static func load(ownerId: String) -> [String] {
+        UserDefaults.standard.stringArray(forKey: "\(key).\(ownerId)") ?? []
     }
 
     static func remembering(_ raw: String, in current: [String]) -> [String] {
@@ -42,28 +42,48 @@ struct RecentSearchStore {
         return Array(next.prefix(limit))
     }
 
-    static func save(_ items: [String]) {
-        UserDefaults.standard.set(items, forKey: key)
+    static func save(_ items: [String], ownerId: String) {
+        UserDefaults.standard.set(items, forKey: "\(key).\(ownerId)")
     }
 }
 
 struct SearchView: View {
     @Environment(AppModel.self) private var model
     @State private var query = ""
-    @State private var response: SearchResponse?
-    @State private var searchTask: Task<Void, Never>?
+    @State private var searchResult: SearchResult?
+    @State private var libraryRevision = 0
+    @State private var topTagsError: String?
+    @State private var visibleCollections: Set<String> = []
     @State private var scope: SearchScope = .all
     @State private var collectionFilter: String?
-    @State private var recent: [String] = RecentSearchStore.load()
+    @State private var recent: [String] = []
     @State private var topTags: [TagSummary] = []
+    @State private var selectedTag: TagSummary?
 
-    private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private struct SearchRequest: Equatable {
+        let text: String
+        let ownerId: String
+        let revision: Int
+    }
+
+    private struct SearchResult {
+        let request: SearchRequest
+        let response: SearchResponse?
+        let error: String?
+    }
+
+    private var request: SearchRequest {
+        SearchRequest(text: query.trimmingCharacters(in: .whitespacesAndNewlines), ownerId: model.currentOwnerId, revision: libraryRevision)
+    }
+
+    private var currentResult: SearchResult? {
+        searchResult?.request == request ? searchResult : nil
+    }
 
     private var filteredHits: [RecipeSearchHit] {
-        (response?.hits ?? []).filter { hit in
-            guard scope.includes(hit) else { return false }
-            if let collectionFilter, hit.collectionId != collectionFilter { return false }
-            return true
+        (currentResult?.response?.hits ?? []).filter { hit in
+            scope.includes(hit) && visibleCollections.contains(hit.collectionId)
+                && (collectionFilter == nil || hit.collectionId == collectionFilter)
         }
     }
 
@@ -76,33 +96,30 @@ struct SearchView: View {
         VStack(spacing: 0) {
             filterBar
 
-            if let timing = response?.timing, !trimmedQuery.isEmpty {
+            if currentResult?.response != nil, !request.text.isEmpty {
                 HStack {
-                    Text(resultCountLabel(total: timing.hitCount))
+                    Text("\(filteredHits.count) results")
                         .font(.caption.weight(.medium))
                     Spacer()
-                    Text(String(format: "%.1f ms · %@", timing.totalMs, timing.mode.uppercased()))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 6)
                 .background(.bar)
             }
 
-            if trimmedQuery.isEmpty {
+            if request.text.isEmpty {
                 emptyState
-            } else if let response, filteredHits.isEmpty {
-                if response.hits.isEmpty {
-                    ContentUnavailableView.search(text: query)
-                } else {
-                    ContentUnavailableView(
-                        "No Matches in This Filter",
-                        systemImage: "line.3.horizontal.decrease.circle",
-                        description: Text("\(response.hits.count) results are hidden by the current filter.")
-                    )
+            } else if let error = currentResult?.error {
+                ContentUnavailableView {
+                    Label("Search Couldn't Finish", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Retry") { libraryRevision += 1 }
                 }
-            } else if response != nil {
+            } else if currentResult?.response != nil, filteredHits.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else if currentResult?.response != nil {
                 List(filteredHits) { hit in
                     NavigationLink {
                         RecipeDetailView(recipeId: hit.recipeId)
@@ -116,12 +133,27 @@ struct SearchView: View {
             }
         }
         .navigationTitle("Search")
-        .searchable(text: $query, prompt: "Search recipes, ingredients, cookbooks…")
-        .onSubmit(of: .search) { remember(query) }
-        .onChange(of: query) { _, newValue in
-            runSearch(newValue)
+        .searchable(text: $query, prompt: "Search recipes and ingredients")
+        .navigationDestination(item: $selectedTag) { tag in
+            TaggedRecipesView(tag: tag)
         }
-        .task { loadTopTags() }
+        .onSubmit(of: .search) { remember(query) }
+        .task(id: request) { await runSearch(request) }
+        .onChange(of: model.currentOwnerId, initial: true) { _, owner in
+            recent = RecentSearchStore.load(ownerId: owner)
+            collectionFilter = nil
+        }
+        .onLibraryChanges(model, onError: { topTagsError = $0 }) { repo in
+            let owner = model.currentOwnerId
+            let household = model.session?.householdId
+            visibleCollections = try repo.visibleCollectionIDs(ownerId: owner, householdId: household)
+            if let collectionFilter, !visibleCollections.contains(collectionFilter) {
+                self.collectionFilter = nil
+            }
+            libraryRevision += 1
+            topTags = try repo.listAllTagSummaries(ownerId: owner, householdId: household)
+            topTagsError = nil
+        }
     }
 
     // MARK: Filters
@@ -140,7 +172,7 @@ struct SearchView: View {
                         if collectionFilter == nil { Label("All Collections", systemImage: "checkmark") } else { Text("All Collections") }
                     }
                     Divider()
-                    ForEach(model.collectionSummaries) { summary in
+                    ForEach(model.collectionSummaries.filter { visibleCollections.contains($0.id) }) { summary in
                         Button {
                             collectionFilter = summary.id
                         } label: {
@@ -185,12 +217,6 @@ struct SearchView: View {
         .buttonStyle(.plain)
     }
 
-    private func resultCountLabel(total: Int) -> String {
-        let shown = filteredHits.count
-        let cap = total >= HybridSearchEngine.defaultLimit ? "\(total)+" : "\(total)"
-        return shown == total ? "\(cap) results" : "\(shown) of \(cap) results"
-    }
-
     // MARK: Empty state
 
     private var emptyState: some View {
@@ -207,7 +233,7 @@ struct SearchView: View {
                         Spacer()
                         Button("Clear") {
                             recent = []
-                            RecentSearchStore.save([])
+                            RecentSearchStore.save([], ownerId: model.currentOwnerId)
                         }
                         .font(.caption)
                         .buttonStyle(.borderless)
@@ -221,19 +247,18 @@ struct SearchView: View {
                 } label: {
                     Label("Browse by Tag", systemImage: "tag")
                 }
+                if let topTagsError {
+                    Text(topTagsError).font(.caption).foregroundStyle(.secondary)
+                }
                 if !topTags.isEmpty {
                     FlowChips(items: topTags.prefix(12).map { "#\($0.label)" }) { label in
-                        query = String(label.dropFirst())
+                        selectedTag = topTags.first { "#\($0.label)" == label }
                     }
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                 }
             }
 
-            Section {
-                Text("Instant native SQLite FTS5 + semantic vector search across your cookbooks and household recipes.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+
         }
     }
 
@@ -243,32 +268,37 @@ struct SearchView: View {
         let next = RecentSearchStore.remembering(text, in: recent)
         guard next != recent else { return }
         recent = next
-        RecentSearchStore.save(next)
+        RecentSearchStore.save(next, ownerId: model.currentOwnerId)
     }
 
-    private func loadTopTags() {
-        topTags = (try? model.repository?.listAllTagSummaries(ownerId: model.currentOwnerId)) ?? []
+    private func runSearch(_ input: SearchRequest) async {
+        guard !input.text.isEmpty else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+            guard let engine = model.searchEngine, let repo = model.repository else {
+                throw SearchUnavailable()
+            }
+            // Search every visible recipe before applying UI filters. The rank
+            // cutoff must not hide matches from the selected scope or collection.
+            let counts = try repo.listCollectionSummaries(ownerId: input.ownerId)
+            let limit = max(1, counts.reduce(0) { $0 + $1.recipeCount })
+            let result = try await engine.search(ownerId: input.ownerId, query: input.text, limit: limit)
+            guard !Task.isCancelled, input == request else { return }
+            searchResult = SearchResult(request: input, response: result, error: nil)
+            if !result.hits.isEmpty {
+                try await Task.sleep(for: .seconds(2))
+                if input == request { remember(input.text) }
+            }
+        } catch {
+            guard !Task.isCancelled, input == request else { return }
+            searchResult = SearchResult(request: input, response: nil, error: error.localizedDescription)
+        }
     }
 
-    private func runSearch(_ text: String) {
-        searchTask?.cancel()
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            response = nil
-            return
-        }
-        searchTask = Task {
-            try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, let engine = model.searchEngine else { return }
-            let result = try? await engine.search(ownerId: model.currentOwnerId, query: text)
-            guard !Task.isCancelled else { return }
-            response = result
-            // A query that settles for a while counts as a "recent search" too.
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let result, !result.hits.isEmpty else { return }
-            remember(text)
-        }
+    private struct SearchUnavailable: LocalizedError {
+        var errorDescription: String? { "The library is still opening." }
     }
+
 }
 
 private struct SearchHitRow: View {
