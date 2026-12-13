@@ -584,11 +584,24 @@ struct HouseholdAndSettingsTests {
         #expect(try repo.getSyncState(topic: householdTopic).highWaterTs.isEmpty)
         #expect(try repo.countPendingOutbox() == 1)
 
-        let snapshot = MessagePackCodec.encode(.map(["generatedAt": .string(stamp)]))
+        let emptyTable = MessagePackValue.map(["cols": .array([]), "rows": .array([])])
+        let metaSnapshot = MessagePackCodec.encode(.map([
+            "schemaVersion": .int(1),
+            "generatedAt": .string(stamp),
+            "collections": emptyTable,
+            "recipes": emptyTable,
+        ]))
+        let bodiesSnapshot = MessagePackCodec.encode(.map([
+            "schemaVersion": .int(1),
+            "generatedAt": .string(stamp),
+            "recipeBodies": emptyTable,
+        ]))
         let transport = SettingsMockTransport { req in
             switch req.url.lastPathComponent {
             case "house_conversion_upsert": return HTTPResponse(statusCode: 503)
-            case "library-snapshot": return HTTPResponse(statusCode: 200, body: snapshot)
+            case "library-snapshot":
+                let stage = (bodyJSON(req)["stage"] as? String) ?? "meta"
+                return HTTPResponse(statusCode: 200, body: stage == "bodies" ? bodiesSnapshot : metaSnapshot)
             default: return respond([])
             }
         }

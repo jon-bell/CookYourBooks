@@ -41,7 +41,7 @@ jobs:
   capacitor-sync:
     name: Capacitor sync (Linux)
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'sync')
-    runs-on: ubuntu-24.04
+    runs-on: ripley-cloud-linux-x64
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
   ios-check:
     name: Native iOS Simulator build
     if: github.event_name == 'workflow_dispatch' && inputs.platform == 'ios'
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, X64, cyb-mac]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +106,7 @@ jobs:
     runs-on: [self-hosted, macOS, X64, cyb-mac]
     concurrency:
       group: apple-app-store-connect
-      queue: max
+      cancel-in-progress: false
     timeout-minutes: 60
     env:
       LANG: en_US.UTF-8
@@ -169,6 +169,12 @@ jobs:
           openssl pkey -in "$CYB_ASC_KEY_PATH" -noout
 
           security unlock-keychain -p "$MATCH_KEYCHAIN_PASSWORD" "$HOME/Library/Keychains/login.keychain-db"
+          security set-keychain-settings -l "$HOME/Library/Keychains/login.keychain-db"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$MATCH_KEYCHAIN_PASSWORD" \
+            "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 || true
           bundler_version=$(awk '/^BUNDLED WITH$/{getline; print $1}' Gemfile.lock)
           bundle "_${bundler_version}_" exec fastlane "$RELEASE_LANE"
 
@@ -181,7 +187,7 @@ jobs:
     runs-on: [self-hosted, macOS, X64, cyb-mac]
     concurrency:
       group: apple-app-store-connect
-      queue: max
+      cancel-in-progress: false
     timeout-minutes: 60
     env:
       LANG: en_US.UTF-8
@@ -282,7 +288,7 @@ jobs:
   android:
     name: Build Android
     if: github.event_name == 'workflow_dispatch' && inputs.platform == 'android'
-    runs-on: ubuntu-24.04
+    runs-on: ripley-cloud-linux-x64
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

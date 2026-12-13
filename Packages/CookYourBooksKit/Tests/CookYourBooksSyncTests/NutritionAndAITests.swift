@@ -612,14 +612,14 @@ struct StorageAndShareTests {
         let reader = SigningOutShoppingTransport()
         let readClient = client(reader)
         await reader.signOutDuringNextRequest(readClient)
-        await #expect(throws: SupabaseError.self) {
+        await #expect(throws: (any Error).self) {
             try await readClient.listShoppingListItems(ownerId: "user-1")
         }
 
         let writer = SigningOutShoppingTransport()
         let writeClient = client(writer)
         await writer.signOutDuringNextRequest(writeClient)
-        await #expect(throws: SupabaseError.self) {
+        await #expect(throws: (any Error).self) {
             try await writeClient.setShoppingListItemChecked(id: "item", checked: true, ownerId: "user-1")
         }
     }

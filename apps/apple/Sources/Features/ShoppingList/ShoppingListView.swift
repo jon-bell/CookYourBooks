@@ -22,8 +22,8 @@ struct ShoppingListView: View {
     @State private var list = ShoppingList(measured: [], uncountable: [])
     @State private var recipes: [Recipe] = []
     @State private var unloadedRecipeIds: Set<String> = []
-    @State private var checked: Set<String> = ShoppingPrefs.loadSet(ShoppingPrefs.checkedKey)
-    @State private var staples: Set<String> = ShoppingPrefs.loadSet(ShoppingPrefs.pantryKey)
+    @State private var checked: Set<String> = []
+    @State private var staples: Set<String> = []
     @State private var extrasStore = ShoppingExtrasStore.shared
     @State private var newExtraName = ""
     @State private var newExtraQuantity = ""
@@ -73,13 +73,13 @@ struct ShoppingListView: View {
                     Divider()
                     Button("Uncheck All") {
                         checked.removeAll()
-                        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey)
+                        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey(for: model.currentOwnerId))
                     }
                     .disabled(checked.isEmpty)
                     Button("Remove All Recipes", role: .destructive) {
                         model.selectedShoppingRecipeIds.removeAll()
                         checked.removeAll()
-                        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey)
+                        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey(for: model.currentOwnerId))
                     }
                     .disabled(model.selectedShoppingRecipeIds.isEmpty)
                 } label: {
@@ -99,6 +99,10 @@ struct ShoppingListView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "")
+        }
+        .task(id: model.currentOwnerId) {
+            loadScopedPrefs()
+            rebuild()
         }
         .task(id: model.selectedShoppingRecipeIds) { rebuild() }
         .onChange(of: model.lastSyncReport) { _, _ in rebuild() }
@@ -375,13 +379,18 @@ struct ShoppingListView: View {
         let pruned = checked.intersection(live)
         if pruned != checked {
             checked = pruned
-            ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey)
+            ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey(for: model.currentOwnerId))
         }
+    }
+
+    private func loadScopedPrefs() {
+        checked = ShoppingPrefs.loadSet(ShoppingPrefs.checkedKey(for: model.currentOwnerId))
+        staples = ShoppingPrefs.loadSet(ShoppingPrefs.pantryKey(for: model.currentOwnerId))
     }
 
     private func toggleChecked(_ id: String) {
         if checked.contains(id) { checked.remove(id) } else { checked.insert(id) }
-        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey)
+        ShoppingPrefs.saveSet(checked, ShoppingPrefs.checkedKey(for: model.currentOwnerId))
     }
 
     private func addPlanned(days: Int) {
@@ -416,12 +425,12 @@ struct ShoppingListView: View {
     private func addStaple(_ name: String) {
         guard let key = staplesKey(name).trimmedNonEmpty else { return }
         staples.insert(key)
-        ShoppingPrefs.saveSet(staples, ShoppingPrefs.pantryKey)
+        ShoppingPrefs.saveSet(staples, ShoppingPrefs.pantryKey(for: model.currentOwnerId))
     }
 
     private func removeStaple(_ staple: String) {
         staples.remove(staple)
-        ShoppingPrefs.saveSet(staples, ShoppingPrefs.pantryKey)
+        ShoppingPrefs.saveSet(staples, ShoppingPrefs.pantryKey(for: model.currentOwnerId))
     }
 
     private func removeStaple(matching name: String) {
@@ -500,6 +509,9 @@ enum ShoppingPrefs {
     static let checkedKey = "cookyourbooks.shopping.checked.v1"
     static let pantryKey = "cookyourbooks.shopping.pantry.v1"
     static let extrasKey = "cookyourbooks.shopping.extras.v1"
+
+    static func checkedKey(for ownerId: String) -> String { "\(checkedKey).\(ownerId)" }
+    static func pantryKey(for ownerId: String) -> String { "\(pantryKey).\(ownerId)" }
 
     static func loadSet(_ key: String) -> Set<String> {
         Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
