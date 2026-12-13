@@ -19,12 +19,18 @@ struct FeedbackView: View {
 
     @State private var reports: [FeedbackReport] = []
     @State private var loadingReports = false
+    @State private var reportsError: String?
+    @State private var reportsRequest: UUID?
 
     private var isOffline: Bool { model.session?.accessToken.isEmpty != false }
 
+    private var reportBody: String {
+        [title, message].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
     private var canSubmit: Bool {
-        !submitting && !isOffline
-            && !(title + message).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !submitting && !isOffline && !reportBody.isEmpty && reportBody.unicodeScalars.count <= 20_000
     }
 
     var body: some View {
@@ -47,9 +53,13 @@ struct FeedbackView: View {
                     TextEditor(text: $message)
                         .frame(minHeight: 140)
                 }
+                if reportBody.unicodeScalars.count > 20_000 {
+                    SettingsMessage(text: "Reports can be up to 20,000 characters.")
+                }
             } header: {
                 Text("New report")
             }
+            .disabled(submitting)
 
             Section {
                 Toggle("Attach diagnostics", isOn: $includeDiagnostics)
@@ -87,6 +97,8 @@ struct FeedbackView: View {
                 Section {
                     if loadingReports && reports.isEmpty {
                         ProgressView()
+                    } else if let reportsError {
+                        SettingsMessage(text: reportsError)
                     } else if reports.isEmpty {
                         Text("You haven't sent any reports yet.").foregroundStyle(.secondary)
                     }
@@ -162,8 +174,8 @@ struct FeedbackView: View {
         var sync: [String: JSONValue] = [
             "pendingOutbox": .number(Double(model.pendingOutboxCount)),
             "isSyncing": .bool(model.isSyncing),
-            "householdClaim": model.session?.householdId.map(JSONValue.string) ?? .null,
-            "lastError": model.lastSyncError.map(JSONValue.string) ?? .null,
+            "hasHouseholdClaim": .bool(model.session?.householdId != nil),
+            "lastSyncHadError": .bool(model.lastSyncError != nil),
         ]
         if let r = model.lastSyncReport {
             sync["lastReport"] = .object([
@@ -176,8 +188,8 @@ struct FeedbackView: View {
                 "outboxPushed": .number(Double(r.outboxPushed)),
                 "bytesPulled": .number(Double(r.bytesPulled)),
                 "durationMs": .number(r.durationMs.rounded()),
-                "pushError": r.pushError.map(JSONValue.string) ?? .null,
-                "warnings": .array(r.warnings.prefix(20).map(JSONValue.string)),
+                "pushFailed": .bool(r.pushError != nil),
+                "warningCount": .number(Double(r.warnings.count)),
             ])
         }
         return .object([
@@ -199,16 +211,16 @@ struct FeedbackView: View {
     // MARK: - Actions
 
     private func submit() async {
+        guard canSubmit else { return }
         submitting = true
         error = nil
         notice = nil
         defer { submitting = false }
         do {
             try await model.supabaseClient.submitFeedback(
-                category: kind,
-                title: title,
-                description: message,
-                diagnostics: includeDiagnostics ? diagnostics : nil,
+                kind: kind,
+                body: reportBody,
+                payload: includeDiagnostics ? diagnostics : nil,
                 release: AppBuildInfo.release,
                 platform: AppBuildInfo.platform,
                 route: "settings/feedback"
@@ -224,13 +236,20 @@ struct FeedbackView: View {
 
     private func loadReports() async {
         guard !isOffline else { return }
+        let request = UUID()
+        reportsRequest = request
         loadingReports = true
-        defer { loadingReports = false }
+        defer {
+            if reportsRequest == request { loadingReports = false }
+        }
         do {
-            reports = try await model.supabaseClient.listMyFeedbackReports()
+            let rows = try await model.supabaseClient.listMyFeedbackReports()
+            guard reportsRequest == request, !Task.isCancelled else { return }
+            reports = rows
+            reportsError = nil
         } catch {
-            // The list is secondary; surface the error without blocking submit.
-            self.error = supabaseUserMessage(error)
+            guard reportsRequest == request, !Task.isCancelled else { return }
+            reportsError = supabaseUserMessage(error)
         }
     }
 }

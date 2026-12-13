@@ -1,4 +1,5 @@
 import CookYourBooksSync
+import Foundation
 import SwiftUI
 
 /// AI / OCR settings — native port of `OcrKeysSection`, `SavedModelsSection`
@@ -21,6 +22,7 @@ struct LlmSettingsView: View {
     @State private var oaiKey = ""
     @State private var keyTestResult: (label: String, result: OcrKeyTestResult)?
     @State private var keyToDelete: OcrKeySummary?
+    @State private var confirmKeyDelete = false
 
     // Saved model draft
     @State private var newModelProvider: OcrProvider = .gemini
@@ -32,7 +34,12 @@ struct LlmSettingsView: View {
     @State private var prefProvider: OcrProvider = .gemini
     @State private var prefModel = OcrProvider.gemini.defaultModel
     @State private var prefPrompt = OcrDefaults.prompt
-    @State private var prefsSaved = false
+    @State private var savedPrefs: UserOcrPrefs?
+    @State private var prefsAvailable = false
+
+    private var draftPrefs: UserOcrPrefs {
+        UserOcrPrefs(provider: prefProvider, model: prefModel.trimmingCharacters(in: .whitespacesAndNewlines), prompt: prefPrompt)
+    }
 
     private var geminiKeyRow: OcrKeySummary? {
         keys.first { $0.ocrProvider == .gemini }
@@ -52,16 +59,26 @@ struct LlmSettingsView: View {
                 }
             } else {
                 Section {
-                    Text("Bring your own key. Keys are encrypted in Supabase Vault and never leave the server after you save them — the app only shows a fingerprint. Imports bill your provider account directly.")
+                    Text("Saved keys are encrypted in Supabase Vault. The app displays a fingerprint for each key. OCR imports bill your provider account directly.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 if let error { Section { SettingsMessage(text: error) } }
                 if let notice { Section { SettingsMessage(text: notice, kind: .success) } }
-                geminiSection
-                openAISection
-                savedModelsSection
-                defaultsSection
+                if loaded {
+                    geminiSection
+                    openAISection
+                    savedModelsSection
+                    if prefsAvailable {
+                        defaultsSection
+                    } else {
+                        Section("Default OCR model & prompt") {
+                            Button("Load Defaults") { Task { await run { await loadPrefs() } } }
+                        }
+                    }
+                } else {
+                    Section { ProgressView() }
+                }
             }
         }
         .formStyle(.grouped)
@@ -74,16 +91,24 @@ struct LlmSettingsView: View {
             await loadPrefs()
             loaded = true
         }
-        .refreshable { await reload() }
+        .refreshable {
+            guard loaded else { return }
+            await run {
+                await reload()
+                if !prefsAvailable { await loadPrefs() }
+            }
+        }
+        .onChange(of: geminiKey) { _, _ in clearTestResult(for: "Gemini") }
+        .onChange(of: oaiKey) { _, _ in clearTestResult(for: "openai") }
+        .onChange(of: oaiBaseURL) { _, _ in clearTestResult(for: "openai") }
         .confirmationDialog(
             "Delete this key?",
-            isPresented: Binding(get: { keyToDelete != nil }, set: { if !$0 { keyToDelete = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Key", role: .destructive) {
-                if let k = keyToDelete { Task { await deleteKey(k) } }
-            }
-        } message: {
+            isPresented: $confirmKeyDelete,
+            titleVisibility: .visible,
+            presenting: keyToDelete
+        ) { key in
+            Button("Delete Key", role: .destructive) { Task { await deleteKey(key) } }
+        } message: { _ in
             Text("Imports that rely on this key will fail until you add a new one.")
         }
     }
@@ -104,13 +129,13 @@ struct LlmSettingsView: View {
                 Button("Test") {
                     Task { await testKey(label: "Gemini", provider: .gemini, raw: geminiKey, baseURL: nil) }
                 }
-                .disabled(geminiKey.isEmpty)
+                .disabled(geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Spacer()
                 Button("Save Key") {
                     Task { await saveKey(provider: .gemini, raw: geminiKey, baseURL: nil, endpoint: "default") }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(geminiKey.isEmpty)
+                .disabled(geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if let t = keyTestResult, t.label == "Gemini" {
                 SettingsMessage(text: t.result.friendlyMessage, kind: t.result.ok ? .success : .error)
@@ -145,11 +170,14 @@ struct LlmSettingsView: View {
             if !normalizedEndpoint.isEmpty && !OcrProvider.isValidEndpointSlug(normalizedEndpoint) {
                 SettingsMessage(text: "Endpoint names use lowercase letters, digits, - and _ (max 32).")
             }
+            if !validBaseURL {
+                SettingsMessage(text: "Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.")
+            }
             HStack {
                 Button("Test") {
                     Task { await testKey(label: "openai", provider: .openaiCompatible, raw: oaiKey, baseURL: trimmedBaseURL) }
                 }
-                .disabled(oaiKey.isEmpty)
+                .disabled(oaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !validBaseURL)
                 Spacer()
                 Button("Save Endpoint") {
                     Task {
@@ -157,7 +185,7 @@ struct LlmSettingsView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(oaiKey.isEmpty || !OcrProvider.isValidEndpointSlug(normalizedEndpoint))
+                .disabled(oaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !validBaseURL || !OcrProvider.isValidEndpointSlug(normalizedEndpoint))
             }
             if let t = keyTestResult, t.label == "openai" {
                 SettingsMessage(text: t.result.friendlyMessage, kind: t.result.ok ? .success : .error)
@@ -179,6 +207,15 @@ struct LlmSettingsView: View {
         return s.isEmpty ? nil : s
     }
 
+    private var validBaseURL: Bool {
+        guard let trimmedBaseURL else { return true }
+        return (try? OcrProvider.normalizedBaseURL(trimmedBaseURL)) != nil
+    }
+
+    private func clearTestResult(for label: String) {
+        if keyTestResult?.label == label { keyTestResult = nil }
+    }
+
     @ViewBuilder
     private func keyRow(_ row: OcrKeySummary, title: String) -> some View {
         HStack {
@@ -193,8 +230,17 @@ struct LlmSettingsView: View {
                 }
             }
             Spacer()
+            if row.ocrProvider == .openaiCompatible {
+                Button("Rotate") {
+                    oaiEndpoint = row.endpoint
+                    oaiBaseURL = row.baseUrl ?? ""
+                    oaiKey = ""
+                }
+                .buttonStyle(.borderless)
+            }
             Button(role: .destructive) {
                 keyToDelete = row
+                confirmKeyDelete = true
             } label: {
                 Image(systemName: "trash")
             }
@@ -212,27 +258,32 @@ struct LlmSettingsView: View {
                 Text("No saved models yet.").foregroundStyle(.secondary)
             }
             ForEach(savedModels) { saved in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(saved.displayName)
-                    Text("\(saved.provider.label) · \(saved.endpoint) · \(saved.model)")
-                        .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(saved.label ?? saved.model)
+                        Text("\(saved.provider.label) · \(saved.endpoint)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        Task { await deleteSavedModel(saved) }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Delete \(saved.displayName)")
                 }
-            }
-            .onDelete { offsets in
-                let targets = offsets.map { savedModels[$0] }
-                Task { await deleteSavedModels(targets) }
             }
 
             Picker("Provider", selection: $newModelProvider) {
                 ForEach(OcrProvider.allCases) { p in Text(p.label).tag(p) }
             }
             .onChange(of: newModelProvider) { _, p in
-                if p == .gemini { newModelEndpoint = "default" }
+                newModelEndpoint = p == .gemini ? "default" : (availableEndpoints.first ?? "default")
             }
             if newModelProvider == .openaiCompatible {
                 Picker("Endpoint", selection: $newModelEndpoint) {
-                    Text("default").tag("default")
-                    ForEach(oaiKeys.map(\.endpoint).filter { $0 != "default" }, id: \.self) { ep in
+                    ForEach(availableEndpoints, id: \.self) { ep in
                         Text(ep).tag(ep)
                     }
                 }
@@ -241,12 +292,17 @@ struct LlmSettingsView: View {
                 .settingsPlainInput()
             TextField("Label (optional)", text: $newModelLabel)
             Button("Add Saved Model") { Task { await addSavedModel() } }
-                .disabled(newModelName.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(newModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } header: {
             Text("Saved models")
         } footer: {
-            Text("Saved models appear in the retry picker when a page is refused (e.g. a recitation block), so you can hop model, endpoint, or provider in one tap. Swipe to delete.")
+            Text("Saved models appear in the retry picker when a page is refused (e.g. a recitation block), so you can hop model, endpoint, or provider in one tap.")
         }
+    }
+
+    private var availableEndpoints: [String] {
+        let endpoints = oaiKeys.map(\.endpoint)
+        return endpoints.isEmpty ? ["default"] : endpoints
     }
 
     // MARK: - Defaults
@@ -254,30 +310,32 @@ struct LlmSettingsView: View {
     @ViewBuilder
     private var defaultsSection: some View {
         Section {
-            Picker("Provider", selection: $prefProvider) {
+            Picker("Provider", selection: Binding(
+                get: { prefProvider },
+                set: { provider in
+                    if prefModel == prefProvider.defaultModel || prefModel.isEmpty {
+                        prefModel = provider.defaultModel
+                    }
+                    prefProvider = provider
+                }
+            )) {
                 ForEach(OcrProvider.allCases) { p in Text(p.label).tag(p) }
-            }
-            .onChange(of: prefProvider) { old, new in
-                if prefModel == old.defaultModel || prefModel.isEmpty { prefModel = new.defaultModel }
-                prefsSaved = false
             }
             TextField("Model", text: $prefModel)
                 .settingsPlainInput()
-                .onChange(of: prefModel) { _, _ in prefsSaved = false }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Prompt").font(.caption).foregroundStyle(.secondary)
                 TextEditor(text: $prefPrompt)
                     .font(.caption.monospaced())
                     .frame(minHeight: 200)
-                    .onChange(of: prefPrompt) { _, _ in prefsSaved = false }
             }
             HStack {
                 Button("Reset Prompt") { prefPrompt = OcrDefaults.prompt }
                     .disabled(prefPrompt == OcrDefaults.prompt)
                 Spacer()
-                Button(prefsSaved ? "Saved" : "Save Defaults") { Task { await savePrefs() } }
+                Button(savedPrefs == draftPrefs ? "Saved" : "Save Defaults") { Task { await savePrefs() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(prefModel.trimmingCharacters(in: .whitespaces).isEmpty || prefsSaved)
+                    .disabled(draftPrefs.model.isEmpty || savedPrefs == draftPrefs)
             }
         } header: {
             Text("Default OCR model & prompt")
@@ -293,8 +351,13 @@ struct LlmSettingsView: View {
             let client = model.supabaseClient
             async let k = client.listOcrKeys()
             async let m = client.listSavedOcrModels()
-            keys = try await k
-            savedModels = try await m
+            let (keyRows, modelRows) = try await (k, m)
+            guard !Task.isCancelled else { return }
+            keys = keyRows
+            savedModels = modelRows
+            if newModelProvider == .openaiCompatible, !availableEndpoints.contains(newModelEndpoint) {
+                newModelEndpoint = availableEndpoints.first ?? "default"
+            }
             error = nil
         } catch {
             self.error = supabaseUserMessage(error)
@@ -303,18 +366,22 @@ struct LlmSettingsView: View {
 
     private func loadPrefs() async {
         do {
-            if let p = try await model.supabaseClient.fetchUserOcrPrefs() {
+            let prefs = try await model.supabaseClient.fetchUserOcrPrefs()
+            guard !Task.isCancelled else { return }
+            if let p = prefs {
                 prefProvider = p.provider
                 prefModel = p.model.isEmpty ? p.provider.defaultModel : p.model
                 prefPrompt = p.prompt.isEmpty ? OcrDefaults.prompt : p.prompt
+                savedPrefs = draftPrefs
             }
-            prefsSaved = true
+            prefsAvailable = true
         } catch {
             self.error = supabaseUserMessage(error)
         }
     }
 
     private func run(_ work: @MainActor () async throws -> Void) async {
+        guard !busy, !isOffline else { return }
         busy = true
         error = nil
         notice = nil
@@ -327,11 +394,14 @@ struct LlmSettingsView: View {
     }
 
     private func testKey(label: String, provider: OcrProvider, raw: String, baseURL: String?) async {
+        guard !busy, !isOffline else { return }
         busy = true
+        error = nil
+        notice = nil
         defer { busy = false }
         let result = await model.supabaseClient.testOcrKey(
             provider: provider,
-            rawKey: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+            rawKey: raw,
             baseUrl: baseURL
         )
         keyTestResult = (label, result)
@@ -341,7 +411,7 @@ struct LlmSettingsView: View {
         await run {
             try await model.supabaseClient.setOcrKey(
                 provider: provider,
-                rawKey: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                rawKey: raw,
                 baseUrl: baseURL,
                 endpoint: endpoint
             )
@@ -381,11 +451,9 @@ struct LlmSettingsView: View {
         }
     }
 
-    private func deleteSavedModels(_ targets: [SavedOcrModel]) async {
+    private func deleteSavedModel(_ target: SavedOcrModel) async {
         await run {
-            for t in targets {
-                try await model.supabaseClient.deleteSavedOcrModel(id: t.id)
-            }
+            try await model.supabaseClient.deleteSavedOcrModel(id: target.id)
             await reload()
         }
     }
@@ -397,7 +465,7 @@ struct LlmSettingsView: View {
                 model: prefModel.trimmingCharacters(in: .whitespacesAndNewlines),
                 prompt: prefPrompt
             )
-            prefsSaved = true
+            savedPrefs = draftPrefs
         }
     }
 }

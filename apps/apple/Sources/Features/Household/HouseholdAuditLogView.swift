@@ -1,4 +1,5 @@
 import CookYourBooksSync
+import Foundation
 import SwiftUI
 
 /// Household + personal audit trail (`audit_log`, newest first). Online-only,
@@ -9,6 +10,7 @@ struct HouseholdAuditLogView: View {
     @State private var names: [String: String?] = [:]
     @State private var loading = true
     @State private var error: String?
+    @State private var requestId: UUID?
 
     var body: some View {
         List {
@@ -17,7 +19,7 @@ struct HouseholdAuditLogView: View {
             }
             if loading && entries.isEmpty {
                 ProgressView()
-            } else if entries.isEmpty {
+            } else if entries.isEmpty, error == nil {
                 Text("No activity yet.").foregroundStyle(.secondary)
             }
             ForEach(entries) { entry in
@@ -55,13 +57,20 @@ struct HouseholdAuditLogView: View {
     }
 
     private func load() async {
+        let request = UUID()
+        requestId = request
         loading = true
-        defer { loading = false }
+        defer { if requestId == request { loading = false } }
+        let client = model.supabaseClient
         do {
-            entries = try await model.supabaseClient.listAuditLog(limit: 100)
-            names = (try? await model.supabaseClient.fetchDisplayNames(userIds: entries.compactMap(\.actorId))) ?? [:]
+            let fetched = try await client.listAuditLog(limit: 100)
+            let displayNames = (try? await client.fetchDisplayNames(userIds: fetched.compactMap(\.actorId))) ?? [:]
+            guard requestId == request, !Task.isCancelled else { return }
+            entries = fetched
+            names = displayNames
             error = nil
         } catch {
+            guard requestId == request, !Task.isCancelled else { return }
             self.error = supabaseUserMessage(error)
         }
     }

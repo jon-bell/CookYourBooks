@@ -116,10 +116,8 @@ extension SupabaseError {
     /// True iff the error came from the `require_current_tos()` guard
     /// (mirrors `isTosNotAcceptedError` in `household/api.ts`).
     public var isTosNotAccepted: Bool {
-        serverMessage.hasPrefix("TOS_NOT_ACCEPTED") || {
-            if case .httpError(_, let raw) = self { return raw.contains("TOS_NOT_ACCEPTED") }
-            return false
-        }()
+        guard case .httpError = self else { return false }
+        return serverMessage.hasPrefix("TOS_NOT_ACCEPTED:")
     }
 }
 
@@ -203,7 +201,7 @@ public struct HouseholdMember: Sendable, Codable, Hashable, Identifiable {
         joinedAt = try c.decodeIfPresent(String.self, forKey: .joinedAt) ?? ""
         leftAt = try c.decodeIfPresent(String.self, forKey: .leftAt)
         attestedTosVersion = try c.decodeIfPresent(Int.self, forKey: .attestedTosVersion)
-        libraryShared = try c.decodeIfPresent(Bool.self, forKey: .libraryShared) ?? true
+        libraryShared = try c.decode(Bool.self, forKey: .libraryShared)
         libraryShareAttestedAt = try c.decodeIfPresent(String.self, forKey: .libraryShareAttestedAt)
         libraryShareAttestation = try c.decodeIfPresent(String.self, forKey: .libraryShareAttestation)
         displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
@@ -252,7 +250,7 @@ public struct HouseholdInvite: Sendable, Codable, Hashable, Identifiable {
     /// Unused, unrevoked, and not yet expired.
     public var isPending: Bool {
         guard usedAt == nil, revokedAt == nil else { return false }
-        guard let exp = parseSupabaseTimestamp(expiresAt) else { return true }
+        guard let exp = parseSupabaseTimestamp(expiresAt) else { return false }
         return exp > Date()
     }
 }
@@ -274,9 +272,31 @@ public struct HouseholdInvitePreview: Sendable, Codable, Hashable {
     }
 
     public var isExpired: Bool {
-        guard let exp = parseSupabaseTimestamp(expiresAt) else { return false }
+        guard let exp = parseSupabaseTimestamp(expiresAt) else { return true }
         return exp <= Date()
     }
+}
+
+/// Accepts a CookYourBooks invite link or a bare invite token.
+public func householdInviteToken(from input: String) -> String? {
+    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, let parts = URLComponents(string: text) else { return nil }
+    let host = parts.host?.lowercased()
+    switch parts.scheme?.lowercased() {
+    case nil:
+        guard text.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { return nil }
+        return text
+    case "https":
+        guard (host == "cookyourbooks.app" || host == "www.cookyourbooks.app"),
+              parts.path == "/household/join" else { return nil }
+    case "cookyourbooks":
+        guard (host == "household" && parts.path == "/join")
+                || ((host == nil || host == "") && parts.path == "/household/join") else { return nil }
+    default:
+        return nil
+    }
+    let token = parts.queryItems?.first(where: { $0.name == "token" || $0.name == "code" })?.value
+    return token.flatMap { $0.isEmpty ? nil : $0 }
 }
 
 public struct HouseholdCooldown: Sendable, Codable, Hashable {
@@ -364,6 +384,34 @@ public enum OcrProvider: String, Sendable, Codable, Hashable, CaseIterable, Iden
         }
         for (i, s) in scalars.enumerated() where !ok(s, first: i == 0) { return false }
         return true
+    }
+
+    /// The key test and import worker append their own API routes.
+    public static func normalizedBaseURL(_ input: String?) throws -> String? {
+        guard let text = input?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        guard let parts = URLComponents(string: text),
+              let scheme = parts.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.port.map({ (1...65_535).contains($0) }) ?? true,
+              !text.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.contains),
+              var url = parts.url?.absoluteString else {
+            throw SupabaseError.invalidResponse("Enter an HTTP or HTTPS API base URL without credentials, a query, or a fragment.")
+        }
+        while url.hasSuffix("/") { url.removeLast() }
+        return url
+    }
+
+    fileprivate func validatedEndpoint(_ endpoint: String) throws -> String {
+        let slug = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let result = slug.isEmpty ? "default" : slug
+        guard Self.isValidEndpointSlug(result) else {
+            throw SupabaseError.invalidResponse("Endpoint names must start with a lowercase letter or digit and use up to 32 letters, digits, hyphens, or underscores.")
+        }
+        guard self != .gemini || result == "default" else {
+            throw SupabaseError.invalidResponse("Gemini uses the default endpoint.")
+        }
+        return result
     }
 }
 
@@ -643,15 +691,20 @@ public struct LlmUsageTotals: Sendable, Hashable {
 
     public init(_ rows: [LlmUsageSummaryRow]) {
         for r in rows {
-            queries += r.queries
-            promptTokens += r.promptTokens
-            completionTokens += r.completionTokens
-            costUsdMicros += r.costUsdMicros
-            failures += r.failures
+            queries = Self.add(queries, r.queries)
+            promptTokens = Self.add(promptTokens, r.promptTokens)
+            completionTokens = Self.add(completionTokens, r.completionTokens)
+            costUsdMicros = Self.add(costUsdMicros, r.costUsdMicros)
+            failures = Self.add(failures, r.failures)
         }
     }
 
     public var costUsd: Double { Double(costUsdMicros) / 1_000_000 }
+
+    private static func add(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? (rhs < 0 ? .min : .max) : sum
+    }
 }
 
 // MARK: - Data Usage models
@@ -731,16 +784,22 @@ extension KeyedDecodingContainer {
     /// PostgREST serializes `bigint`/`numeric` as JSON numbers, but some proxies
     /// stringify large values; accept both, treating null/missing as 0.
     func decodeLenientInt64(_ key: Key) throws -> Int64 {
-        if let v = try? decodeIfPresent(Int64.self, forKey: key) { return v }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int64(d) }
-        if let s = try? decodeIfPresent(String.self, forKey: key) { return Int64(s) ?? Int64(Double(s) ?? 0) }
-        return 0
+        guard contains(key) else { return 0 }
+        if try decodeNil(forKey: key) { return 0 }
+        if let value = try? decode(Int64.self, forKey: key) { return value }
+        if let text = try? decode(String.self, forKey: key), let value = Int64(text) { return value }
+        throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "Expected a 64-bit integer.")
     }
 
     func decodeLenientDouble(_ key: Key) throws -> Double? {
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return d }
-        if let s = try? decodeIfPresent(String.self, forKey: key) { return Double(s) }
-        return nil
+        guard contains(key) else { return nil }
+        if try decodeNil(forKey: key) { return nil }
+        let value = (try? decode(Double.self, forKey: key))
+            ?? (try? decode(String.self, forKey: key)).flatMap { Double($0) }
+        guard let value, value.isFinite else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "Expected a finite number.")
+        }
+        return value
     }
 }
 
@@ -800,20 +859,20 @@ extension SupabaseClient {
 
     /// Scalar RPC result (`text` / `uuid` returns arrive as a bare JSON string).
     private func decodeScalarString(_ data: Data) throws -> String {
-        if let s = try? Self.decoder.decode(String.self, from: data) { return s }
-        if let arr = try? Self.decoder.decode([String].self, from: data), let first = arr.first { return first }
-        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: "\" \n")) ?? ""
-        guard !raw.isEmpty else { throw SupabaseError.invalidResponse("empty RPC result") }
-        return raw
+        guard let value = try? Self.decoder.decode(String.self, from: data),
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SupabaseError.invalidResponse("Expected an identifier from the server.")
+        }
+        return value
     }
 
     private func requireUserId() async throws -> String {
         try await validSession().userId
     }
 
-    private static func sinceISO(days: Int?) -> String? {
+    private static func sinceISO(days: Int?, asOf: Date) -> String? {
         guard let days, days > 0 else { return nil }
-        return supabaseTimestampString(Date().addingTimeInterval(-Double(days) * 86_400))
+        return supabaseTimestampString(asOf.addingTimeInterval(-Double(days) * 86_400))
     }
 
     // MARK: Household — reads
@@ -821,20 +880,29 @@ extension SupabaseClient {
     /// Active household for the caller, or nil (`getMyHousehold`).
     public func fetchMyHousehold() async throws -> MyHousehold? {
         let uid = try await requireUserId()
-        let memberData = try await restSelect(table: "household_members", queryItems: [
+        let activeMembers = [
             URLQueryItem(name: "select", value: "*"),
             URLQueryItem(name: "left_at", value: "is.null"),
+        ]
+        // Admin RLS can expose more memberships than one PostgREST page.
+        let ownData = try await restSelect(table: "household_members", queryItems: activeMembers + [
+            URLQueryItem(name: "user_id", value: "eq.\(uid)"),
         ])
-        let memberRows = try decode([HouseholdMember].self, memberData)
-        guard let mine = memberRows.first(where: { $0.userId == uid }) else { return nil }
+        guard let mine = try decode([HouseholdMember].self, ownData).first else { return nil }
 
         let hhData = try await restSelect(table: "households", queryItems: [
             URLQueryItem(name: "select", value: "*"),
             URLQueryItem(name: "id", value: "eq.\(mine.householdId)"),
         ])
-        guard let household = try decode([Household].self, hhData).first else { return nil }
+        guard let household = try decode([Household].self, hhData).first else {
+            throw SupabaseError.invalidResponse("The household is unavailable. Refresh your session and try again.")
+        }
 
-        var members = memberRows.filter { $0.householdId == household.id }
+        let memberData = try await restSelect(table: "household_members", queryItems: activeMembers + [
+            URLQueryItem(name: "household_id", value: "eq.\(household.id)"),
+        ])
+        var members = try decode([HouseholdMember].self, memberData)
+        guard let currentMembership = members.first(where: { $0.userId == mine.userId }) else { return nil }
         let names = (try? await fetchDisplayNames(userIds: members.map(\.userId))) ?? [:]
         for i in members.indices {
             members[i].displayName = names[members[i].userId] ?? nil
@@ -843,7 +911,7 @@ extension SupabaseClient {
             if a.role != b.role { return a.role == .owner }
             return a.joinedAt < b.joinedAt
         }
-        return MyHousehold(household: household, members: members, role: mine.role, libraryShared: mine.libraryShared)
+        return MyHousehold(household: household, members: members, role: currentMembership.role, libraryShared: currentMembership.libraryShared)
     }
 
     /// `profiles.display_name` for a set of user ids (publicly readable).
@@ -949,26 +1017,14 @@ extension SupabaseClient {
     }
 
     /// Toggle whole-library sharing. Enabling requires the rights attestation.
-    /// When `acceptTosIfNeeded` is set and the server answers `TOS_NOT_ACCEPTED:`,
-    /// records acceptance of the current ToS (`accept_tos`) and retries once —
-    /// only pass `true` after the user has actually agreed to the Terms in the UI.
-    public func setLibrarySharing(
-        householdId: String,
-        enabled: Bool,
-        attestation: String? = nil,
-        acceptTosIfNeeded: Bool = false
-    ) async throws {
+    /// The caller handles a ToS rejection and records consent explicitly.
+    public func setLibrarySharing(householdId: String, enabled: Bool, attestation: String? = nil) async throws {
         var params: [String: JSONValue] = [
             "p_household_id": .string(householdId),
             "p_enabled": .bool(enabled),
         ]
         if let attestation { params["p_attestation"] = .string(attestation) }
-        do {
-            try await callRPC("set_library_sharing", params)
-        } catch let error as SupabaseError where acceptTosIfNeeded && error.isTosNotAccepted {
-            try await acceptTos()
-            try await callRPC("set_library_sharing", params)
-        }
+        try await callRPC("set_library_sharing", params)
     }
 
     // MARK: Terms of Service
@@ -1001,31 +1057,60 @@ extension SupabaseClient {
     /// Store / rotate a key in Vault (`ocr_key_set`). Gemini supports only the
     /// `default` endpoint; OpenAI-compatible keys may use any slug.
     public func setOcrKey(provider: OcrProvider, rawKey: String, baseUrl: String? = nil, endpoint: String = "default") async throws {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.unicodeScalars.count >= 8 else {
+            throw SupabaseError.invalidResponse("OCR key looks too short.")
+        }
         var params: [String: JSONValue] = [
             "p_provider": .string(provider.rawValue),
-            "p_raw_key": .string(rawKey),
-            "p_endpoint": .string(endpoint),
+            "p_raw_key": .string(key),
+            "p_endpoint": .string(try provider.validatedEndpoint(endpoint)),
         ]
-        if let baseUrl, !baseUrl.isEmpty { params["p_base_url"] = .string(baseUrl) }
-        try await callRPC("ocr_key_set", params)
+        if provider == .openaiCompatible, let base = try OcrProvider.normalizedBaseURL(baseUrl) {
+            params["p_base_url"] = .string(base)
+        }
+        do {
+            try await callRPC("ocr_key_set", params)
+        } catch SupabaseError.unauthenticated {
+            throw SupabaseError.unauthenticated
+        } catch {
+            // Database and transport errors can contain request data.
+            throw SupabaseError.invalidResponse("Couldn't save the OCR key. Try again.")
+        }
     }
 
     public func deleteOcrKey(provider: OcrProvider, endpoint: String = "default") async throws {
-        try await callRPC("ocr_key_delete", ["p_provider": .string(provider.rawValue), "p_endpoint": .string(endpoint)])
+        try await callRPC("ocr_key_delete", [
+            "p_provider": .string(provider.rawValue),
+            "p_endpoint": .string(try provider.validatedEndpoint(endpoint)),
+        ])
     }
 
-    /// Validates a freshly-typed key with a live zero-token provider call via the
-    /// `ocr-key-test` Edge Function. The key is never persisted by this call.
-    /// Transport failures map to `.network`, like the web client.
+    /// Tests a freshly typed key with a zero-token provider call.
     public func testOcrKey(provider: OcrProvider, rawKey: String, baseUrl: String? = nil) async -> OcrKeyTestResult {
-        var body: [String: JSONValue] = ["provider": .string(provider.rawValue), "apiKey": .string(rawKey)]
-        if let baseUrl, !baseUrl.isEmpty { body["baseUrl"] = .string(baseUrl) }
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return OcrKeyTestResult(ok: false, reason: .auth) }
+        var body: [String: JSONValue] = ["provider": .string(provider.rawValue), "apiKey": .string(key)]
+        if provider == .openaiCompatible {
+            do {
+                if let base = try OcrProvider.normalizedBaseURL(baseUrl) { body["baseUrl"] = .string(base) }
+            } catch {
+                return OcrKeyTestResult(ok: false, reason: .other, message: supabaseUserMessage(error))
+            }
+        }
         do {
             let data = try await invokeFunction("ocr-key-test", jsonBody: try encodeParams(body))
-            return (try? Self.decoder.decode(OcrKeyTestResult.self, from: data))
-                ?? OcrKeyTestResult(ok: false, reason: .network, message: "no response")
+            // Provider responses may echo credentials. Decode only the outcome.
+            struct Outcome: Decodable {
+                let ok: Bool
+                let reason: String?
+            }
+            let result = try Self.decoder.decode(Outcome.self, from: data)
+            return OcrKeyTestResult(ok: result.ok, reason: result.reason.flatMap(OcrKeyTestResult.Reason.init(rawValue:)))
+        } catch SupabaseError.unauthenticated {
+            return OcrKeyTestResult(ok: false, reason: .other, message: "Sign in to test an OCR key.")
         } catch {
-            return OcrKeyTestResult(ok: false, reason: .network, message: supabaseUserMessage(error))
+            return OcrKeyTestResult(ok: false, reason: .network)
         }
     }
 
@@ -1040,13 +1125,16 @@ extension SupabaseClient {
     }
 
     public func addSavedOcrModel(provider: OcrProvider, endpoint: String = "default", model: String, label: String? = nil) async throws {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw SupabaseError.invalidResponse("Enter a model ID.") }
+        let endpoint = try provider.validatedEndpoint(endpoint)
         let uid = try await requireUserId()
         let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let row: [String: JSONValue] = [
             "owner_id": .string(uid),
             "provider": .string(provider.rawValue),
             "endpoint": .string(endpoint),
-            "model": .string(model.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "model": .string(name),
             "label": trimmedLabel.isEmpty ? .null : .string(trimmedLabel),
         ]
         try await restInsert(table: "user_ocr_models", jsonBody: try encodeParams(row), returnRepresentation: false)
@@ -1134,37 +1222,37 @@ extension SupabaseClient {
 
     // MARK: LLM Cost Center
 
-    public func fetchLlmUsageSummary(days: Int? = 30, groupBy: LlmUsageGroupBy = .model) async throws -> [LlmUsageSummaryRow] {
+    public func fetchLlmUsageSummary(days: Int? = 30, groupBy: LlmUsageGroupBy = .model, asOf: Date = Date()) async throws -> [LlmUsageSummaryRow] {
         var params: [String: JSONValue] = ["p_group_by": .string(groupBy.rawValue)]
-        if let from = Self.sinceISO(days: days) { params["p_from"] = .string(from) }
+        if let from = Self.sinceISO(days: days, asOf: asOf) { params["p_from"] = .string(from) }
         return try decode([LlmUsageSummaryRow].self, try await callRPC("llm_usage_summary", params))
     }
 
-    public func fetchLlmUsageReport(limit: Int = 500, days: Int? = nil) async throws -> [LlmUsageRow] {
+    public func fetchLlmUsageReport(limit: Int = 500, days: Int? = nil, asOf: Date = Date()) async throws -> [LlmUsageRow] {
         var items = [
             URLQueryItem(name: "select", value: "*"),
             URLQueryItem(name: "order", value: "created_at.desc"),
             URLQueryItem(name: "limit", value: String(limit)),
         ]
-        if let from = Self.sinceISO(days: days) { items.append(URLQueryItem(name: "created_at", value: "gte.\(from)")) }
+        if let from = Self.sinceISO(days: days, asOf: asOf) { items.append(URLQueryItem(name: "created_at", value: "gte.\(from)")) }
         return try decode([LlmUsageRow].self, try await restSelect(table: "llm_usage_report", queryItems: items))
     }
 
     // MARK: Data Usage
 
-    public func fetchDataTransferSummary(days: Int? = 30, groupBy: TransferGroupBy = .day) async throws -> [TransferSummaryRow] {
+    public func fetchDataTransferSummary(days: Int? = 30, groupBy: TransferGroupBy = .day, asOf: Date = Date()) async throws -> [TransferSummaryRow] {
         var params: [String: JSONValue] = ["p_group_by": .string(groupBy.rawValue)]
-        if let from = Self.sinceISO(days: days) { params["p_from"] = .string(from) }
+        if let from = Self.sinceISO(days: days, asOf: asOf) { params["p_from"] = .string(from) }
         return try decode([TransferSummaryRow].self, try await callRPC("data_transfer_summary", params))
     }
 
-    public func fetchDataTransferReport(limit: Int = 500, days: Int? = nil) async throws -> [TransferEventRow] {
+    public func fetchDataTransferReport(limit: Int = 500, days: Int? = nil, asOf: Date = Date()) async throws -> [TransferEventRow] {
         var items = [
             URLQueryItem(name: "select", value: "*"),
             URLQueryItem(name: "order", value: "created_at.desc"),
             URLQueryItem(name: "limit", value: String(limit)),
         ]
-        if let from = Self.sinceISO(days: days) { items.append(URLQueryItem(name: "created_at", value: "gte.\(from)")) }
+        if let from = Self.sinceISO(days: days, asOf: asOf) { items.append(URLQueryItem(name: "created_at", value: "gte.\(from)")) }
         return try decode([TransferEventRow].self, try await restSelect(table: "data_transfer_report", queryItems: items))
     }
 
