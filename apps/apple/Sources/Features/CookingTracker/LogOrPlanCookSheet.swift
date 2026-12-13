@@ -40,14 +40,18 @@ struct CookingPhotoThumb: View {
     var size: CGFloat = 72
 
     @State private var url: URL?
+    @State private var signedPath: String?
 
     var body: some View {
         Group {
-            if let url {
-                AsyncImage(url: url) { img in
-                    img.resizable().scaledToFill()
-                } placeholder: {
-                    Color.secondary.opacity(0.1)
+            if let url, signedPath == path, model.isOnlineAccount {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        Color.secondary.opacity(0.1)
+                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                    }
                 }
             } else {
                 Color.secondary.opacity(0.1)
@@ -56,9 +60,14 @@ struct CookingPhotoThumb: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .task(id: path) {
+        .task(id: "\(model.currentOwnerId)|\(path)") {
+            url = nil
+            signedPath = nil
             guard model.isOnlineAccount else { return }
-            url = try? await model.supabaseClient.cookingPhotoURL(path: path)
+            let nextURL = try? await model.supabaseClient.cookingPhotoURL(path: path)
+            guard !Task.isCancelled else { return }
+            url = nextURL
+            signedPath = path
         }
     }
 }
@@ -77,6 +86,7 @@ struct LogOrPlanCookSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let existing: CookingEvent?
+    let cookedRecipe: Recipe?
     let onSaved: (() -> Void)?
 
     @State private var mode: Mode
@@ -92,6 +102,7 @@ struct LogOrPlanCookSheet: View {
     @State private var photoPaths: [String]
     @State private var photoItem: PhotosPickerItem?
     @State private var newPhotoData: Data?
+    @State private var loadedPhotoItem: PhotosPickerItem?
     @State private var showingRecipePicker = false
     @State private var adjustmentKind: AdjustmentKind?
     @State private var isSaving = false
@@ -103,9 +114,11 @@ struct LogOrPlanCookSheet: View {
         date: Date = Date(),
         mealSlot: MealSlot? = nil,
         existing: CookingEvent? = nil,
+        cookedRecipe: Recipe? = nil,
         onSaved: (() -> Void)? = nil
     ) {
         self.existing = existing
+        self.cookedRecipe = cookedRecipe
         self.onSaved = onSaved
         _mode = State(initialValue: mode)
         _recipeId = State(initialValue: existing?.recipeId ?? recipeId)
@@ -119,7 +132,12 @@ struct LogOrPlanCookSheet: View {
         _photoPaths = State(initialValue: existing?.photoPaths ?? [])
     }
 
-    private var isReadOnly: Bool { existing?.sharedWithHouseholdId != nil }
+    private var isReadOnly: Bool {
+        guard let existing else { return false }
+        return existing.sharedWithHouseholdId != nil || existing.ownerId != model.currentOwnerId
+    }
+
+    private var isLoadingPhoto: Bool { photoItem != nil && photoItem != loadedPhotoItem }
 
     private var navTitle: String {
         if isReadOnly { return "Cooking Event" }
@@ -185,10 +203,11 @@ struct LogOrPlanCookSheet: View {
             }
             .formStyle(.grouped)
             .disabled(isReadOnly || isSaving)
+            .interactiveDismissDisabled(isSaving)
             .navigationTitle(navTitle)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(isReadOnly ? "Close" : "Cancel") { dismiss() }
+                    Button(isReadOnly ? "Close" : "Cancel") { dismiss() }.disabled(isSaving)
                 }
                 if !isReadOnly {
                     ToolbarItem(placement: .confirmationAction) {
@@ -196,13 +215,14 @@ struct LogOrPlanCookSheet: View {
                             ProgressView()
                         } else {
                             Button("Save") { Task { await save() } }
-                                .disabled(recipeId == nil)
+                                .disabled((recipeId == nil && existing == nil) || (mode == .log && isLoadingPhoto))
                         }
                     }
                 }
             }
             .sheet(isPresented: $showingRecipePicker) {
                 RecipeLinkPickerSheet(title: "Choose Recipe") { picked in
+                    if recipeId != picked.id { adjustments = [] }
                     recipeId = picked.id
                     recipeTitle = picked.title
                     loadRecipe()
@@ -211,12 +231,22 @@ struct LogOrPlanCookSheet: View {
             .sheet(item: $adjustmentKind) { kind in
                 AdjustmentEditorSheet(kind: kind, recipe: recipe) { adjustments.append($0) }
             }
-            .onChange(of: photoItem) { _, item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        newPhotoData = RecipeImageEncoding.jpeg(from: data, maxPixelSize: RecipeImageEncoding.photoMaxEdge)
+            .task(id: photoItem) {
+                newPhotoData = nil
+                guard let photoItem else { return }
+                defer { if !Task.isCancelled { loadedPhotoItem = photoItem } }
+                do {
+                    let data = try await photoItem.loadTransferable(type: Data.self)
+                    try Task.checkCancellation()
+                    guard let data,
+                          let jpeg = RecipeImageEncoding.jpeg(from: data, maxPixelSize: RecipeImageEncoding.photoMaxEdge)
+                    else {
+                        errorMessage = "That image couldn't be read."
+                        return
                     }
+                    newPhotoData = jpeg
+                } catch {
+                    if !Task.isCancelled { errorMessage = error.localizedDescription }
                 }
             }
             .alert("Couldn't save", isPresented: Binding(
@@ -228,8 +258,9 @@ struct LogOrPlanCookSheet: View {
                 Text(errorMessage ?? "")
             }
             .task { loadRecipe() }
+            .onChange(of: model.lastSyncReport) { _, _ in loadRecipe() }
         }
-        .frame(minWidth: 460, minHeight: 560)
+        .cookingSheetSize(width: 460, height: 560)
     }
 
     private var adjustmentsSection: some View {
@@ -272,7 +303,9 @@ struct LogOrPlanCookSheet: View {
                     }
                 }
             }
-            if let newPhotoData {
+            if isLoadingPhoto {
+                ProgressView("Preparing photo…")
+            } else if let newPhotoData {
                 HStack {
                     Image(systemName: "photo.badge.checkmark").foregroundStyle(.green)
                     Text("New photo ready (\(ByteCountFormatter.string(fromByteCount: Int64(newPhotoData.count), countStyle: .file)))")
@@ -298,54 +331,90 @@ struct LogOrPlanCookSheet: View {
             recipe = nil
             return
         }
-        recipe = try? repo.fetchRecipe(id: recipeId)?.recipe
+        if let detail = try? repo.fetchRecipeDetail(id: recipeId) {
+            recipeTitle = detail.recipe.title
+            let prepared = cookedRecipe.flatMap { $0.id == recipeId ? $0 : nil }
+            recipe = detail.isBodyLoaded ? (prepared ?? detail.recipe) : nil
+        } else {
+            recipe = nil
+        }
     }
 
     private func save() async {
-        guard let repo = model.repository, let recipeId else { return }
+        guard !isSaving, !isReadOnly, let repo = model.repository,
+              recipeId != nil || existing != nil, mode != .log || !isLoadingPhoto else { return }
         isSaving = true
         defer { isSaving = false }
+        let ownerId = model.currentOwnerId
         let eventId = existing?.id ?? UUID().uuidString.lowercased()
-        var paths = photoPaths
-        if let newPhotoData {
-            do {
-                paths.append(try await model.supabaseClient.uploadCookingPhoto(eventId: eventId, jpegData: newPhotoData))
-            } catch {
-                errorMessage = "Photo upload failed: \(error.localizedDescription)"
-                return
-            }
-        }
-
-        let snapshot: RecipeSnapshot?
-        if mode == .log {
-            snapshot = recipe.map(RecipeSnapshot.of) ?? existing?.recipeSnapshot
-                ?? RecipeSnapshot(title: recipeTitle ?? "Meal", ingredients: [], instructions: [])
-        } else {
-            snapshot = existing?.recipeSnapshot
-        }
-        let event = CookingEvent(
-            id: eventId,
-            ownerId: model.currentOwnerId,
-            recipeId: recipeId,
-            status: mode == .log ? .cooked : .planned,
-            eventDate: CookingDay.iso(date),
-            occasionCategory: category,
-            mealSlot: mealSlot,
-            occasionNote: occasionNote.trimmedNonEmpty,
-            notes: notes.trimmedNonEmpty,
-            adjustments: mode == .log ? adjustments : [],
-            photoPaths: mode == .log ? paths : [],
-            recipeSnapshot: snapshot
-        )
+        let client = model.supabaseClient
+        var uploadedPath: String?
         do {
-            try repo.saveCookingEvent(event, ownerId: model.currentOwnerId)
+            let snapshot: RecipeSnapshot?
+            if mode == .log, existing?.status == .cooked, existing?.recipeId == recipeId {
+                snapshot = existing?.recipeSnapshot
+            } else if mode == .log, let recipeId {
+                guard let detail = try repo.fetchRecipeDetail(id: recipeId), detail.isBodyLoaded else {
+                    throw CookLogError.recipeUnavailable
+                }
+                let prepared = cookedRecipe.flatMap { $0.id == recipeId ? $0 : nil }
+                snapshot = .of(prepared ?? detail.recipe)
+            } else if mode == .log {
+                snapshot = existing?.recipeSnapshot
+                    ?? RecipeSnapshot(title: occasionNote.trimmedNonEmpty ?? "Meal", ingredients: [], instructions: [])
+            } else {
+                snapshot = existing?.recipeSnapshot
+            }
+
+            var paths = photoPaths
+            if mode == .log, let newPhotoData {
+                let path = try await client.uploadCookingPhoto(eventId: eventId, jpegData: newPhotoData)
+                uploadedPath = path
+                paths.append(path)
+            }
+            guard ownerId == model.currentOwnerId else { throw CookLogError.accountChanged }
+            if let existing {
+                let events = try repo.listCookingEvents(ownerId: ownerId)
+                guard events.contains(where: { $0 == existing }) else { throw CookLogError.eventChanged }
+            }
+            let event = CookingEvent(
+                id: eventId,
+                ownerId: ownerId,
+                recipeId: recipeId,
+                status: mode == .log ? .cooked : .planned,
+                eventDate: CookingDay.iso(date),
+                occasionCategory: category,
+                mealSlot: mealSlot,
+                occasionNote: occasionNote.trimmedNonEmpty,
+                notes: notes.trimmedNonEmpty,
+                adjustments: adjustments,
+                photoPaths: paths,
+                recipeSnapshot: snapshot
+            )
+            try repo.saveCookingEvent(event, ownerId: ownerId)
+            model.syncCookingChanges()
+            let removed = (existing?.photoPaths ?? []).filter { !paths.contains($0) }
+            dismiss()
+            onSaved?()
+            if !removed.isEmpty {
+                Task { try? await client.deleteCookingPhotos(paths: removed, ownerId: ownerId) }
+            }
         } catch {
             errorMessage = error.localizedDescription
-            return
+            if let uploadedPath { try? await client.deleteCookingPhotos(paths: [uploadedPath], ownerId: ownerId) }
         }
-        model.refreshOutboxCount()
-        onSaved?()
-        dismiss()
+    }
+}
+
+private enum CookLogError: LocalizedError {
+    case recipeUnavailable, accountChanged, eventChanged
+
+    var errorDescription: String? {
+        switch self {
+        case .recipeUnavailable: "Wait for the recipe to download before logging a cook, or choose another recipe."
+        case .accountChanged: "The active account changed."
+        case .eventChanged: "This cooking event changed. Reopen it to see the latest version."
+        }
     }
 }
 
@@ -422,7 +491,7 @@ private struct AdjustmentEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 420, minHeight: 320)
+        .cookingSheetSize(width: 420, height: 320)
     }
 
     private var placeholder: String {

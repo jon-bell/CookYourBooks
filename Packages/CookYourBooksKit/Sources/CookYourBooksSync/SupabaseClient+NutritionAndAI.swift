@@ -1,5 +1,6 @@
 import CookYourBooksDomain
 import Foundation
+import CoreFoundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -32,11 +33,13 @@ enum LooseJSON {
 
     /// PostgREST renders `numeric` as a JSON number, but be tolerant of strings.
     static func double(_ any: Any?) -> Double? {
+        let value: Double?
         switch any {
-        case let n as NSNumber: return n.doubleValue
-        case let s as String: return Double(s)
-        default: return nil
+        case let n as NSNumber where CFGetTypeID(n) != CFBooleanGetTypeID(): value = n.doubleValue
+        case let s as String: value = Double(s)
+        default: value = nil
         }
+        return value.flatMap { $0.isFinite ? $0 : nil }
     }
 
     static func string(_ any: Any?) -> String? {
@@ -95,6 +98,7 @@ public struct IngredientNutritionRow: Sendable, Hashable, Identifiable {
     public let origin: NutritionMatchOrigin
     /// "salt and pepper" names two foods: auto-match declines on purpose.
     public let isCompound: Bool
+    public let mapping: ResolvedNutritionMapping?
 
     public init(
         ingredientId: String,
@@ -105,7 +109,8 @@ public struct IngredientNutritionRow: Sendable, Hashable, Identifiable {
         approximate: Bool,
         fact: NutritionFact?,
         origin: NutritionMatchOrigin,
-        isCompound: Bool = false
+        isCompound: Bool = false,
+        mapping: ResolvedNutritionMapping? = nil
     ) {
         self.ingredientId = ingredientId
         self.ingredientName = ingredientName
@@ -116,6 +121,7 @@ public struct IngredientNutritionRow: Sendable, Hashable, Identifiable {
         self.fact = fact
         self.origin = origin
         self.isCompound = isCompound
+        self.mapping = mapping
     }
 
     /// Counted in the totals: has both a food and a gram weight.
@@ -185,22 +191,39 @@ public enum NutritionLookup {
         densityRules: [DensityRule]
     ) -> GramsConversionResult? {
         guard ingredient.isMeasured, let qty = ingredient.quantity else { return nil }
+        let amount: Double
+        if case .range(let min, let max, _) = qty {
+            amount = min / 2 + max / 2
+        } else {
+            amount = qty.numericValue
+        }
+        guard amount.isFinite, amount >= 0 else { return nil }
+        let rules = relevantRules(densityRules, ingredientName: ingredient.name)
+            .filter { $0.factor.isFinite && $0.factor > 0 }
+            .sorted { ($0.ingredientName?.count ?? 0) > ($1.ingredientName?.count ?? 0) }
         let ctx = NutritionConversionContext(
-            densityRules: relevantRules(densityRules, ingredientName: ingredient.name),
-            portions: fact?.portions ?? [],
-            overrideGramsPerUnit: mapping?.customGramsPerUnit ?? [:]
+            densityRules: rules,
+            portions: fact?.portions.filter { $0.grams.isFinite && $0.grams > 0 } ?? [],
+            overrideGramsPerUnit: mapping?.customGramsPerUnit.filter { $0.value.isFinite && $0.value > 0 } ?? [:]
         )
-        return NutritionMath.quantityToGrams(
-            amount: qty.numericValue,
+        let conversion = NutritionMath.quantityToGrams(
+            amount: amount,
             unit: qty.unit,
             ingredientName: ingredient.name,
             context: ctx
         )
+        return conversion.flatMap { $0.grams.isFinite ? $0 : nil }
+    }
+
+    public static func servingFactor(_ servings: Double?) -> Double? {
+        guard let servings, servings.isFinite, servings > 0 else { return nil }
+        let factor = 1 / servings
+        return factor.isFinite ? factor : nil
     }
 
     public static func totals(for rows: [IngredientNutritionRow]) -> NutrientTotals {
         let items: [(grams: Double, approximate: Bool, fact: NutritionFact?)] = rows.compactMap { r in
-            guard let g = r.grams, r.fact != nil else { return nil }
+            guard let g = r.grams, g.isFinite, g >= 0, r.fact?.caloriesKcal?.isFinite == true else { return nil }
             return (g, r.approximate, r.fact)
         }
         return NutritionMath.totalNutrition(
@@ -231,7 +254,8 @@ public enum NutritionLookup {
             source: source,
             sourceId: sourceId,
             description: LooseJSON.string(dict["description"]) ?? "",
-            brand: LooseJSON.string(dict["brand"]).flatMap { $0.isEmpty ? nil : $0 },
+            brand: LooseJSON.string(dict["brand"] ?? dict["brand_owner"]).flatMap { $0.isEmpty ? nil : $0 }
+                ?? LooseJSON.string(dict["brand_owner"]),
             caloriesKcal: LooseJSON.double(dict["calories_kcal"]),
             proteinG: LooseJSON.double(dict["protein_g"]),
             fatG: LooseJSON.double(dict["fat_g"]),
@@ -287,18 +311,19 @@ extension SupabaseClient {
         return NutritionLookup.fact(from: fact)
     }
 
-    /// `nutrition_facts_cache` row read (falls back to the Edge Function `/get`).
+    /// The cache holds Edge Function hits. Direct USDA searches can return
+    /// foods that only exist in the master table.
     public func readCachedNutritionFact(source: NutritionSource, sourceId: String) async throws -> NutritionFact? {
-        let data = try await restSelect(table: "nutrition_facts_cache", queryItems: [
-            URLQueryItem(name: "select", value: "source,source_id,description,brand,calories_kcal,protein_g,fat_g,saturated_fat_g,carbs_g,sugar_g,fiber_g,sodium_mg,portions"),
+        let filters = [
             URLQueryItem(name: "source", value: "eq.\(source.rawValue)"),
             URLQueryItem(name: "source_id", value: "eq.\(sourceId)"),
             URLQueryItem(name: "limit", value: "1"),
-        ])
-        if let fact = NutritionLookup.facts(fromArray: LooseJSON.object(data)).first {
-            return fact
-        }
-        return try? await nutritionGetFact(source: source, sourceId: sourceId)
+        ]
+        let data = try await restSelect(table: "nutrition_facts_cache", queryItems: filters)
+        let cached = NutritionLookup.facts(fromArray: LooseJSON.object(data)).first
+        if cached?.caloriesKcal != nil || source != .usdaFdc { return cached }
+        let master = try await restSelect(table: "nutrition_foods_master", queryItems: filters)
+        return NutritionLookup.facts(fromArray: LooseJSON.object(master)).first ?? cached
     }
 
     /// `search_nutrition_foods(p_query, p_limit, p_generic_only)` — direct lexical
@@ -325,7 +350,9 @@ extension SupabaseClient {
         var custom: [String: Double] = [:]
         if let dict = row["custom_grams_per_unit"] as? [String: Any] {
             for (k, v) in dict {
-                if let d = LooseJSON.double(v) { custom[k.lowercased()] = d }
+                if let d = LooseJSON.double(v), d > 0 {
+                    custom[k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = d
+                }
             }
         }
         let origin: NutritionMatchOrigin = LooseJSON.string(row["origin"]) == "platform" ? .platform : .user
@@ -340,6 +367,9 @@ extension SupabaseClient {
         customGramsPerUnit: [String: Double] = [:]
     ) async throws {
         let ownerId = try requireUserId()
+        guard customGramsPerUnit.values.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            throw SupabaseError.invalidResponse("Grams per unit must be a positive, finite number.")
+        }
         let row: [String: Any] = [
             "owner_id": ownerId,
             "ingredient_key": ingredientKey,
@@ -363,19 +393,26 @@ extension SupabaseClient {
         ])
     }
 
-    /// Platform `global_conversions` rows that convert to grams (densities).
-    public func fetchGlobalGramDensityRules() async throws -> [DensityRule] {
+    public func fetchGlobalConversionRules() async throws -> [ConversionRule] {
         let data = try await restSelect(table: "global_conversions", queryItems: [
-            URLQueryItem(name: "select", value: "from_unit,to_unit,factor,ingredient_name"),
+            URLQueryItem(name: "select", value: "id,from_unit,to_unit,factor,ingredient_name"),
         ])
         guard let rows = LooseJSON.object(data) as? [[String: Any]] else { return [] }
-        return rows.compactMap { r in
-            guard let from = LooseJSON.string(r["from_unit"]),
-                  let to = LooseJSON.string(r["to_unit"])?.lowercased(), to == "gram" || to == "g",
-                  let factor = LooseJSON.double(r["factor"]), factor > 0
-            else { return nil }
-            return DensityRule(fromUnit: from, factor: factor, ingredientName: LooseJSON.string(r["ingredient_name"]))
+        return rows.compactMap { row in
+            guard let from = LooseJSON.string(row["from_unit"]),
+                  let to = LooseJSON.string(row["to_unit"]),
+                  let factor = LooseJSON.double(row["factor"]) else { return nil }
+            let name = LooseJSON.string(row["ingredient_name"])
+            return try? ConversionRule(
+                id: LooseJSON.string(row["id"]) ?? "\(from)|\(to)|\(name ?? "")",
+                fromUnit: from, toUnit: to, factor: factor, ingredientName: name, priority: .global
+            )
         }
+    }
+
+    /// Platform `global_conversions` rows that convert to grams (densities).
+    public func fetchGlobalGramDensityRules() async throws -> [DensityRule] {
+        NutritionLookup.gramDensityRules(try await fetchGlobalConversionRules())
     }
 
     /// Resolve one ingredient exactly like `useRecipeNutrition`: persisted mapping →
@@ -397,13 +434,14 @@ extension SupabaseClient {
             if fact?.caloriesKcal == nil { fact = nil } else { origin = mapping.origin }
         }
         if fact == nil, !compound {
-            let hits = try await nutritionSearch(query: ing.name, limit: 5).filter { $0.caloriesKcal != nil }
+            let hits = try await searchUsableNutritionFacts(query: ing.name, limit: 5)
             if let top = hits.first {
                 fact = top
                 origin = .auto
             }
         }
-        let conv = NutritionLookup.grams(for: ing, fact: fact, mapping: mapping, densityRules: densityRules)
+        let usableMapping = origin == .user || origin == .platform ? mapping : nil
+        let conv = NutritionLookup.grams(for: ing, fact: fact, mapping: usableMapping, densityRules: densityRules)
         return IngredientNutritionRow(
             ingredientId: ing.id,
             ingredientName: ing.name,
@@ -413,8 +451,28 @@ extension SupabaseClient {
             approximate: conv?.approximate ?? false,
             fact: fact,
             origin: origin,
-            isCompound: compound
+            isCompound: compound,
+            mapping: mapping
         )
+    }
+
+    /// Prefer the Edge Function's ranked and cached results. The lexical RPC
+    /// can still resolve USDA foods when the Edge Function is unavailable.
+    public func searchUsableNutritionFacts(query: String, limit: Int, includeBranded: Bool = false) async throws -> [NutritionFact] {
+        let hits: [NutritionFact]
+        do {
+            hits = try await nutritionSearch(query: query, limit: limit, includeBranded: includeBranded)
+        } catch SupabaseError.unauthenticated {
+            throw SupabaseError.unauthenticated
+        } catch {
+            try Task.checkCancellation()
+            let terms = IngredientTermExtractor.extract(query).normalized
+            return try await searchNutritionFoods(
+                query: terms.isEmpty ? query : terms, limit: limit, genericOnly: !includeBranded
+            ).filter { $0.caloriesKcal != nil }
+        }
+        var seen: Set<String> = []
+        return hits.filter { $0.caloriesKcal != nil && seen.insert(NutritionLookup.factKey($0)).inserted }
     }
 
     /// Resolve every ingredient of a recipe and compute the totals. Per-row
@@ -424,11 +482,13 @@ extension SupabaseClient {
         var rows: [IngredientNutritionRow] = []
         var errors: [String] = []
         for ing in ingredients {
+            try Task.checkCancellation()
             do {
                 rows.append(try await resolveIngredientNutrition(ing, densityRules: densityRules))
             } catch SupabaseError.unauthenticated {
                 throw SupabaseError.unauthenticated
             } catch {
+                try Task.checkCancellation()
                 errors.append("\(ing.name): \(error.localizedDescription)")
                 rows.append(IngredientNutritionRow(
                     ingredientId: ing.id,
@@ -438,10 +498,12 @@ extension SupabaseClient {
                     grams: nil,
                     approximate: false,
                     fact: nil,
-                    origin: .none
+                    origin: .none,
+                    isCompound: IngredientTermExtractor.extract(ing.name).compound
                 ))
             }
         }
+        try Task.checkCancellation()
         return RecipeNutritionResult(rows: rows, needsReview: rows.contains { $0.origin == .auto }, errors: errors)
     }
 }
@@ -478,8 +540,8 @@ public enum AIProvider: String, Sendable, Hashable, CaseIterable {
     }
 }
 
-/// `user_rewrite_prefs` / `user_remix_prefs`. An empty prompt makes the worker
-/// fall back to its built-in `REWRITE_PROMPT` / `REMIX_PROMPT`.
+/// `user_rewrite_prefs` / `user_remix_prefs`. Rewrite requires a nonblank
+/// prompt. Remix accepts an empty prompt and uses its worker default.
 public struct AIJobPrefs: Sendable, Hashable {
     public let provider: AIProvider
     public let model: String
@@ -548,22 +610,31 @@ public enum AIJobError: Error, Sendable, LocalizedError, Equatable {
 /// `rewrite_complete` already patched these onto the server row; applying them
 /// locally lets the UI preview/save without waiting for the next pull.
 public enum RewriteResult {
-    private struct Wire: Decodable {
-        struct Item: Decodable {
-            let instructionId: String
-            let simplifiedSteps: [SimplifiedStep]?
-        }
-        let rewritten: [Item]?
-    }
-
     public static func simplifiedSteps(from data: Data) -> [String: [SimplifiedStep]] {
-        guard let w = try? JSONDecoder().decode(Wire.self, from: data) else { return [:] }
-        var out: [String: [SimplifiedStep]] = [:]
-        for item in w.rewritten ?? [] {
-            let steps = (item.simplifiedSteps ?? []).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if !steps.isEmpty { out[item.instructionId] = steps }
+        guard let payload = LooseJSON.object(data) as? [String: Any],
+              let entries = payload["rewritten"] as? [Any] else { return [:] }
+        var result: [String: [SimplifiedStep]] = [:]
+        for entry in entries {
+            guard let row = entry as? [String: Any],
+                  let id = row["instructionId"] as? String, !id.isEmpty,
+                  let rawSteps = row["simplifiedSteps"] as? [Any] else { continue }
+            let steps = rawSteps.compactMap { raw -> SimplifiedStep? in
+                guard let step = raw as? [String: Any], let text = step["text"] as? String,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let duration = LooseJSON.double(step["durationSec"]).flatMap(Int.init(exactly:))
+                    .flatMap { (1...CookingDurationParser.maximumSeconds).contains($0) ? $0 : nil }
+                var temperature: Temperature?
+                if let rawTemperature = step["temperature"] as? [String: Any],
+                   let value = LooseJSON.double(rawTemperature["value"]),
+                   let rawUnit = rawTemperature["unit"] as? String,
+                   let unit = TemperatureUnit(rawValue: rawUnit) {
+                    temperature = Temperature(value: value, unit: unit)
+                }
+                return SimplifiedStep(text: text, durationSec: duration, temperature: temperature, notes: step["notes"] as? String)
+            }
+            if !steps.isEmpty { result[id] = steps }
         }
-        return out
+        return result
     }
 
     /// New recipe with `simplifiedSteps` replaced on matching instructions.
@@ -697,12 +768,16 @@ public struct RemixDraft: Sendable, Hashable {
     }
 
     public static func decode(_ data: Data) -> RemixDraft? {
-        guard let w = try? JSONDecoder().decode(Wire.self, from: data) else { return nil }
+        guard let w = try? JSONDecoder().decode(Wire.self, from: data),
+              let ingredients = w.ingredients,
+              let instructions = w.instructions,
+              !ingredients.isEmpty || !instructions.isEmpty || w.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        else { return nil }
         return RemixDraft(
             title: w.title,
             servings: w.servings,
-            ingredients: w.ingredients ?? [],
-            instructions: w.instructions ?? [],
+            ingredients: ingredients,
+            instructions: instructions,
             description: w.description.flatMap { $0.isEmpty ? nil : $0 },
             timeEstimate: w.timeEstimate.flatMap { $0.isEmpty ? nil : $0 },
             equipment: w.equipment.flatMap { $0.isEmpty ? nil : $0 }
@@ -769,13 +844,70 @@ extension SupabaseClient {
         )
     }
 
+    // Keep in sync with DEFAULT_REWRITE_PROMPT in apps/web/src/settings/rewriteSettings.ts.
+    private static let defaultRewritePrompt = """
+    You are a cooking assistant. You will receive a JSON object describing a recipe's instructions. For each instruction, break compound sentences into atomic single-action steps suitable for hands-free Cook Mode display.
+
+    Return ONLY valid JSON (no markdown, no commentary) with this exact shape:
+
+    {
+      "rewritten": [
+        {
+          "instructionId": "<echo the input id verbatim>",
+          "simplifiedSteps": [
+            {
+              "text": "<one action>",
+              "durationSec": <integer or null>,
+              "temperature": { "value": <number>, "unit": "FAHRENHEIT" | "CELSIUS" } | null,
+              "notes": "<short hint>" | null
+            }
+          ]
+        }
+      ]
+    }
+
+    Rules:
+    - One step per atomic action: one verb + one object, plus optional duration.
+    - If the source mentions a duration ("for 2 minutes", "about 30 seconds"), extract it as integer seconds in durationSec ("2 minutes" -> 120, "30 seconds" -> 30). If no duration is mentioned, omit the field or use null.
+    - If the source mentions a temperature ("over medium-high heat", "350F"), keep it on the relevant step.
+    - Echo each input instructionId verbatim so we can match results back to the source steps.
+    - Do not invent new instructions; only rephrase what is present.
+    - Do not include the original sentence as a step — only the atomic rewrites.
+    - No markdown, no code fences, JSON only.
+
+    Example input:
+    {
+      "instructions": [
+        {
+          "id": "abc",
+          "stepNumber": 1,
+          "text": "Heat a large frying pan over medium-high heat, add the cumin and coriander seeds and toast for about 2 minutes, shaking the pan."
+        }
+      ]
+    }
+
+    Example output:
+    {
+      "rewritten": [
+        {
+          "instructionId": "abc",
+          "simplifiedSteps": [
+            { "text": "Heat a large frying pan over medium-high heat" },
+            { "text": "Add the cumin and coriander seeds to the pan" },
+            { "text": "Toast the seeds, shaking the pan", "durationSec": 120 }
+          ]
+        }
+      ]
+    }
+    """
+
     /// `rewrite_start(p_recipe_id, p_provider, p_model, p_prompt)` → job id.
     public func startRewrite(recipeId: String, prefs: AIJobPrefs) async throws -> String {
         let body = try LooseJSON.encode([
             "p_recipe_id": recipeId,
             "p_provider": prefs.provider.rawValue,
             "p_model": prefs.effectiveModel,
-            "p_prompt": prefs.prompt,
+            "p_prompt": prefs.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.defaultRewritePrompt : prefs.prompt,
         ])
         return try Self.decodeJobId(try await rpc("rewrite_start", jsonBody: body))
     }
@@ -840,15 +972,25 @@ extension SupabaseClient {
         pollInterval: Duration = .seconds(1),
         timeout: Duration = .seconds(300)
     ) async throws -> AIJobSnapshot {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while true {
-            try Task.checkCancellation()
-            if let snap = try await fetchAIJob(kind, jobId: jobId), snap.status.isTerminal {
-                return snap
+        try await withThrowingTaskGroup(of: AIJobSnapshot.self) { group in
+            group.addTask {
+                while true {
+                    try Task.checkCancellation()
+                    guard let snapshot = try await self.fetchAIJob(kind, jobId: jobId) else {
+                        throw AIJobError.failed("This AI job is no longer available.")
+                    }
+                    if snapshot.status.isTerminal { return snapshot }
+                    try await Task.sleep(for: max(pollInterval, .milliseconds(10)))
+                }
             }
-            if clock.now >= deadline { throw AIJobError.timedOut }
-            try await Task.sleep(for: pollInterval)
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw AIJobError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let snapshot = try await group.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return snapshot
         }
     }
 
@@ -859,14 +1001,14 @@ extension SupabaseClient {
             if let s = r as? String {
                 result = Data(s.utf8)
             } else {
-                result = try? JSONSerialization.data(withJSONObject: r)
+                result = try? JSONSerialization.data(withJSONObject: r, options: [.fragmentsAllowed])
             }
         }
         return AIJobSnapshot(
             id: id,
             status: AIJobStatus(rawValue: LooseJSON.string(row["status"]) ?? "") ?? .pending,
             lastError: LooseJSON.string(row["last_error"]),
-            attempts: Int(LooseJSON.double(row["attempts"]) ?? 0),
+            attempts: LooseJSON.double(row["attempts"]).flatMap(Int.init(exactly:)) ?? 0,
             resultJSON: result
         )
     }
@@ -898,14 +1040,15 @@ extension SupabaseClient {
 
     /// Upload a (pre-downscaled) recipe cover to the public `covers` bucket under
     /// `<userId>/recipes/<recipeId>-<hash>.<ext>`; returns the path to store on the
-    /// recipe. Removes `previousPath` (+ thumb) when it differs.
+    /// recipe. The previous path is retained because copies and devices can
+    /// still reference it.
     public func uploadRecipeCover(
         recipeId: String,
         imageData: Data,
         contentType: String = "image/jpeg",
         fileExtension: String = "jpg",
         thumbnailData: Data? = nil,
-        previousPath: String? = nil
+        previousPath _: String? = nil
     ) async throws -> String {
         let userId = try requireUserId()
         let path = Self.coverObjectKey(prefix: "\(userId)/recipes", id: recipeId, bytes: imageData, ext: fileExtension)
@@ -913,9 +1056,6 @@ extension SupabaseClient {
         if let thumbnailData {
             // A missing thumb never fails the cover set.
             try? await uploadObject(bucket: StorageBuckets.covers, path: Self.thumbPath(for: path), data: thumbnailData, contentType: "image/jpeg", cacheControl: Self.coverCacheControl)
-        }
-        if let previousPath, !previousPath.isEmpty, previousPath != path {
-            try? await storageRemove(bucket: StorageBuckets.covers, paths: [previousPath, Self.thumbPath(for: previousPath)])
         }
         return path
     }
@@ -926,6 +1066,14 @@ extension SupabaseClient {
         let path = "\(userId)/\(eventId)/\(UUID().uuidString.lowercased()).jpg"
         try await uploadObject(bucket: StorageBuckets.cookingPhotos, path: path, data: jpegData, contentType: "image/jpeg", cacheControl: nil)
         return path
+    }
+
+    public func deleteCookingPhotos(paths: [String], ownerId: String) async throws {
+        guard !paths.isEmpty else { return }
+        guard try requireUserId() == ownerId else { throw SupabaseError.unauthenticated }
+        let ownedPaths = paths.filter { $0.hasPrefix(ownerId + "/") }
+        guard !ownedPaths.isEmpty else { return }
+        try await storageRemove(bucket: StorageBuckets.cookingPhotos, paths: ownedPaths)
     }
 
     public func cookingPhotoURL(path: String, expiresIn: Int = 3600) async throws -> URL {
@@ -985,12 +1133,44 @@ public struct ShoppingListExtraItem: Sendable, Hashable, Identifiable, Codable {
 }
 
 extension SupabaseClient {
-    public func listShoppingListItems() async throws -> [ShoppingListExtraItem] {
-        let data = try await restSelect(table: "shopping_list_items", queryItems: [
+    public func listShoppingListItems(ownerId expectedOwner: String? = nil) async throws -> [ShoppingListExtraItem] {
+        let ownerId = try requireUserId()
+        guard expectedOwner == nil || expectedOwner == ownerId else { throw SupabaseError.unauthenticated }
+        let pageSize = 500
+        let filters = [
             URLQueryItem(name: "select", value: "id,name,quantity_text,note,recipe_id,checked,created_at"),
-            URLQueryItem(name: "order", value: "checked.asc,created_at.desc"),
-        ])
-        return ((LooseJSON.object(data) as? [[String: Any]]) ?? []).compactMap(ShoppingListExtraItem.from)
+            URLQueryItem(name: "owner_id", value: "eq.\(ownerId)"),
+            URLQueryItem(name: "order", value: "id.asc"),
+            URLQueryItem(name: "limit", value: String(pageSize)),
+        ]
+        var result: [ShoppingListExtraItem] = []
+        while true {
+            try Task.checkCancellation()
+            guard try requireUserId() == ownerId else { throw SupabaseError.unauthenticated }
+            var pageFilters = filters
+            if let last = result.last {
+                pageFilters.append(URLQueryItem(name: "id", value: "gt.\(last.id)"))
+            }
+            let data = try await restSelect(table: "shopping_list_items", queryItems: pageFilters)
+            guard try requireUserId() == ownerId else { throw SupabaseError.unauthenticated }
+            guard let rows = LooseJSON.object(data) as? [[String: Any]] else {
+                throw SupabaseError.invalidResponse("Invalid shopping list response")
+            }
+            let page = rows.compactMap(ShoppingListExtraItem.from)
+            guard page.count == rows.count else {
+                throw SupabaseError.invalidResponse("Invalid shopping list item")
+            }
+            if let last = result.last, let first = page.first, first.id <= last.id {
+                throw SupabaseError.invalidResponse("Shopping list page did not advance")
+            }
+            result += page
+            if page.count < pageSize { break }
+        }
+        return result.sorted { left, right in
+            if left.checked != right.checked { return !left.checked }
+            if left.createdAt != right.createdAt { return (left.createdAt ?? "") > (right.createdAt ?? "") }
+            return left.id < right.id
+        }
     }
 
     @discardableResult
@@ -1003,17 +1183,51 @@ extension SupabaseClient {
         return ((LooseJSON.object(data) as? [[String: Any]]) ?? []).compactMap(ShoppingListExtraItem.from).first
     }
 
-    public func setShoppingListItemChecked(id: String, checked: Bool) async throws {
+    /// Replay an offline insertion without duplicating it or overwriting a
+    /// row that another client has edited since the first attempt succeeded.
+    public func insertShoppingListItemIfMissing(_ item: ShoppingListExtraItem, ownerId: String) async throws {
+        guard try requireUserId() == ownerId else { throw SupabaseError.unauthenticated }
+        let url = Self.restURL(base: config.url, path: "rest/v1/shopping_list_items", queryItems: [
+            URLQueryItem(name: "on_conflict", value: "id"),
+        ])
+        var row: [String: Any] = [
+            "id": item.id, "owner_id": ownerId, "name": item.name, "checked": item.checked,
+        ]
+        row["quantity_text"] = item.quantityText
+        row["note"] = item.note
+        row["recipe_id"] = item.recipeId
+        row["created_at"] = item.createdAt
+        _ = try await send(
+            method: "POST", url: url,
+            extraHeaders: ["Prefer": "resolution=ignore-duplicates,return=minimal"],
+            body: LooseJSON.encode(row), requireAuth: true
+        )
+        guard try requireUserId() == ownerId else { throw SupabaseError.unauthenticated }
+    }
+
+    public func setShoppingListItemChecked(id: String, checked: Bool, ownerId: String? = nil) async throws {
+        let currentOwnerId = try requireUserId()
+        guard ownerId == nil || currentOwnerId == ownerId else { throw SupabaseError.unauthenticated }
         let body: [String: Any] = ["checked": checked, "updated_at": ISO8601DateFormatter().string(from: Date())]
         try await restUpdate(
             table: "shopping_list_items",
-            filterQuery: [URLQueryItem(name: "id", value: "eq.\(id)")],
+            filterQuery: [
+                URLQueryItem(name: "id", value: "eq.\(id)"),
+                URLQueryItem(name: "owner_id", value: "eq.\(currentOwnerId)"),
+            ],
             jsonBody: LooseJSON.encode(body)
         )
+        guard try requireUserId() == currentOwnerId else { throw SupabaseError.unauthenticated }
     }
 
-    public func deleteShoppingListItem(id: String) async throws {
-        try await restDelete(table: "shopping_list_items", filterQuery: [URLQueryItem(name: "id", value: "eq.\(id)")])
+    public func deleteShoppingListItem(id: String, ownerId: String? = nil) async throws {
+        let currentOwnerId = try requireUserId()
+        guard ownerId == nil || currentOwnerId == ownerId else { throw SupabaseError.unauthenticated }
+        try await restDelete(table: "shopping_list_items", filterQuery: [
+            URLQueryItem(name: "id", value: "eq.\(id)"),
+            URLQueryItem(name: "owner_id", value: "eq.\(currentOwnerId)"),
+        ])
+        guard try requireUserId() == currentOwnerId else { throw SupabaseError.unauthenticated }
     }
 
     public func deleteCheckedShoppingListItems() async throws {
@@ -1062,6 +1276,7 @@ public struct DetectedDuration: Sendable, Hashable, Identifiable {
 }
 
 public enum CookingDurationParser {
+    public static let maximumSeconds = 72 * 3600
     private static let numberWords: [String: Double] = [
         "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
         "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
@@ -1083,7 +1298,7 @@ public enum CookingDurationParser {
     /// Built per call: `NSRegularExpression` isn't `Sendable` on every SDK, so it
     /// can't be a Swift 6 static constant. Compiling it is cheap next to rendering.
     private static func makeSingleRegex() -> NSRegularExpression {
-        let p = #"(?:(?<=\d[hm])|(?<![\w.]))(\#(numberPattern))(?:\s*(?:-|–|—|to|or)\s*(\#(numberPattern)))?(?:\s*|-)(?:and\s+a\s+half\s+)?\#(unitPattern)(?:\s+and\s+a\s+half)?(?![a-z])"#
+        let p = #"(?:(?<=\d[hm])|(?<![\w./-]))(\#(numberPattern))(?:\s*(?:-|–|—|to|or)\s*(\#(numberPattern)))?(?:\s*|-)(?:and\s+a\s+half\s+)?\#(unitPattern)(?:\s+and\s+a\s+half)?(?![a-z])"#
         return try! NSRegularExpression(pattern: p, options: [.caseInsensitive])
     }
 
@@ -1141,10 +1356,11 @@ public enum CookingDurationParser {
                 )
                 i += 1
             }
-            let seconds = Int(loSec.rounded())
-            if seconds > 0 && seconds <= 72 * 3600 {
+            if let seconds = Int(exactly: loSec.rounded()), (1...maximumSeconds).contains(seconds) {
                 let label = ns.substring(with: cur.range).trimmingCharacters(in: .whitespaces)
-                let maxS = hiSec.map { Int($0.rounded()) }.flatMap { $0 > seconds ? $0 : nil }
+                let maxS = hiSec.flatMap { Int(exactly: $0.rounded()) }.flatMap {
+                    ($0 > seconds && $0 <= maximumSeconds) ? $0 : nil
+                }
                 out.append(DetectedDuration(label: label, seconds: seconds, maxSeconds: maxS))
             }
             i += 1
@@ -1158,7 +1374,7 @@ public enum CookingDurationParser {
         var out: [DetectedDuration] = []
         var seen: Set<Int> = []
         for sub in step.simplifiedSteps ?? [] {
-            if let d = sub.durationSec, d > 0, seen.insert(d).inserted {
+            if let d = sub.durationSec, (1...maximumSeconds).contains(d), seen.insert(d).inserted {
                 out.append(DetectedDuration(label: formatClock(d, style: .words), seconds: d))
             }
         }

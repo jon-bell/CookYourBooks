@@ -55,7 +55,7 @@ struct RecipeAIToolsView: View {
             }
         }
         .sheet(isPresented: $showingSimplify) {
-            SimplifyStepsSheet(recipeId: recipe.id, collectionId: collectionId, onApplied: onRecipeUpdated)
+            SimplifyStepsSheet(recipeId: recipe.id, onApplied: onRecipeUpdated)
         }
         .sheet(isPresented: $showingRemix) {
             RemixRecipeSheet(recipe: recipe, sourceCollectionId: collectionId, onSaved: onOpenRecipe)
@@ -77,13 +77,13 @@ struct SimplifyStepsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let recipeId: String
-    let collectionId: String
     let onApplied: () -> Void
 
     @State private var phase: Phase = .idle
     @State private var original: Recipe?
     @State private var preview: Recipe?
     @State private var runTask: Task<Void, Never>?
+    @State private var isCancelling = false
 
     var body: some View {
         NavigationStack {
@@ -120,7 +120,7 @@ struct SimplifyStepsSheet: View {
                                     HStack(alignment: .firstTextBaseline) {
                                         Text("→ \(sub.text)")
                                         Spacer()
-                                        if let d = sub.durationSec, d > 0 {
+                                        if let d = sub.durationSec, (1...CookingDurationParser.maximumSeconds).contains(d) {
                                             Label(CookingDurationParser.formatClock(d, style: .words), systemImage: "timer")
                                                 .font(.caption)
                                                 .foregroundStyle(.orange)
@@ -138,107 +138,130 @@ struct SimplifyStepsSheet: View {
             .navigationTitle("Simplify Steps")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(phase == .preview ? "Discard" : "Close") {
-                        runTask?.cancel()
-                        dismiss()
-                    }
+                    Button("Close") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     switch phase {
                     case .idle, .failed:
                         Button("Simplify") { start() }
-                            .disabled(original?.instructions.isEmpty ?? true)
+                            .disabled(runTask != nil || isCancelling || (original?.instructions.isEmpty ?? true))
                     case .running(let jobId):
-                        Button("Cancel Job") { cancel(jobId: jobId) }
+                        Button("Cancel Job") {
+                            if let jobId { cancel(jobId: jobId) }
+                        }
+                        .disabled(jobId == nil || isCancelling)
                     case .preview:
-                        Button("Save Steps") { apply() }
+                        Button("Done") { dismiss() }
                     }
                 }
             }
-            .task { await bootstrap() }
+            .onAppear {
+                guard runTask == nil else { return }
+                runTask = Task {
+                    defer { runTask = nil }
+                    await bootstrap()
+                }
+            }
+            .onDisappear { runTask?.cancel() }
         }
-        .frame(minWidth: 520, minHeight: 560)
+        .cookingSheetSize(width: 520, height: 560)
     }
 
     private func bootstrap() async {
-        original = try? model.repository?.fetchRecipe(id: recipeId)?.recipe
-        // Resume a job that's still running (e.g. the sheet was closed mid-run).
-        if let latest = try? await model.supabaseClient.fetchLatestAIJob(.rewrite, recipeId: recipeId),
-           !latest.status.isTerminal {
-            await wait(jobId: latest.id)
+        do {
+            original = try model.repository?.fetchRecipeDetail(id: recipeId)?.recipe
+            let latest = try await model.supabaseClient.fetchLatestAIJob(.rewrite, recipeId: recipeId)
+            try Task.checkCancellation()
+            if let latest, !latest.status.isTerminal {
+                try await wait(jobId: latest.id)
+            } else if let latest, latest.status == .done, model.lastSyncError != nil {
+                await model.syncNow()
+                try Task.checkCancellation()
+                onApplied()
+            }
+        } catch {
+            if !Task.isCancelled { phase = .failed(error.localizedDescription) }
         }
     }
 
     private func start() {
+        guard runTask == nil, !isCancelling else { return }
+        phase = .running(jobId: nil)
         runTask = Task {
-            phase = .running(jobId: nil)
+            defer { runTask = nil }
             let client = model.supabaseClient
             do {
-                let prefs = (try? await client.fetchAIJobPrefs(.rewrite)) ?? AIJobPrefs()
+                // The worker reads the server recipe. Push the latest local
+                // changes before asking it to rewrite those instructions.
+                await model.syncNow()
+                try Task.checkCancellation()
+                guard !model.isSyncing, model.lastSyncError == nil,
+                      let detail = try model.repository?.fetchRecipeDetail(id: recipeId),
+                      detail.isBodyLoaded, !detail.isHouseholdShared else {
+                    throw AIJobError.failed(model.lastSyncError ?? "Sync this recipe before simplifying its steps.")
+                }
+                original = detail.recipe
+                let prefs = try await client.fetchAIJobPrefs(.rewrite) ?? AIJobPrefs()
+                try Task.checkCancellation()
                 let jobId = try await client.startRewrite(recipeId: recipeId, prefs: prefs)
+                try Task.checkCancellation()
                 phase = .running(jobId: jobId)
                 do {
                     try await client.kickAIJob(.rewrite, recipeId: recipeId)
-                } catch let err as AIJobError {
-                    phase = .failed(err.localizedDescription)
-                    return
+                } catch let error as AIJobError {
+                    throw error
                 } catch {
-                    // Non-fatal: the cron tick drains the queue within ~30s.
+                    try Task.checkCancellation()
+                    // The scheduled worker can still pick up this job.
                 }
-                await wait(jobId: jobId)
+                try await wait(jobId: jobId)
             } catch {
                 if !Task.isCancelled { phase = .failed(error.localizedDescription) }
             }
         }
     }
 
-    private func wait(jobId: String) async {
+    private func wait(jobId: String) async throws {
         phase = .running(jobId: jobId)
-        let client = model.supabaseClient
-        do {
-            let snap = try await client.waitForAIJob(.rewrite, jobId: jobId)
-            if snap.status == .failed {
-                phase = snap.wasCancelled ? .idle : .failed(snap.lastError ?? "Rewrite failed.")
-                return
-            }
-            var steps = snap.rewrittenSteps
-            let current = (try? model.repository?.fetchRecipe(id: recipeId)?.recipe) ?? original
-            if steps.isEmpty {
-                // Older workers don't echo the payload: pull the patched recipe instead.
-                await model.syncNow()
-                let synced = try? model.repository?.fetchRecipe(id: recipeId)?.recipe
-                for step in synced?.instructions ?? [] {
-                    if let s = step.simplifiedSteps, !s.isEmpty { steps[step.id] = s }
-                }
-            }
-            guard let current, !steps.isEmpty else {
-                phase = .failed("The model didn't return any simplified steps.")
-                return
-            }
-            preview = RewriteResult.apply(steps, to: current)
-            phase = .preview
-        } catch {
-            if !Task.isCancelled { phase = .failed(error.localizedDescription) }
+        let snap = try await model.supabaseClient.waitForAIJob(.rewrite, jobId: jobId)
+        try Task.checkCancellation()
+        if snap.status == .failed {
+            phase = snap.wasCancelled ? .idle : .failed(snap.lastError ?? "Rewrite failed.")
+            return
         }
+
+        // rewrite_complete already updates instructions on the server.
+        // Pull that update without enqueuing another full recipe save.
+        await model.syncNow()
+        try Task.checkCancellation()
+        onApplied()
+        guard let current = try model.repository?.fetchRecipe(id: recipeId)?.recipe else {
+            throw AIJobError.failed("The recipe is no longer available.")
+        }
+        let steps = snap.rewrittenSteps
+        if current.instructions.contains(where: { steps[$0.id] != nil }) {
+            preview = RewriteResult.apply(steps, to: current)
+        } else if steps.isEmpty && current.instructions.contains(where: { $0.simplifiedSteps?.isEmpty == false }) {
+            preview = current
+        } else {
+            throw AIJobError.failed("The job did not return simplified steps for the current recipe.")
+        }
+        phase = .preview
     }
 
-    private func cancel(jobId: String?) {
-        runTask?.cancel()
-        phase = .idle
-        guard let jobId else { return }
-        let client = model.supabaseClient
-        Task { try? await client.cancelAIJob(.rewrite, jobId: jobId) }
-    }
-
-    private func apply() {
-        guard let preview, let repo = model.repository else { return }
-        do {
-            try repo.saveRecipe(preview, collectionId: collectionId)
-            model.refreshOutboxCount()
-            onApplied()
-            dismiss()
-        } catch {
-            phase = .failed(error.localizedDescription)
+    private func cancel(jobId: String) {
+        guard !isCancelling else { return }
+        isCancelling = true
+        Task {
+            defer { isCancelling = false }
+            do {
+                try await model.supabaseClient.cancelAIJob(.rewrite, jobId: jobId)
+                runTask?.cancel()
+                if case .running = phase { phase = .idle }
+            } catch {
+                runTask?.cancel()
+                phase = .failed(error.localizedDescription)
+            }
         }
     }
 }
@@ -266,6 +289,7 @@ struct RemixRecipeSheet: View {
     @State private var turns: [Turn] = []
     @State private var draft: RemixDraft?
     @State private var pendingJobId: String?
+    @State private var activeTurnId: UUID?
     @State private var runTask: Task<Void, Never>?
     @State private var destinationId = ""
     @State private var errorMessage: String?
@@ -362,25 +386,22 @@ struct RemixRecipeSheet: View {
             .navigationTitle("Remix Recipe")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        stop()
-                        dismiss()
-                    }
+                    Button("Close") { dismiss() }
+                        .disabled(busy && pendingJobId == nil)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save as New Recipe") { save() }
-                        .disabled(draft == nil || busy || destinationId.isEmpty)
+                        .disabled(draft == nil || busy || !ownedCollections.contains { $0.id == destinationId })
                 }
                 ToolbarItem(placement: .secondaryAction) {
                     Button("Start Over") {
-                        stop()
-                        turns = []
-                        draft = nil
-                        errorMessage = nil
+                        reset()
                     }
-                    .disabled(turns.isEmpty)
+                    .disabled(turns.isEmpty || (busy && pendingJobId == nil))
                 }
             }
+            .interactiveDismissDisabled(busy && pendingJobId == nil)
+            .onDisappear { stop() }
             .onAppear {
                 if destinationId.isEmpty {
                     destinationId = ownedCollections.first(where: { $0.id == sourceCollectionId })?.id
@@ -388,58 +409,68 @@ struct RemixRecipeSheet: View {
                 }
             }
         }
-        .frame(minWidth: 560, minHeight: 640)
+        .cookingSheetSize(width: 560, height: 640)
     }
 
     private func run() {
         guard let text = instruction.trimmedNonEmpty, !busy else { return }
         instruction = ""
         errorMessage = nil
-        turns.append(Turn(instruction: text, status: .working))
+        let turn = Turn(instruction: text, status: .working)
+        turns.append(turn)
+        activeTurnId = turn.id
         let input = draft.map(RemixInput.init(draft:)) ?? RemixInput(recipe: recipe)
         let recipeId = recipe.id
         let client = model.supabaseClient
         runTask = Task {
-            defer { runTask = nil }
+            defer {
+                if activeTurnId == turn.id {
+                    activeTurnId = nil
+                    pendingJobId = nil
+                    runTask = nil
+                }
+            }
             do {
-                let prefs = (try? await client.fetchAIJobPrefs(.remix)) ?? AIJobPrefs()
+                let prefs = try await client.fetchAIJobPrefs(.remix) ?? AIJobPrefs()
+                try Task.checkCancellation()
                 let jobId = try await client.startRemix(recipeId: recipeId, instruction: text, input: input, prefs: prefs)
+                try Task.checkCancellation()
                 pendingJobId = jobId
                 do {
                     try await client.kickAIJob(.remix, recipeId: recipeId)
-                } catch let err as AIJobError {
-                    finishTurn(.failed, error: err.localizedDescription)
-                    return
+                } catch let error as AIJobError {
+                    throw error
                 } catch {
-                    // Non-fatal: the cron tick drains the queue.
+                    try Task.checkCancellation()
+                    // The scheduled worker can still pick up this job.
                 }
                 let snap = try await client.waitForAIJob(.remix, jobId: jobId)
-                pendingJobId = nil
+                try Task.checkCancellation()
                 if let d = snap.remixDraft {
                     draft = d
-                    finishTurn(.done, error: nil)
+                    finishTurn(turn.id, .done, error: nil)
                 } else if snap.wasCancelled {
-                    finishTurn(.failed, error: "Cancelled.")
+                    finishTurn(turn.id, .failed, error: "Cancelled.")
                 } else {
-                    finishTurn(.failed, error: snap.lastError ?? "Remix failed.")
+                    finishTurn(turn.id, .failed, error: snap.lastError ?? "The job did not return a usable remix.")
                 }
             } catch {
-                pendingJobId = nil
-                if !Task.isCancelled { finishTurn(.failed, error: error.localizedDescription) }
+                if !Task.isCancelled { finishTurn(turn.id, .failed, error: error.localizedDescription) }
             }
         }
     }
 
-    private func finishTurn(_ status: Turn.Status, error: String?) {
-        guard !turns.isEmpty else { return }
-        turns[turns.count - 1].status = status
-        turns[turns.count - 1].error = error
+    private func finishTurn(_ id: UUID, _ status: Turn.Status, error: String?) {
+        guard activeTurnId == id, let index = turns.firstIndex(where: { $0.id == id }) else { return }
+        turns[index].status = status
+        turns[index].error = error
         if status == .failed { errorMessage = error }
     }
 
     private func stop() {
         runTask?.cancel()
         runTask = nil
+        activeTurnId = nil
         if let jobId = pendingJobId {
             let client = model.supabaseClient
             Task { try? await client.cancelAIJob(.remix, jobId: jobId) }
@@ -447,13 +478,22 @@ struct RemixRecipeSheet: View {
         pendingJobId = nil
     }
 
+    private func reset() {
+        stop()
+        turns = []
+        draft = nil
+        instruction = ""
+        errorMessage = nil
+    }
+
     private func save() {
-        guard let draft, let repo = model.repository, !destinationId.isEmpty else { return }
+        guard !busy, let draft, let repo = model.repository,
+              ownedCollections.contains(where: { $0.id == destinationId }) else { return }
         let note = "Remixed: " + turns.filter { $0.status == .done }.map(\.instruction).joined(separator: "; ")
         let newRecipe = draft.toRecipe(parentRecipeId: recipe.id, notes: note)
         do {
             try repo.saveRecipe(newRecipe, collectionId: destinationId)
-            model.refreshOutboxCount()
+            model.syncCookingChanges()
             dismiss()
             onSaved(newRecipe.id)
         } catch {

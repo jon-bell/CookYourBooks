@@ -25,7 +25,7 @@ private func jsonResponse(_ obj: Any, status: Int = 200) -> HTTPResponse {
     )
 }
 
-private func client(_ transport: NutritionMockTransport, userId: String = "user-1") -> SupabaseClient {
+private func client(_ transport: any HTTPTransport, userId: String = "user-1") -> SupabaseClient {
     SupabaseClient(
         config: SupabaseConfig(url: URL(string: "https://example.supabase.co")!, anonKey: "anon"),
         transport: transport,
@@ -41,6 +41,32 @@ private func client(_ transport: NutritionMockTransport, userId: String = "user-
 private func bodyObject(_ req: HTTPRequest) -> [String: Any] {
     guard let body = req.body else { return [:] }
     return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+}
+
+private struct DelayedNutritionTransport: HTTPTransport {
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try await Task.sleep(for: .seconds(30))
+        return jsonResponse([])
+    }
+}
+
+private actor SigningOutShoppingTransport: HTTPTransport {
+    private var client: SupabaseClient?
+
+    func signOutDuringNextRequest(_ client: SupabaseClient) {
+        self.client = client
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let client = self.client
+        self.client = nil
+        await client?.setSession(nil)
+        return jsonResponse([])
+    }
+}
+
+private func queryValue(_ name: String, in req: HTTPRequest) -> String? {
+    URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == name })?.value
 }
 
 private func butterHit() -> [String: Any] { [
@@ -193,6 +219,119 @@ struct NutritionAPITests {
         #expect(searches.count == 1)
     }
 
+    @Test func mappedUSDAFoodCanBeReadFromMasterWhenCacheHasNoEnergy() async throws {
+        let transport = NutritionMockTransport { req in
+            switch req.url.path {
+            case "/rest/v1/rpc/resolve_nutrition_mapping":
+                return jsonResponse([[
+                    "source": "USDA_FDC", "source_id": "173410", "origin": "user",
+                    "custom_grams_per_unit": [" Cup ": 120, "tsp": "Infinity", "slice": -2, "tbsp": true],
+                ]])
+            case "/rest/v1/nutrition_facts_cache":
+                return jsonResponse([["source": "USDA_FDC", "source_id": "173410", "calories_kcal": NSNull()]])
+            case "/rest/v1/nutrition_foods_master":
+                #expect(queryValue("source_id", in: req) == "eq.173410")
+                return jsonResponse([butterHit()])
+            default:
+                Issue.record("Unexpected request: \(req.url)")
+                return jsonResponse([:], status: 404)
+            }
+        }
+        let row = try await client(transport).resolveIngredientNutrition(
+            .measured(name: "butter", quantity: .exact(amount: 2, unit: "cup")), densityRules: []
+        )
+        #expect(row.origin == .user)
+        #expect(row.mapping?.customGramsPerUnit == ["cup": 120])
+        #expect(row.grams == 240)
+    }
+
+    @Test func fallbackToLexicalFoodSearchDoesNotApplyTheMissingMatchWeight() async throws {
+        let transport = NutritionMockTransport { req in
+            switch req.url.path {
+            case "/rest/v1/rpc/resolve_nutrition_mapping":
+                return jsonResponse([[
+                    "source": "OPEN_FOOD_FACTS", "source_id": "missing", "origin": "user",
+                    "custom_grams_per_unit": ["gram": 500],
+                ]])
+            case "/rest/v1/nutrition_facts_cache": return jsonResponse([])
+            case "/functions/v1/nutrition/search": return jsonResponse([:], status: 503)
+            case "/rest/v1/rpc/search_nutrition_foods":
+                #expect(bodyObject(req)["p_query"] as? String == "butter")
+                return jsonResponse([butterHit()])
+            default: return jsonResponse([:], status: 404)
+            }
+        }
+        let row = try await client(transport).resolveIngredientNutrition(
+            .measured(name: "softened butter", quantity: .exact(amount: 10, unit: "gram")), densityRules: []
+        )
+        #expect(row.origin == .auto)
+        #expect(row.grams == 10)
+        #expect(row.mapping?.origin == .user)
+    }
+
+    @Test func nutritionGetAndDensityWireShape() async throws {
+        let transport = NutritionMockTransport { req in
+            if req.url.path == "/functions/v1/nutrition/get" {
+                #expect(bodyObject(req)["source"] as? String == "USDA_FDC")
+                #expect(bodyObject(req)["source_id"] as? String == "173410")
+                return jsonResponse(["fact": butterHit()])
+            }
+            #expect(req.url.path == "/rest/v1/global_conversions")
+            return jsonResponse([
+                ["id": "valid", "from_unit": "ml", "to_unit": "grams", "factor": "0.92", "ingredient_name": "oil"],
+                ["id": "bad", "from_unit": "ml", "to_unit": "gram", "factor": "Infinity"],
+                ["id": "volume", "from_unit": "cup", "to_unit": "milliliter", "factor": 236.588],
+            ])
+        }
+        let c = client(transport)
+        #expect(try await c.nutritionGetFact(source: .usdaFdc, sourceId: "173410")?.sourceId == "173410")
+        #expect(try await c.fetchGlobalGramDensityRules() == [DensityRule(fromUnit: "ml", factor: 0.92, ingredientName: "oil")])
+        #expect(try await c.fetchGlobalConversionRules().map(\.id) == ["valid", "volume"])
+    }
+
+    @Test func rejectsNonfiniteNutritionAndUsesSpecificDensity() async throws {
+        let fact = NutritionLookup.fact(from: [
+            "source": "USDA_FDC", "source_id": "x", "calories_kcal": "NaN",
+            "protein_g": true, "sodium_mg": "Infinity", "brand": NSNull(), "brand_owner": "Producer",
+            "portions": [["unit": "cup", "grams": "Infinity"]],
+        ])
+        #expect(fact?.caloriesKcal == nil)
+        #expect(fact?.proteinG == nil)
+        #expect(fact?.sodiumMg == nil)
+        #expect(fact?.portions.isEmpty == true)
+        #expect(fact?.brand == "Producer")
+        #expect(NutritionLookup.servingFactor(0) == nil)
+        #expect(NutritionLookup.servingFactor(.infinity) == nil)
+        #expect(NutritionLookup.servingFactor(.leastNonzeroMagnitude) == nil)
+        #expect(NutritionLookup.servingFactor(2.5) == 0.4)
+        let ingredient = Ingredient.measured(name: "olive oil", quantity: .exact(amount: 2, unit: "cup"))
+        let rules = [
+            DensityRule(fromUnit: "cup", factor: .infinity, ingredientName: "olive oil"),
+            DensityRule(fromUnit: "cup", factor: 300, ingredientName: "oil"),
+            DensityRule(fromUnit: "milliliter", factor: 0.92, ingredientName: "olive oil"),
+            DensityRule(fromUnit: "cup", factor: 217, ingredientName: "olive oil"),
+        ]
+        #expect(NutritionLookup.grams(for: ingredient, fact: nil, mapping: nil, densityRules: rules)?.grams == 434)
+        let badQuantity = Ingredient.measured(name: "oil", quantity: .fractional(whole: 0, numerator: 1, denominator: 0, unit: "cup"))
+        #expect(NutritionLookup.grams(for: badQuantity, fact: fact, mapping: nil, densityRules: rules) == nil)
+
+        let transport = NutritionMockTransport { _ in HTTPResponse(statusCode: 200) }
+        await #expect(throws: SupabaseError.self) {
+            try await client(transport).saveIngredientNutritionMapping(
+                ingredientKey: "oil", source: .usdaFdc, sourceId: "x", customGramsPerUnit: ["cup": .infinity]
+            )
+        }
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test func cancellationStopsNutritionLookup() async throws {
+        let c = client(DelayedNutritionTransport())
+        let ing = Ingredient.measured(name: "oil", quantity: .exact(amount: 1, unit: "cup"))
+        let task = Task { try await c.lookupRecipeNutrition(ingredients: [ing, ing]) }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test func gramDensityRulesKeepOnlyGramTargets() throws {
         let rules = [
             try ConversionRule(fromUnit: "cup", toUnit: "gram", factor: 120, ingredientName: "flour", priority: .house),
@@ -206,8 +345,14 @@ struct NutritionAPITests {
 
 @Suite("AI rewrite + remix jobs")
 struct AIJobTests {
-    @Test func rewriteStartSendsDefaultModelWhenPrefsBlank() async throws {
-        let transport = NutritionMockTransport { _ in jsonResponse("job-123") }
+    @Test func rewriteStartSendsDefaultModelAndRequiredPromptWhenPrefsAreBlank() async throws {
+        let transport = NutritionMockTransport { request in
+            let prompt = bodyObject(request)["p_prompt"] as? String
+            guard prompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+                return jsonResponse(["message": "Prompt is required"], status: 400)
+            }
+            return jsonResponse("job-123")
+        }
         let id = try await client(transport).startRewrite(recipeId: "r1", prefs: AIJobPrefs())
         #expect(id == "job-123")
         let req = try #require(await transport.requests.first)
@@ -216,7 +361,13 @@ struct AIJobTests {
         #expect(body["p_recipe_id"] as? String == "r1")
         #expect(body["p_provider"] as? String == "gemini")
         #expect(body["p_model"] as? String == "gemini-2.5-flash")
-        #expect(body["p_prompt"] as? String == "")
+        #expect((body["p_prompt"] as? String)?.contains("instructionId") == true)
+        let c = client(transport)
+        _ = try await c.startRewrite(recipeId: "r1", prefs: AIJobPrefs(prompt: "   "))
+        _ = try await c.startRewrite(recipeId: "r1", prefs: AIJobPrefs(prompt: "Custom prompt"))
+        let requests = await transport.requests
+        #expect(bodyObject(requests[1])["p_prompt"] as? String == body["p_prompt"] as? String)
+        #expect(bodyObject(requests[2])["p_prompt"] as? String == "Custom prompt")
     }
 
     @Test func remixStartSendsInstructionAndInputRecipeObject() async throws {
@@ -304,6 +455,51 @@ struct AIJobTests {
         #expect(applied.id == recipe.id)
     }
 
+    @Test func malformedRewriteFieldsDoNotDiscardValidSteps() throws {
+        let data = Data("""
+        {"rewritten":[
+          null,
+          {"instructionId":"a","simplifiedSteps":[
+            {"text":"Stir","durationSec":"garbage","temperature":{"value":200,"unit":"invalid"}},
+            {"text":12},
+            {"text":"Bake","durationSec":90,"temperature":{"value":200,"unit":"CELSIUS"}}
+          ]},
+          {"instructionId":"b","simplifiedSteps":[{"text":"Plate","notes":"Serve warm"}]}
+        ]}
+        """.utf8)
+        let steps = RewriteResult.simplifiedSteps(from: data)
+        #expect(steps["a"] == [
+            SimplifiedStep(text: "Stir"),
+            SimplifiedStep(text: "Bake", durationSec: 90, temperature: Temperature(value: 200, unit: .celsius)),
+        ])
+        #expect(steps["b"] == [SimplifiedStep(text: "Plate", notes: "Serve warm")])
+    }
+
+    @Test func pollingTimesOutEvenWhileARequestIsInFlightAndPropagatesCancellation() async throws {
+        let c = client(DelayedNutritionTransport())
+        await #expect(throws: AIJobError.timedOut) {
+            try await c.waitForAIJob(.rewrite, jobId: "r", timeout: .milliseconds(25))
+        }
+        let task = Task { try await c.waitForAIJob(.remix, jobId: "r") }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test func missingJobFailsAndMalformedNumericFieldsCannotTrap() async throws {
+        let missing = client(NutritionMockTransport { _ in jsonResponse([]) })
+        await #expect(throws: AIJobError.failed("This AI job is no longer available.")) {
+            try await missing.waitForAIJob(.rewrite, jobId: "r")
+        }
+        let c = client(NutritionMockTransport { _ in
+            jsonResponse([["id": "r", "status": "DONE", "attempts": "1e100", "result_json": 4]])
+        })
+        let snapshot = try await c.fetchAIJob(.remix, jobId: "r")
+        #expect(snapshot?.attempts == 0)
+        #expect(snapshot?.remixDraft == nil)
+        #expect(RemixDraft.decode(Data(#"{"title":"Remix","ingredients":"invalid","instructions":[]}"#.utf8)) == nil)
+        #expect(RemixDraft.decode(Data(#"{"title":"Remix","ingredients":[],"instructions":[]}"#.utf8))?.title == "Remix")
+    }
+
     @Test func cancelledJobIsDistinguishedFromFailure() {
         let snap = AIJobSnapshot(id: "j", status: .failed, lastError: "CANCELLED", attempts: 0, resultJSON: nil)
         #expect(snap.wasCancelled)
@@ -326,11 +522,11 @@ private final class Counter: @unchecked Sendable {
 
 @Suite("Storage, extras and share links")
 struct StorageAndShareTests {
-    @Test func coverUploadIsContentAddressedAndRemovesPrevious() async throws {
+    @Test func coverUploadIsContentAddressedAndKeepsEarlierObjects() async throws {
         let transport = NutritionMockTransport { _ in HTTPResponse(statusCode: 200) }
         let data = Data("jpeg-bytes".utf8)
         let path = try await client(transport, userId: "u1").uploadRecipeCover(
-            recipeId: "rec", imageData: data, previousPath: "u1/recipes/rec-old.jpg"
+            recipeId: "rec", imageData: data, thumbnailData: Data("thumb".utf8), previousPath: "u1/recipes/rec-old.jpg"
         )
         #expect(path.hasPrefix("u1/recipes/rec-"))
         #expect(path.hasSuffix(".jpg"))
@@ -339,9 +535,8 @@ struct StorageAndShareTests {
         #expect(reqs.count == 2)
         #expect(reqs[0].url.path == "/storage/v1/object/covers/\(path)")
         #expect(reqs[0].headers["cache-control"] == "max-age=31536000, immutable")
-        #expect(reqs[1].method == "DELETE")
-        let prefixes = (try? JSONSerialization.jsonObject(with: reqs[1].body ?? Data())) as? [String: [String]]
-        #expect(prefixes?["prefixes"] == ["u1/recipes/rec-old.jpg", "u1/recipes/rec-old.jpg.thumb.jpg"])
+        #expect(reqs[1].method == "POST")
+        #expect(reqs[1].url.path == "/storage/v1/object/covers/\(path).thumb.jpg")
     }
 
     @Test func cookingPhotoPathIsOwnerEventScoped() async throws {
@@ -366,6 +561,89 @@ struct StorageAndShareTests {
         #expect(added?.quantityText == "1 gal")
         let insert = await transport.requests[1]
         #expect(bodyObject(insert)["owner_id"] as? String == "u1")
+    }
+
+    @Test func shoppingReadsAllPagesAndOfflineMutationsAreOwnerScopedAndIdempotent() async throws {
+        let transport = NutritionMockTransport { req in
+            switch req.method {
+            case "GET":
+                #expect(queryValue("owner_id", in: req) == "eq.u1")
+                #expect(queryValue("order", in: req) == "id.asc")
+                if let cursor = queryValue("id", in: req) {
+                    #expect(cursor == "gt.0499")
+                    return jsonResponse([["id": "0500", "name": "Last"]])
+                }
+                let rows = (0..<500).map { ["id": String(format: "%04d", $0), "name": "Item"] }
+                return jsonResponse(rows)
+            case "POST":
+                #expect(req.headers["Prefer"] == "resolution=ignore-duplicates,return=minimal")
+                #expect(queryValue("on_conflict", in: req) == "id")
+                let row = bodyObject(req)
+                #expect(row["id"] as? String == "same-id")
+                #expect(row["owner_id"] as? String == "u1")
+                #expect(row["checked"] as? Bool == false)
+                #expect(row["note"] as? String == "organic")
+            case "PATCH", "DELETE":
+                #expect(queryValue("owner_id", in: req) == "eq.u1")
+                #expect(queryValue("id", in: req) == "eq.same-id")
+                if req.method == "PATCH" { #expect(bodyObject(req)["checked"] as? Bool == true) }
+            default:
+                Issue.record("Unexpected shopping request: \(req.method)")
+            }
+            return HTTPResponse(statusCode: 204)
+        }
+        let c = client(transport, userId: "u1")
+        #expect(try await c.listShoppingListItems(ownerId: "u1").count == 501)
+        let item = ShoppingListExtraItem(id: "same-id", name: "Apples", note: "organic")
+        try await c.insertShoppingListItemIfMissing(item, ownerId: "u1")
+        try await c.insertShoppingListItemIfMissing(item, ownerId: "u1")
+        try await c.setShoppingListItemChecked(id: item.id, checked: true, ownerId: "u1")
+        try await c.deleteShoppingListItem(id: item.id, ownerId: "u1")
+        await #expect(throws: SupabaseError.self) {
+            try await c.insertShoppingListItemIfMissing(item, ownerId: "other")
+        }
+        await #expect(throws: SupabaseError.self) {
+            try await c.listShoppingListItems(ownerId: "other")
+        }
+        #expect(await transport.requests.count == 6)
+    }
+
+    @Test func shoppingRejectsAnInFlightResponseAfterSignOut() async {
+        let reader = SigningOutShoppingTransport()
+        let readClient = client(reader)
+        await reader.signOutDuringNextRequest(readClient)
+        await #expect(throws: SupabaseError.self) {
+            try await readClient.listShoppingListItems(ownerId: "user-1")
+        }
+
+        let writer = SigningOutShoppingTransport()
+        let writeClient = client(writer)
+        await writer.signOutDuringNextRequest(writeClient)
+        await #expect(throws: SupabaseError.self) {
+            try await writeClient.setShoppingListItemChecked(id: "item", checked: true, ownerId: "user-1")
+        }
+    }
+
+    @Test func cookingPhotoSigningAndCleanupUseStorageContract() async throws {
+        let transport = NutritionMockTransport { req in
+            if req.method == "POST" {
+                #expect(req.url.path == "/storage/v1/object/sign/cooking-photos/u1/ev/p.jpg")
+                #expect(bodyObject(req)["expiresIn"] as? Int == 3600)
+                return jsonResponse(["signedURL": "/object/sign/cooking-photos/u1/ev/p.jpg?token=signed"])
+            }
+            #expect(req.method == "DELETE")
+            #expect(req.url.path == "/storage/v1/object/cooking-photos")
+            #expect(bodyObject(req)["prefixes"] as? [String] == ["u1/ev/p.jpg"])
+            return HTTPResponse(statusCode: 200)
+        }
+        let c = client(transport, userId: "u1")
+        let url = try await c.cookingPhotoURL(path: "u1/ev/p.jpg")
+        #expect(url.absoluteString == "https://example.supabase.co/storage/v1/object/sign/cooking-photos/u1/ev/p.jpg?token=signed")
+        try await c.deleteCookingPhotos(paths: ["u1/ev/p.jpg", "u2/ev/p.jpg"], ownerId: "u1")
+        await #expect(throws: SupabaseError.self) {
+            try await c.deleteCookingPhotos(paths: ["u2/ev/p.jpg"], ownerId: "u2")
+        }
+        #expect(await transport.requests.count == 2)
     }
 
     @Test func shareLinksUseCanonicalOrigin() {
@@ -422,6 +700,20 @@ struct DurationParserTests {
         let ds = CookingDurationParser.durations(for: step)
         #expect(ds.map(\.seconds) == [120, 600])
         #expect(ds.first?.label == "2 min")
+    }
+
+    @Test func untrustedDurationsCannotOverflowOrStartUnexpectedTimers() {
+        #expect(seconds("Wait 99999999999999999999999 hours") == [])
+        #expect(seconds("Wait -3 minutes") == [])
+        #expect(seconds("Wait 1/0 minutes") == [])
+        let range = CookingDurationParser.parse("Rest 5–9999999999999999999999 seconds")
+        #expect(range.first?.seconds == 5)
+        #expect(range.first?.maxSeconds == nil)
+        let step = Instruction(
+            stepNumber: 1, text: "Wait 5 minutes",
+            simplifiedSteps: [SimplifiedStep(text: "Rest", durationSec: .max)]
+        )
+        #expect(CookingDurationParser.durations(for: step).map(\.seconds) == [300])
     }
 
     @Test func clockFormatting() {
