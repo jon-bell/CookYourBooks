@@ -18,20 +18,30 @@ public final class CookYourBooksDatabase: Sendable {
         self.path = path
     }
 
-    /// Open a per-account WAL-mode `DatabasePool` at `<directory>/cyb_<accountId>.sqlite`.
+    /// Open a per-account WAL-mode `DatabasePool`. UUIDs and existing safe IDs
+    /// retain their filenames. Other IDs are encoded without losing characters.
     public static func open(directory: URL, accountId: String) throws -> CookYourBooksDatabase {
+        guard !accountId.isEmpty, accountId.utf8.count <= 100 else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let filename: String
+        if let uuid = UUID(uuidString: accountId) {
+            filename = "cyb_\(uuid.uuidString.lowercased()).sqlite"
+        } else if accountId.range(of: #"\A[a-z0-9_-]+\z"#, options: .regularExpression) != nil {
+            filename = "cyb_\(accountId).sqlite"
+        } else {
+            let encoded = accountId.utf8.map { String(format: "%02x", Int($0)) }.joined()
+            filename = "cyb~\(encoded).sqlite"
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let sanitized = accountId
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9_-]"#, with: "_", options: .regularExpression)
-        let dbURL = directory.appendingPathComponent("cyb_\(sanitized).sqlite")
+        let dbURL = directory.appendingPathComponent(filename)
         return try open(path: dbURL.path)
     }
 
     /// Open a WAL-mode `DatabasePool` at a specific file path.
     public static func open(path: String) throws -> CookYourBooksDatabase {
         var config = Configuration()
-        config.maximumReaderCount = max(4, ProcessInfo.processInfo.activeProcessorCount)
+        config.maximumReaderCount = min(8, max(4, ProcessInfo.processInfo.activeProcessorCount))
         config.busyMode = .timeout(5.0)
         config.prepareDatabase { db in
             try db.execute(sql: "PRAGMA foreign_keys = OFF")
@@ -57,11 +67,11 @@ public final class CookYourBooksDatabase: Sendable {
         return CookYourBooksDatabase(writer: queue, path: nil)
     }
 
-    /// Checkpoint WAL and vacuum free pages during idle maintenance.
+    /// Checkpoint the database and truncate the WAL during idle maintenance.
     public func checkpoint() throws {
         if let pool = writer as? DatabasePool {
             try pool.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+                _ = try db.checkpoint(.truncate)
             }
         }
     }
@@ -411,6 +421,23 @@ public final class CookYourBooksDatabase: Sendable {
                     kind TEXT NOT NULL,
                     deleted_at INTEGER NOT NULL
                 );
+                CREATE INDEX tombstones_deleted_at_idx ON local_delete_tombstones(deleted_at);
+                """)
+        }
+
+        m.registerMigration("v2_outbox_metadata_and_tombstone_keys") { db in
+            try db.execute(sql: """
+                ALTER TABLE outbox ADD COLUMN recipe_starred INTEGER;
+                ALTER TABLE local_delete_tombstones RENAME TO local_delete_tombstones_v1;
+                DROP INDEX tombstones_deleted_at_idx;
+                CREATE TABLE local_delete_tombstones (
+                    entity_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    deleted_at INTEGER NOT NULL,
+                    PRIMARY KEY (entity_id, kind)
+                );
+                INSERT INTO local_delete_tombstones SELECT * FROM local_delete_tombstones_v1;
+                DROP TABLE local_delete_tombstones_v1;
                 CREATE INDEX tombstones_deleted_at_idx ON local_delete_tombstones(deleted_at);
                 """)
         }
