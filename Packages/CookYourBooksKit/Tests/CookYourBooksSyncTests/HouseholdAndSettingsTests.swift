@@ -1,3 +1,5 @@
+import CookYourBooksData
+import CookYourBooksDomain
 import CookYourBooksSync
 import Foundation
 import Testing
@@ -54,14 +56,17 @@ struct HouseholdAndSettingsTests {
         let transport = SettingsMockTransport { req in
             let path = req.url.path
             if path.hasSuffix("/household_members") {
-                return respond([
+                let rows: [[String: Any]] = [
                     ["id": "m1", "household_id": "hh1", "user_id": "owner-9", "role": "OWNER",
                      "joined_at": "2026-07-01T00:00:00+00:00", "left_at": NSNull(), "attested_tos_version": 1,
                      "library_shared": true, "library_share_attested_at": NSNull(), "library_share_attestation": NSNull()],
                     ["id": "m2", "household_id": "hh1", "user_id": "user-1", "role": "MEMBER",
                      "joined_at": "2026-07-02T00:00:00+00:00", "left_at": NSNull(), "attested_tos_version": 1,
                      "library_shared": false, "library_share_attested_at": NSNull(), "library_share_attestation": NSNull()],
-                ])
+                ]
+                if query(req)["user_id"] == "eq.user-1" { return respond(Array(rows.suffix(1))) }
+                if query(req)["household_id"] == "eq.hh1" { return respond(rows) }
+                return respond([]) // The first unscoped page can omit this user.
             }
             if path.hasSuffix("/households") {
                 return respond([["id": "hh1", "name": "The Bells", "owner_id": "owner-9", "max_members": 6,
@@ -84,8 +89,11 @@ struct HouseholdAndSettingsTests {
 
         let reqs = await transport.requests
         #expect(query(reqs[0])["left_at"] == "is.null")
+        #expect(query(reqs[0])["user_id"] == "eq.user-1")
         #expect(query(reqs[1])["id"] == "eq.hh1")
-        #expect(query(reqs[2])["id"] == "in.(owner-9,user-1)")
+        #expect(query(reqs[2])["household_id"] == "eq.hh1")
+        #expect(query(reqs[2])["left_at"] == "is.null")
+        #expect(query(reqs[3])["id"] == "in.(owner-9,user-1)")
         #expect(reqs.allSatisfy { $0.headers["Authorization"] == "Bearer token" })
     }
 
@@ -94,6 +102,18 @@ struct HouseholdAndSettingsTests {
         let client = makeClient(transport)
         #expect(try await client.fetchMyHousehold() == nil)
         #expect(await transport.requests.count == 1)
+    }
+
+    @Test func staleHouseholdClaimDoesNotLookLikeNoMembership() async throws {
+        let transport = SettingsMockTransport { req in
+            if req.url.lastPathComponent == "household_members" {
+                return respond([["id": "m", "household_id": "hh", "user_id": "user-1", "role": "MEMBER", "library_shared": true]])
+            }
+            return respond([])
+        }
+        let client = makeClient(transport)
+        await #expect(throws: SupabaseError.self) { try await client.fetchMyHousehold() }
+        #expect(await transport.requests.count == 2)
     }
 
     @Test func householdMutationsUseWebRpcContract() async throws {
@@ -113,6 +133,8 @@ struct HouseholdAndSettingsTests {
         try await client.removeHouseholdMember(userId: "u-2")
         try await client.deleteHousehold(householdId: "hh-new")
         try await client.revokeHouseholdInvite(inviteId: "inv-1")
+        try await client.renameHousehold(householdId: "hh-new", name: "New Kitchen")
+        try await client.transferHouseholdOwnership(newOwnerId: "u-2")
 
         let reqs = await transport.requests
         #expect(reqs.map { $0.url.path } == [
@@ -123,6 +145,8 @@ struct HouseholdAndSettingsTests {
             "/rest/v1/rpc/remove_household_member",
             "/rest/v1/rpc/delete_household",
             "/rest/v1/rpc/revoke_household_invite",
+            "/rest/v1/rpc/rename_household",
+            "/rest/v1/rpc/transfer_household_ownership",
         ])
         #expect(reqs.allSatisfy { $0.method == "POST" })
         #expect(bodyJSON(reqs[0])["p_name"] as? String == "Kitchen")
@@ -132,9 +156,11 @@ struct HouseholdAndSettingsTests {
         #expect(bodyJSON(reqs[4])["p_user_id"] as? String == "u-2")
         #expect(bodyJSON(reqs[5])["p_household_id"] as? String == "hh-new")
         #expect(bodyJSON(reqs[6])["p_invite_id"] as? String == "inv-1")
+        #expect(bodyJSON(reqs[7]) as? [String: String] == ["p_household_id": "hh-new", "p_name": "New Kitchen"])
+        #expect(bodyJSON(reqs[8]) as? [String: String] == ["p_new_owner_id": "u-2"])
     }
 
-    @Test func setLibrarySharingAcceptsTosAndRetries() async throws {
+    @Test func setLibrarySharingCanBeRetriedAfterExplicitTosAcceptance() async throws {
         let attempts = Counter()
         let transport = SettingsMockTransport { req in
             if req.url.lastPathComponent == "set_library_sharing", attempts.next() == 0 {
@@ -143,7 +169,15 @@ struct HouseholdAndSettingsTests {
             return HTTPResponse(statusCode: 204)
         }
         let client = makeClient(transport)
-        try await client.setLibrarySharing(householdId: "hh1", enabled: true, attestation: "mine", acceptTosIfNeeded: true)
+        do {
+            try await client.setLibrarySharing(householdId: "hh1", enabled: true, attestation: "mine")
+            Issue.record("expected TOS error")
+        } catch {
+            #expect(isTosNotAcceptedError(error))
+        }
+        #expect(await transport.requests.count == 1)
+        try await client.acceptTos()
+        try await client.setLibrarySharing(householdId: "hh1", enabled: true, attestation: "mine")
 
         let reqs = await transport.requests
         #expect(reqs.map { $0.url.lastPathComponent } == ["set_library_sharing", "accept_tos", "set_library_sharing"])
@@ -195,6 +229,56 @@ struct HouseholdAndSettingsTests {
         #expect(query(reqs[1])["order"] == "created_at.desc")
     }
 
+
+    @Test func termsGateIgnoresMarkersInUnrelatedErrorFields() {
+        let error = SupabaseError.httpError(
+            statusCode: 400, message: #"{"message":"Different error","details":"TOS_NOT_ACCEPTED: unrelated"}"#
+        )
+        #expect(!error.isTosNotAccepted)
+        #expect(!SupabaseError.invalidResponse("TOS_NOT_ACCEPTED: unrelated").isTosNotAccepted)
+    }
+
+    @Test(arguments: [
+        "  abc-123  ", "https://cookyourbooks.app/household/join?token=abc-123",
+        "cookyourbooks://household/join?token=abc%2D123",
+        "https://www.cookyourbooks.app/household/join?code=abc-123",
+    ])
+    func householdInviteParsing(_ input: String) {
+        #expect(householdInviteToken(from: input) == "abc-123")
+    }
+
+    @Test func householdInviteRejectsMissingCodesAndUnrelatedLinks() {
+        #expect(householdInviteToken(from: "https://cookyourbooks.app/household/join?token=") == nil)
+        #expect(householdInviteToken(from: "https://example.org/household/join?token=abc") == nil)
+        #expect(householdInviteToken(from: "cookyourbooks://share/join?token=abc") == nil)
+        #expect(householdInviteToken(from: "   ") == nil)
+    }
+
+    @Test func malformedInviteExpirationAndMissingSharingFlagFailClosed() throws {
+        let decoder = JSONDecoder()
+        let preview = try decoder.decode(HouseholdInvitePreview.self, from: Data(
+            #"{"household_id":"hh","household_name":"Kitchen","expires_at":"invalid","revoked":false,"used":false}"#.utf8
+        ))
+        let invite = try decoder.decode(HouseholdInvite.self, from: Data(
+            #"{"id":"i","household_id":"hh","token":"tok","created_by":"u","created_at":"","expires_at":"invalid"}"#.utf8
+        ))
+        #expect(preview.isExpired)
+        #expect(!invite.isPending)
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(HouseholdMember.self, from: Data(
+                #"{"id":"m","household_id":"hh","user_id":"u","role":"MEMBER"}"#.utf8
+            ))
+        }
+    }
+
+    @Test func scalarMutationsRejectInvalidIdentifiers() async throws {
+        let transport = SettingsMockTransport { _ in respond(NSNull()) }
+        let client = makeClient(transport)
+        await #expect(throws: SupabaseError.self) { try await client.createHousehold(name: "Kitchen") }
+        await #expect(throws: SupabaseError.self) { try await client.createHouseholdInvite(householdId: "hh") }
+        await #expect(throws: SupabaseError.self) { try await client.submitFeedback(kind: .bug, body: "Issue") }
+    }
+
     // MARK: OCR
 
     @Test func ocrKeyRequestsMatchWebContract() async throws {
@@ -217,7 +301,7 @@ struct HouseholdAndSettingsTests {
         #expect(keys[1].ocrProvider == .openaiCompatible)
         #expect(keys[1].baseUrl == "https://openrouter.ai/api/v1")
 
-        try await client.setOcrKey(provider: .openaiCompatible, rawKey: "sk-1", baseUrl: "https://api.groq.com/openai/v1", endpoint: "groq")
+        try await client.setOcrKey(provider: .openaiCompatible, rawKey: " sk-test-123 ", baseUrl: " https://api.groq.com/openai/v1/// ", endpoint: " GROQ ")
         try await client.deleteOcrKey(provider: .gemini)
         let result = await client.testOcrKey(provider: .gemini, rawKey: "bad")
         #expect(result.ok == false)
@@ -228,7 +312,7 @@ struct HouseholdAndSettingsTests {
         #expect(reqs[1].url.path == "/rest/v1/rpc/ocr_key_set")
         let set = bodyJSON(reqs[1])
         #expect(set["p_provider"] as? String == "openai-compatible")
-        #expect(set["p_raw_key"] as? String == "sk-1")
+        #expect(set["p_raw_key"] as? String == "sk-test-123")
         #expect(set["p_base_url"] as? String == "https://api.groq.com/openai/v1")
         #expect(set["p_endpoint"] as? String == "groq")
         #expect(reqs[2].url.path == "/rest/v1/rpc/ocr_key_delete")
@@ -293,6 +377,59 @@ struct HouseholdAndSettingsTests {
         #expect(!OcrProvider.isValidEndpointSlug("Upper"))
         #expect(!OcrProvider.isValidEndpointSlug(""))
         #expect(!OcrProvider.isValidEndpointSlug(String(repeating: "a", count: 33)))
+    }
+
+
+    @Test func invalidOcrInputsDoNotSendCredentialsOrSaveUnusableModels() async throws {
+        let transport = SettingsMockTransport { _ in HTTPResponse(statusCode: 204) }
+        let client = makeClient(transport)
+        await #expect(throws: SupabaseError.self) {
+            try await client.setOcrKey(provider: .openaiCompatible, rawKey: "sk-test-123", baseUrl: "example.org/v1")
+        }
+        await #expect(throws: SupabaseError.self) {
+            try await client.setOcrKey(provider: .gemini, rawKey: "short")
+        }
+        await #expect(throws: SupabaseError.self) {
+            try await client.setOcrKey(provider: .gemini, rawKey: "sk-test-123", endpoint: "private")
+        }
+        await #expect(throws: SupabaseError.self) {
+            try await client.addSavedOcrModel(provider: .gemini, endpoint: "private", model: "gemini-pro")
+        }
+        await #expect(throws: SupabaseError.self) {
+            try await client.addSavedOcrModel(provider: .gemini, model: " \n")
+        }
+        let result = await client.testOcrKey(provider: .openaiCompatible, rawKey: "sk-test-123", baseUrl: "https://example.org/v1?k=secret")
+        #expect(!result.ok)
+        #expect(result.reason == .other)
+        #expect(await transport.requests.isEmpty)
+        #expect(throws: SupabaseError.self) { try OcrProvider.normalizedBaseURL("https://name:password@host/v1") }
+        #expect(throws: SupabaseError.self) { try OcrProvider.normalizedBaseURL("https://host/v1#fragment") }
+    }
+
+    @Test func keyTestAndVaultErrorsDiscardCredentialEchoes() async throws {
+        let transport = SettingsMockTransport { req in
+            switch req.url.lastPathComponent {
+            case "ocr-key-test":
+                return respond(["ok": false, "reason": "other", "message": "echo: sk-test-123"])
+            default:
+                return respond(["message": "echo: sk-test-123"], status: 400)
+            }
+        }
+        let client = makeClient(transport)
+        let result = await client.testOcrKey(provider: .openaiCompatible, rawKey: " sk-test-123 ", baseUrl: " https://host/v1// ")
+        #expect(result.reason == .other)
+        #expect(result.message == nil)
+        #expect(!result.friendlyMessage.contains("sk-test-123"))
+        do {
+            try await client.setOcrKey(provider: .openaiCompatible, rawKey: "sk-test-123")
+            Issue.record("expected Vault error")
+        } catch {
+            #expect(!supabaseUserMessage(error).contains("sk-test-123"))
+            #expect(!String(describing: error).contains("sk-test-123"))
+        }
+        let reqs = await transport.requests
+        #expect(bodyJSON(reqs[0])["apiKey"] as? String == "sk-test-123")
+        #expect(bodyJSON(reqs[0])["baseUrl"] as? String == "https://host/v1")
     }
 
     // MARK: Feedback
@@ -393,7 +530,78 @@ struct HouseholdAndSettingsTests {
         #expect(query(reqs[1])["created_at"]?.hasPrefix("gte.") == true)
     }
 
+
+    @Test func reportingPreservesBigintPrecisionAndRejectsOutOfRangeValues() throws {
+        let decoder = JSONDecoder()
+        let row = try decoder.decode(LlmUsageSummaryRow.self, from: Data(
+            #"{"queries":9223372036854775807,"cost_usd_micros":"9007199254740993","avg_latency_ms":"42.125"}"#.utf8
+        ))
+        #expect(row.queries == .max)
+        #expect(row.costUsdMicros == 9_007_199_254_740_993)
+        #expect(row.avgLatencyMs == 42.125)
+        #expect(LlmUsageTotals([row, row]).queries == .max)
+        for json in [#"{"bytes":"9223372036854775808"}"#, #"{"bytes":9223372036854775808}"#, #"{"bytes":"NaN"}"#] {
+            #expect(throws: DecodingError.self) { try decoder.decode(TransferSummaryRow.self, from: Data(json.utf8)) }
+        }
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(LlmUsageSummaryRow.self, from: Data(#"{"avg_latency_ms":"Infinity"}"#.utf8))
+        }
+    }
+
+    @Test func allUsageRequestsCanShareAnExactRangeCutoff() async throws {
+        let transport = SettingsMockTransport { _ in respond([]) }
+        let client = makeClient(transport)
+        let asOf = try #require(parseSupabaseTimestamp("2026-11-04T09:02:01Z"))
+        _ = try await client.fetchLlmUsageSummary(days: 7, asOf: asOf)
+        _ = try await client.fetchLlmUsageReport(days: 7, asOf: asOf)
+        _ = try await client.fetchDataTransferSummary(days: 7, asOf: asOf)
+        _ = try await client.fetchDataTransferReport(days: 7, asOf: asOf)
+        let cutoff = "2026-10-28T09:02:01.000Z"
+        let reqs = await transport.requests
+        #expect(bodyJSON(reqs[0])["p_from"] as? String == cutoff)
+        #expect(query(reqs[1])["created_at"] == "gte.\(cutoff)")
+        #expect(bodyJSON(reqs[2])["p_from"] as? String == cutoff)
+        #expect(query(reqs[3])["created_at"] == "gte.\(cutoff)")
+    }
+
     // MARK: Privacy & danger zone
+
+    @Test func resettingWatermarksAttemptsSnapshotAndKeepsFailedUploads() async throws {
+        let repo = LibraryRepository(database: try CookYourBooksDatabase.inMemory())
+        let ownerId = "user-1"
+        let ownTopic = "recipes:\(ownerId)"
+        let householdTopic = "household_recipes:\(ownerId):household-1"
+        let stamp = "2026-07-08T12:00:00Z"
+        for topic in [ownTopic, householdTopic] {
+            try repo.saveSyncState(SyncStateRecord(topic: topic, highWaterTs: stamp, highWaterId: "latest"))
+        }
+        let rule = try ConversionRule(fromUnit: "cup", toUnit: "gram", factor: 0.000_231, priority: .house)
+        try repo.saveHouseConversionRule(rule, ownerId: ownerId)
+
+        try repo.saveSyncState(SyncStateRecord(topic: ownTopic))
+        try repo.resetHouseholdWatermarks(ownerId: ownerId)
+        #expect(try repo.getSyncState(topic: ownTopic).highWaterTs.isEmpty)
+        #expect(try repo.getSyncState(topic: householdTopic).highWaterTs.isEmpty)
+        #expect(try repo.countPendingOutbox() == 1)
+
+        let snapshot = MessagePackCodec.encode(.map(["generatedAt": .string(stamp)]))
+        let transport = SettingsMockTransport { req in
+            switch req.url.lastPathComponent {
+            case "house_conversion_upsert": return HTTPResponse(statusCode: 503)
+            case "library-snapshot": return HTTPResponse(statusCode: 200, body: snapshot)
+            default: return respond([])
+            }
+        }
+        let engine = SyncEngine(client: makeClient(transport), repository: repo)
+        let report = try await engine.syncNow()
+        #expect(report.usedSnapshot)
+        #expect(report.pushError != nil)
+        #expect(try repo.countPendingOutbox() == 1)
+        #expect(try repo.listHouseConversionRules(ownerId: ownerId) == [rule])
+        let reqs = await transport.requests
+        #expect(reqs.first?.url.lastPathComponent == "house_conversion_upsert")
+        #expect(reqs.filter { $0.url.lastPathComponent == "library-snapshot" }.count == 2)
+    }
 
     @Test func interactionSignalsAndAccountDeletion() async throws {
         let transport = SettingsMockTransport { req in

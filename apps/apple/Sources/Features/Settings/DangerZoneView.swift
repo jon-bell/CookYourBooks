@@ -19,10 +19,12 @@ struct DangerZoneView: View {
     // Maintenance
     @State private var maintenanceMessage: String?
     @State private var confirmResync = false
+    @State private var resyncing = false
 
     // Privacy
     @State private var shareSignals = true
     @State private var signalsLoaded = false
+    @State private var signalsLoading = false
     @State private var signalsSaving = false
 
     // Delete account
@@ -47,10 +49,11 @@ struct DangerZoneView: View {
         .navigationTitle("Data & Privacy")
         .settingsInlineTitle()
         .task { await loadSignals() }
+        .refreshable { await loadSignals() }
         .confirmationDialog("Force a full resync?", isPresented: $confirmResync, titleVisibility: .visible) {
             Button("Resync Everything") { Task { await forceFullResync() } }
         } message: {
-            Text("Clears this device's sync watermarks and re-downloads your whole library (and household content) from the server. Pending local changes are uploaded first and are not lost.")
+            Text("Clears this device's sync watermarks and downloads your library and any shared household content. Sync tries to upload pending changes first and keeps any changes still queued.")
         }
         .sheet(isPresented: $showDeleteSheet) {
             DeleteAccountSheet()
@@ -73,7 +76,7 @@ struct DangerZoneView: View {
                     }
                 }
             }
-            .disabled(exporting || model.repository == nil)
+            .disabled(exporting || resyncing || model.repository == nil)
 
             if let exportSummary {
                 Text(exportSummary).font(.caption).foregroundStyle(.secondary)
@@ -91,7 +94,7 @@ struct DangerZoneView: View {
         } header: {
             Text("Export your library")
         } footer: {
-            Text("A full copy of every collection and recipe you own, as structured JSON (re-importable) or one combined Markdown document.")
+            Text("Export your local library as one Markdown document or as JSON for recipe import with the CookYourBooks CLI.")
         }
     }
 
@@ -101,21 +104,31 @@ struct DangerZoneView: View {
     }
 
     private func prepareExports() async {
-        guard let repo = model.repository else { return }
+        guard let repo = model.repository, !exporting, !resyncing else { return }
         exporting = true
         error = nil
         defer { exporting = false }
         let ownerId = model.currentOwnerId
-        let ids = model.collectionSummaries.filter { $0.ownerId == ownerId }.map(\.id)
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try LibraryExport.write(repository: repo, collectionIds: ids)
-            }.value
+            let worker = Task.detached(priority: .userInitiated) {
+                try LibraryExport.write(repository: repo, ownerId: ownerId)
+            }
+            let result = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard model.currentOwnerId == ownerId, model.repository === repo, !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: result.json.deletingLastPathComponent())
+                return
+            }
             exportJSONURL = result.json
             exportMarkdownURL = result.markdown
             exportSummary = "\(result.collections) collections · \(result.recipes) recipes"
+        } catch is CancellationError {
+            return
         } catch {
-            self.error = "Export failed: \(error.localizedDescription)"
+            self.error = "Export failed: \(supabaseUserMessage(error))"
         }
     }
 
@@ -130,13 +143,13 @@ struct DangerZoneView: View {
             } label: {
                 Label("Force Full Resync", systemImage: "arrow.clockwise.icloud")
             }
-            .disabled(isOffline || model.isSyncing)
+            .disabled(isOffline || model.isSyncing || resyncing || exporting || model.repository == nil)
             Button {
                 checkpoint()
             } label: {
                 Label("Checkpoint Database (WAL)", systemImage: "externaldrive.badge.checkmark")
             }
-            .disabled(model.database == nil)
+            .disabled(model.database == nil || model.isSyncing || resyncing)
             if let maintenanceMessage {
                 Text(maintenanceMessage).font(.caption).foregroundStyle(.secondary)
             }
@@ -158,9 +171,13 @@ struct DangerZoneView: View {
     /// an empty keyset cursor — which routes through the `library-snapshot`
     /// full pull, exactly like a brand-new device.
     private func forceFullResync() async {
-        guard let repo = model.repository else { return }
+        guard let repo = model.repository, !isOffline, !resyncing, !exporting else { return }
         let ownerId = model.currentOwnerId
+        resyncing = true
+        defer { resyncing = false }
         do {
+            try await model.waitForCurrentSync()
+            guard model.currentOwnerId == ownerId else { return }
             for topic in SyncTopics.own(ownerId: ownerId) {
                 try repo.saveSyncState(SyncStateRecord(topic: topic))
             }
@@ -170,7 +187,8 @@ struct DangerZoneView: View {
             if let err = model.lastSyncError {
                 maintenanceMessage = "Resync finished with an error: \(err)"
             } else if let r = model.lastSyncReport {
-                maintenanceMessage = "Resynced \(r.collectionsPulled) collections and \(r.recipesPulled) recipes (\(SettingsFormat.bytes(Int64(r.bytesPulled))))."
+                let mode = r.usedSnapshot ? "Full snapshot" : "Full download by pages"
+                maintenanceMessage = "\(mode) downloaded \(r.collectionsPulled) collections and \(r.recipesPulled) recipes (\(SettingsFormat.bytes(Int64(r.bytesPulled))))."
             }
         } catch {
             maintenanceMessage = "Resync failed: \(error.localizedDescription)"
@@ -182,17 +200,23 @@ struct DangerZoneView: View {
     @ViewBuilder
     private var privacySection: some View {
         Section {
-            Toggle(isOn: Binding(
-                get: { shareSignals },
-                set: { newValue in Task { await saveSignals(newValue) } }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Help improve search & suggestions")
-                    Text("Shares which search results you open and which nutrition/tag suggestions you accept or correct. Kept 180 days, never shared with your household.")
-                        .font(.caption).foregroundStyle(.secondary)
+            if signalsLoaded {
+                Toggle(isOn: Binding(
+                    get: { shareSignals },
+                    set: { newValue in Task { await saveSignals(newValue) } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Help improve search & suggestions")
+                        Text("Shares which search results you open and which nutrition or tag suggestions you accept or correct. The service retains this data for 180 days.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                .disabled(signalsLoading || signalsSaving)
+            } else if signalsLoading {
+                ProgressView()
+            } else {
+                Button("Load Preference") { Task { await loadSignals() } }
             }
-            .disabled(!signalsLoaded || signalsSaving)
         } header: {
             Text("Product improvement")
         } footer: {
@@ -201,18 +225,27 @@ struct DangerZoneView: View {
     }
 
     private func loadSignals() async {
-        guard !isOffline else { return }
-        if let value = try? await model.supabaseClient.fetchShareInteractionSignals() {
+        guard !isOffline, !signalsLoading, !signalsSaving else { return }
+        signalsLoading = true
+        defer { signalsLoading = false }
+        do {
+            guard let value = try await model.supabaseClient.fetchShareInteractionSignals() else {
+                throw SupabaseError.invalidResponse("Your product improvement preference is unavailable.")
+            }
             shareSignals = value
+            signalsLoaded = true
+            error = nil
+        } catch {
+            self.error = supabaseUserMessage(error)
         }
-        signalsLoaded = true
     }
 
-    /// Optimistic with rollback, like the web toggle.
     private func saveSignals(_ enabled: Bool) async {
+        guard signalsLoaded, !signalsSaving, !signalsLoading, !isOffline else { return }
         let previous = shareSignals
         shareSignals = enabled
         signalsSaving = true
+        error = nil
         defer { signalsSaving = false }
         do {
             try await model.supabaseClient.setShareInteractionSignals(enabled)
@@ -232,10 +265,11 @@ struct DangerZoneView: View {
             } label: {
                 Label("Delete Account…", systemImage: "trash")
             }
+            .disabled(exporting || resyncing)
         } header: {
             Text("Danger zone")
         } footer: {
-            Text("Permanently deletes your account, every collection and recipe you own, your household membership, and all sync data. This cannot be undone.")
+            Text("Permanently deletes your account, library, household membership, and sync data. The audit log retains entries with the account link removed. Household owners with other active members must transfer ownership first.")
         }
     }
 }
@@ -253,7 +287,7 @@ private struct DeleteAccountSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("This permanently deletes your CookYourBooks account and all of your data: collections, recipes, photos, cooking history, household membership, OCR keys and usage history. Shared copies other people forked are theirs and are not affected.")
+                    Text("This permanently deletes your CookYourBooks account, library, cooking history, household membership, and usage records. Other members keep recipes they already forked.")
                         .font(.callout)
                 }
                 Section {
@@ -293,33 +327,76 @@ private struct DeleteAccountSheet: View {
     }
 
     private func deleteAccount() async {
+        guard typed == "DELETE", !busy, let session = model.session, !session.accessToken.isEmpty else { return }
+        let ownerId = session.userId
+        let database = model.database
         busy = true
         error = nil
+        defer { busy = false }
         do {
             try await model.supabaseClient.deleteMyAccount()
         } catch {
-            busy = false
             self.error = supabaseUserMessage(error)
             return
         }
-        // The account is gone server-side; drop the session and this account's
-        // local SQLite cache so nothing of it lingers on the device.
-        let dbPath = model.database?.path
-        await model.signOut()
-        if let dbPath {
-            for suffix in ["", "-wal", "-shm"] {
-                try? FileManager.default.removeItem(atPath: dbPath + suffix)
+        // The server-side deletion has committed. Drain any in-flight sync
+        // before closing SQLite and removing this account's files.
+        try? await model.waitForCurrentSync()
+        if model.session?.userId == ownerId {
+            model.selectedShoppingRecipeIds = []
+            model.pendingHouseholdInviteToken = nil
+            await model.signOut()
+        }
+        do {
+            try LocalAccountFiles.remove(ownerId: ownerId, database: database)
+        } catch {
+            model.lastSyncError = "Account deleted, but this device couldn't remove every local file: \(error.localizedDescription)"
+        }
+        dismiss()
+    }
+}
+
+private enum LocalAccountFiles {
+    static func exportDirectory(ownerId: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("CookYourBooksExports", isDirectory: true)
+            .appendingPathComponent(accountFileComponent(ownerId), isDirectory: true)
+    }
+
+    static func remove(ownerId: String, database: CookYourBooksDatabase?) throws {
+        let files = FileManager.default
+        // Match AppModel.activateSession and CookYourBooksDatabase.open(directory:accountId:).
+        let base = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? files.temporaryDirectory
+        let defaultPath = base.appendingPathComponent("CookYourBooks/Databases", isDirectory: true)
+            .appendingPathComponent("cyb_\(accountFileComponent(ownerId)).sqlite").path
+        let path = database?.path ?? defaultPath
+        var failure: Error?
+        do {
+            try database?.writer.close()
+        } catch {
+            failure = error
+        }
+        let targets = ["", "-wal", "-shm"].map { URL(fileURLWithPath: path + $0) } + [exportDirectory(ownerId: ownerId)]
+        for target in targets {
+            do {
+                try files.removeItem(at: target)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                continue
+            } catch {
+                if failure == nil { failure = error }
             }
         }
-        busy = false
-        dismiss()
+        if let failure { throw failure }
+    }
+
+    private static func accountFileComponent(_ ownerId: String) -> String {
+        ownerId.lowercased().replacingOccurrences(of: #"[^a-z0-9_-]"#, with: "_", options: .regularExpression)
     }
 }
 
 // MARK: - Sync topics
 
-/// Own-library pull topics used by `SyncEngine` (household topics are reset via
-/// `resetHouseholdWatermarks`). Keep in sync with `SyncEngine.swift`.
+/// Own-library pull topics used by SyncEngine.
 enum SyncTopics {
     static func own(ownerId: String) -> [String] {
         [
@@ -345,48 +422,141 @@ enum LibraryExport {
         let recipes: Int
     }
 
-    private struct Envelope: Encodable {
-        let format = "cookyourbooks-library"
-        let version = 1
-        let exportedAt: String
-        let collections: [RecipeCollection]
-    }
-
-    static func write(repository: LibraryRepository, collectionIds: [String]) throws -> Result {
-        let collections = try collectionIds.compactMap { try repository.fetchCollection(id: $0) }
-            .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    static func write(repository: LibraryRepository, ownerId: String) throws -> Result {
         let stamp = supabaseTimestampString(Date())
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let jsonData = try encoder.encode(Envelope(exportedAt: stamp, collections: collections))
-
-        var md: [String] = ["# CookYourBooks library", "", "_Exported \(stamp)_", ""]
-        var recipeCount = 0
-        for collection in collections {
-            md.append("# \(collection.title)")
-            md.append("")
-            for recipe in collection.recipes {
-                recipeCount += 1
-                // Demote recipe headings one level under the collection heading.
-                let body = MarkdownExporter.export(recipe)
-                    .split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { $0.hasPrefix("#") ? "#" + $0 : String($0) }
-                    .joined(separator: "\n")
-                md.append(body)
-                md.append("")
-                md.append("---")
-                md.append("")
-            }
-        }
-
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CookYourBooksExport", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = LocalAccountFiles.exportDirectory(ownerId: ownerId)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
         let day = String(stamp.prefix(10))
         let jsonURL = dir.appendingPathComponent("cookyourbooks-library-\(day).json")
         let mdURL = dir.appendingPathComponent("cookyourbooks-library-\(day).md")
-        try jsonData.write(to: jsonURL, options: .atomic)
-        try Data(md.joined(separator: "\n").utf8).write(to: mdURL, options: .atomic)
-        return Result(json: jsonURL, markdown: mdURL, collections: collections.count, recipes: recipeCount)
+        do {
+            return try writeFiles(
+                repository: repository, ownerId: ownerId, stamp: stamp,
+                jsonURL: jsonURL, mdURL: mdURL
+            )
+        } catch {
+            try? files.removeItem(at: dir)
+            throw error
+        }
+    }
+
+    private static func writeFiles(
+        repository: LibraryRepository, ownerId: String, stamp: String,
+        jsonURL: URL, mdURL: URL
+    ) throws -> Result {
+        let privateFile: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+        guard FileManager.default.createFile(atPath: jsonURL.path, contents: nil, attributes: privateFile),
+              FileManager.default.createFile(atPath: mdURL.path, contents: nil, attributes: privateFile) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let json = try FileHandle(forWritingTo: jsonURL)
+        defer { try? json.close() }
+        let markdown = try FileHandle(forWritingTo: mdURL)
+        defer { try? markdown.close() }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let metadata = try JSONSerialization.data(withJSONObject: ["exported_at": stamp, "owner_id": ownerId], options: [.sortedKeys])
+        try json.write(contentsOf: metadata.dropLast())
+        try json.write(contentsOf: Data(",\n\"collections\":[".utf8))
+        try markdown.write(contentsOf: Data("# CookYourBooks library\n\n_Exported \(stamp)_\n".utf8))
+
+        // Use one WAL read snapshot and stream each row to disk. A concurrent
+        // sync can keep writing while both files describe the same library.
+        let (collectionCount, recipeCount) = try repository.database.writer.read { db in
+            var collectionCount = 0
+            var recipeCount = 0
+            let collections = try CollectionRecord.fetchCursor(
+                db, sql: """
+                    SELECT * FROM recipe_collections
+                    WHERE owner_id = ? AND deleted = 0
+                    ORDER BY title COLLATE NOCASE, id
+                    """,
+                arguments: [ownerId]
+            )
+            while let record = try collections.next() {
+                try Task.checkCancellation()
+                var collection = try jsonObject(record.toDomain(), encoder: encoder)
+                collection.removeValue(forKey: "recipes")
+                if collectionCount > 0 { try json.write(contentsOf: Data(",".utf8)) }
+                collectionCount += 1
+                let fields = try JSONSerialization.data(withJSONObject: collection, options: [.sortedKeys])
+                try json.write(contentsOf: fields.dropLast())
+                try json.write(contentsOf: Data(",\n\"recipes\":[".utf8))
+                let heading = record.title.split(whereSeparator: \.isNewline).joined(separator: " ")
+                try markdown.write(contentsOf: Data("\n## \(heading)\n\n".utf8))
+
+                var firstRecipe = true
+                let recipes = try RecipeRecord.fetchCursor(
+                    db, sql: """
+                        SELECT * FROM recipes
+                        WHERE collection_id = ? AND deleted = 0
+                        ORDER BY sort_order, title COLLATE NOCASE, id
+                        """,
+                    arguments: [record.id]
+                )
+                while let recipe = try recipes.next() {
+                    try Task.checkCancellation()
+                    if recipe.hasContent && !recipe.isBodyLoaded {
+                        throw SupabaseError.invalidResponse("Some recipe bodies haven't downloaded. Sync your library and try again.")
+                    }
+                    let domain = recipe.toDomain()
+                    if !firstRecipe { try json.write(contentsOf: Data(",".utf8)) }
+                    firstRecipe = false
+                    recipeCount += 1
+                    let fields = try cliRecipe(domain, record: recipe, encoder: encoder)
+                    try json.write(contentsOf: Data("\n".utf8))
+                    try json.write(contentsOf: JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]))
+                    let body = MarkdownExporter.export(domain)
+                        .split(separator: "\n", omittingEmptySubsequences: false)
+                        .enumerated()
+                        .map { index, line in
+                            if index == 0 || line == "## Ingredients" || line == "## Instructions" {
+                                return "##" + line
+                            }
+                            return String(line)
+                        }
+                        .joined(separator: "\n")
+                    try markdown.write(contentsOf: Data("\(body)\n\n---\n\n".utf8))
+                }
+                try json.write(contentsOf: Data("]}".utf8))
+            }
+            return (collectionCount, recipeCount)
+        }
+        try json.write(contentsOf: Data("\n]}\n".utf8))
+        try json.synchronize()
+        try markdown.synchronize()
+        return Result(json: jsonURL, markdown: mdURL, collections: collectionCount, recipes: recipeCount)
+    }
+
+    /// Adds the flattened fields understood by cli_import_recipe, alongside
+    /// the richer recipe metadata from the native library.
+    private static func cliRecipe(_ recipe: Recipe, record: RecipeRecord, encoder: JSONEncoder) throws -> [String: Any] {
+        var fields = try jsonObject(recipe, encoder: encoder)
+        fields["servings_amount"] = record.servingsAmount
+        fields["servings_description"] = record.servingsDescription
+        fields["sort_order"] = record.sortOrder
+        fields["ingredients"] = try recipe.ingredients.map { ingredient in
+            var values = try jsonObject(ingredient, encoder: encoder)
+            if let quantity = values["quantity"] as? [String: Any] {
+                for (key, value) in quantity { values["quantity_\(key)"] = value }
+            }
+            return values
+        }
+        fields["instructions"] = try recipe.instructions.map { step in
+            var values = try jsonObject(step, encoder: encoder)
+            values["ingredient_ref_details"] = values["ingredient_refs"]
+            values["ingredient_refs"] = step.ingredientRefs.map(\.ingredientId)
+            return values
+        }
+        return fields
+    }
+
+    private static func jsonObject<T: Encodable>(_ value: T, encoder: JSONEncoder) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any] else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding)
+        }
+        return object
     }
 }

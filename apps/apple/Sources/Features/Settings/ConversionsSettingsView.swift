@@ -1,5 +1,6 @@
 import CookYourBooksData
 import CookYourBooksDomain
+import Foundation
 import SwiftUI
 
 /// House conversion rules CRUD — native port of `ConversionsSection.tsx`.
@@ -25,7 +26,8 @@ struct ConversionsSettingsView: View {
                 if rules.isEmpty {
                     Text("No house conversions yet.").foregroundStyle(.secondary)
                 }
-                ForEach(rules) { rule in
+                let shownRules = rules
+                ForEach(shownRules) { rule in
                     Button {
                         editing = RuleDraft(rule: rule)
                     } label: {
@@ -38,7 +40,7 @@ struct ConversionsSettingsView: View {
                     }
                 }
                 .onDelete { offsets in
-                    delete(offsets.map { rules[$0] })
+                    delete(offsets.compactMap { shownRules.indices.contains($0) ? shownRules[$0] : nil })
                 }
             } header: {
                 Text("House conversions (\(rules.count))")
@@ -58,12 +60,14 @@ struct ConversionsSettingsView: View {
             }
         }
         .sheet(item: $editing) { draft in
-            ConversionRuleEditor(draft: draft, existing: rules) { rule in
-                save(rule)
+            ConversionRuleEditor(draft: draft) { rule in
+                try save(rule, isNew: draft.isNew)
             }
         }
         .onAppear(perform: reload)
-        .onChange(of: model.lastSyncReport?.durationMs) { _, _ in reload() }
+        .onChange(of: model.isSyncing) { _, syncing in
+            if !syncing { reload() }
+        }
     }
 
     private func ruleRow(_ rule: ConversionRule) -> some View {
@@ -76,7 +80,7 @@ struct ConversionsSettingsView: View {
                 }
             }
             Spacer()
-            Text("1 \(rule.fromUnit) = \(Quantity.formatNumber(rule.factor)) \(rule.toUnit)")
+            Text("1 \(rule.fromUnit) = \(rule.factor.formatted(.number.precision(.significantDigits(1...8)))) \(rule.toUnit)")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.trailing)
         }
@@ -93,32 +97,69 @@ struct ConversionsSettingsView: View {
         }
     }
 
-    private func save(_ rule: ConversionRule) {
-        guard let repo = model.repository else {
-            error = "Your library isn't open yet."
-            return
+    private func save(_ rule: ConversionRule, isNew: Bool) throws {
+        guard let repo = model.repository else { throw RuleEditError.libraryUnavailable }
+        let ownerId = model.currentOwnerId
+        let current = try repo.listHouseConversionRules(ownerId: ownerId)
+        guard isNew || current.contains(where: { $0.id == rule.id }) else {
+            throw RuleEditError.ruleRemoved
         }
-        do {
-            try repo.saveHouseConversionRule(rule, ownerId: model.currentOwnerId)
-            reload()
-            model.refreshOutboxCount()
-            Task { await model.syncNow() }
-        } catch {
-            self.error = error.localizedDescription
+        let duplicate = current.first {
+            $0.id != rule.id
+                && Units.canonicalName($0.fromUnit) == rule.fromUnit
+                && Units.canonicalName($0.toUnit) == rule.toUnit
+                && ($0.ingredientName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    == (rule.ingredientName ?? "").lowercased()
         }
+        if let duplicate {
+            guard isNew else { throw RuleEditError.duplicate }
+            let update = try ConversionRule(
+                id: duplicate.id, fromUnit: rule.fromUnit, toUnit: rule.toUnit,
+                factor: rule.factor, ingredientName: rule.ingredientName, notes: rule.notes, priority: .house
+            )
+            try repo.saveHouseConversionRule(update, ownerId: ownerId)
+        } else {
+            try repo.saveHouseConversionRule(rule, ownerId: ownerId)
+        }
+        didChangeRules()
     }
 
     private func delete(_ targets: [ConversionRule]) {
         guard let repo = model.repository else { return }
+        var didDelete = false
+        var deleteError: String?
         do {
             for rule in targets {
                 try repo.deleteHouseConversionRule(id: rule.id)
+                didDelete = true
             }
-            reload()
-            model.refreshOutboxCount()
-            Task { await model.syncNow() }
         } catch {
-            self.error = error.localizedDescription
+            deleteError = error.localizedDescription
+        }
+        if didDelete { didChangeRules() }
+        if let deleteError { error = deleteError }
+    }
+
+    private func didChangeRules() {
+        reload()
+        model.refreshOutboxCount()
+        let ownerId = model.currentOwnerId
+        Task {
+            try await model.waitForCurrentSync()
+            guard model.currentOwnerId == ownerId, model.pendingOutboxCount > 0 else { return }
+            await model.syncNow()
+        }
+    }
+
+    private enum RuleEditError: LocalizedError {
+        case libraryUnavailable, duplicate, ruleRemoved
+
+        var errorDescription: String? {
+            switch self {
+            case .libraryUnavailable: "Your library isn't open yet."
+            case .duplicate: "A rule already exists for these units and ingredient."
+            case .ruleRemoved: "This rule was deleted. Close the editor and add a new rule."
+            }
         }
     }
 }
@@ -152,7 +193,7 @@ struct RuleDraft: Identifiable, Hashable {
         fromAmount = "1"
         fromUnit = rule.fromUnit
         ingredient = rule.ingredientName ?? ""
-        toAmount = Quantity.formatNumber(rule.factor)
+        toAmount = String(rule.factor)
         toUnit = rule.toUnit
         notes = rule.notes ?? ""
     }
@@ -160,17 +201,15 @@ struct RuleDraft: Identifiable, Hashable {
 
 private struct ConversionRuleEditor: View {
     @State var draft: RuleDraft
-    let existing: [ConversionRule]
-    let onSave: (ConversionRule) -> Void
+    let onSave: (ConversionRule) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
 
     /// Taste-tier units are meaningless to convert; excluded like the web form.
     private static let unitOptions: [String] = Units.all.filter { $0.dimension != .taste }.map(\.name)
 
-    init(draft: RuleDraft, existing: [ConversionRule], onSave: @escaping (ConversionRule) -> Void) {
+    init(draft: RuleDraft, onSave: @escaping (ConversionRule) throws -> Void) {
         _draft = State(initialValue: draft)
-        self.existing = existing
         self.onSave = onSave
     }
 
@@ -234,11 +273,15 @@ private struct ConversionRuleEditor: View {
     }
 
     private static func parse(_ s: String) -> Double? {
-        let t = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
         if let v = Double(t) { return v }
         // Accept simple fractions like "1/2".
-        let parts = t.split(separator: "/")
-        if parts.count == 2, let n = Double(parts[0]), let d = Double(parts[1]), d != 0 { return n / d }
+        let parts = t.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count == 2,
+           let numerator = Double(parts[0].trimmingCharacters(in: .whitespaces)), numerator.isFinite, numerator > 0,
+           let denominator = Double(parts[1].trimmingCharacters(in: .whitespaces)), denominator.isFinite, denominator > 0 {
+            return numerator / denominator
+        }
         return nil
     }
 
@@ -257,23 +300,16 @@ private struct ConversionRuleEditor: View {
             error = "Pick units for both sides."
             return
         }
-        let ingredient = draft.ingredient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ingredient = draft.ingredient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let ingredientOrNil: String? = ingredient.isEmpty ? nil : ingredient
         if fromUnit == toUnit && ingredientOrNil == nil {
             error = "A generic rule converting a unit to itself is a no-op."
             return
         }
-        // Re-adding the same (from, to, ingredient) key updates that rule instead
-        // of creating a duplicate — same as the web's houseByKey lookup.
-        let key = { (r: ConversionRule) in
-            r.fromUnit == fromUnit && r.toUnit == toUnit
-                && (r.ingredientName?.lowercased() ?? "") == (ingredientOrNil?.lowercased() ?? "")
-        }
-        let id = draft.isNew ? (existing.first(where: key)?.id ?? draft.id) : draft.id
         let notes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let rule = try ConversionRule(
-                id: id,
+                id: draft.id,
                 fromUnit: fromUnit,
                 toUnit: toUnit,
                 factor: toAmount / fromAmount,
@@ -281,7 +317,7 @@ private struct ConversionRuleEditor: View {
                 notes: notes.isEmpty ? nil : notes,
                 priority: .house
             )
-            onSave(rule)
+            try onSave(rule)
             dismiss()
         } catch {
             self.error = error.localizedDescription
