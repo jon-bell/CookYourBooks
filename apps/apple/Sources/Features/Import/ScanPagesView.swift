@@ -32,6 +32,7 @@ struct ScanPagesView: View {
     @State private var isbnMessage: String?
     @State private var isbnPhotoItem: PhotosPickerItem?
     @State private var lookedUp: BookMetadata?
+    @State private var lookedUpIsbn: String?
 
     // OCR config
     @State private var ocrConfig: OcrBatchConfig?
@@ -44,12 +45,17 @@ struct ScanPagesView: View {
     @State private var showFileImporter = false
     @State private var showDocumentCamera = false
     @State private var isPreparing = false
+    @State private var preparation: Task<Void, Never>?
+    @State private var uploadTask: Task<Void, Never>?
 
     // Upload
     @State private var isUploading = false
     @State private var tracker = ImportUploadTracker()
     @State private var errorMessage: String?
     @State private var createdBatch: ImportBatchRoute?
+
+    private static let maxPages = 120
+    private static let maxPreparedBytes = 48 * 1024 * 1024
 
     static let newCookbookTag = "__new_cookbook__"
 
@@ -79,7 +85,10 @@ struct ScanPagesView: View {
         }
         #endif
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.image], allowsMultipleSelection: true) { res in
-            if case .success(let urls) = res { addFiles(urls) }
+            switch res {
+            case .success(let urls): addFiles(urls)
+            case .failure(let error): errorMessage = importErrorMessage(error)
+            }
         }
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -93,26 +102,34 @@ struct ScanPagesView: View {
         }
         #if canImport(VisionKit) && os(iOS)
         .fullScreenCover(isPresented: $showDocumentCamera) {
-            ImportDocumentCamera { images in
+            ImportDocumentCamera { prepared, count in
                 showDocumentCamera = false
-                addImageData(images)
-            } onCancel: {
+                appendPrepared(prepared, requested: count)
+            } onCancel: { message in
                 showDocumentCamera = false
+                if let message { errorMessage = message }
             }
             .ignoresSafeArea()
         }
         #endif
         .navigationDestination(item: $createdBatch) { route in
-            ImportBatchDetailView(batchId: route.id)
+            ImportBatchDetailView(batchId: route.id, initialMessage: route.kickError)
         }
-        .task {
+        .task(id: model.currentOwnerId) {
             if collectionSelection.isEmpty {
                 collectionSelection = model.collectionSummaries.first { $0.ownerId == model.currentOwnerId && $0.sourceType == SourceType.publishedBook.rawValue }?.id
                     ?? model.collectionSummaries.first { $0.ownerId == model.currentOwnerId }?.id
                     ?? Self.newCookbookTag
             }
-            if !sharedFileURLs.isEmpty, pages.isEmpty { addFiles(sharedFileURLs) }
+            if !sharedFileURLs.isEmpty, pages.isEmpty,
+               sharedFileURLs.contains(where: { ImportSharedFiles.validatedFile($0) != nil }) {
+                addFiles(sharedFileURLs, shared: true)
+            }
             await loadConfig()
+        }
+        .onDisappear {
+            preparation?.cancel()
+            uploadTask?.cancel()
         }
     }
 
@@ -145,6 +162,7 @@ struct ScanPagesView: View {
         } footer: {
             Text("Shoot one recipe page per photo. Mark a page as “continues previous” when a recipe runs across a page break.")
         }
+        .disabled(isPreparing || isUploading)
     }
 
     @ViewBuilder
@@ -189,12 +207,19 @@ struct ScanPagesView: View {
             Spacer()
             Menu {
                 Button {
-                    pages[index].joinsPrevious.toggle()
+                    if let position = pages.firstIndex(where: { $0.id == page.id }), position > 0 {
+                        pages[position].joinsPrevious.toggle()
+                    }
                 } label: {
                     Label(page.joinsPrevious ? "Start a New Recipe Here" : "Continues Previous Page", systemImage: "link")
                 }
                 .disabled(index == 0)
-                Picker("Page Type", selection: Binding(get: { pages[index].kind }, set: { pages[index].kind = $0 })) {
+                Picker("Page Type", selection: Binding(
+                    get: { pages.first { $0.id == page.id }?.kind ?? page.kind },
+                    set: { kind in
+                        if let position = pages.firstIndex(where: { $0.id == page.id }) { pages[position].kind = kind }
+                    }
+                )) {
                     Text("Recipe").tag(ImportPageKind.recipe)
                     Text("Table of Contents").tag(ImportPageKind.toc)
                     Text("Notes").tag(ImportPageKind.notes)
@@ -204,11 +229,13 @@ struct ScanPagesView: View {
                     .disabled(index == 0)
                 Button { move(index, by: 1) } label: { Label("Move Down", systemImage: "arrow.down") }
                     .disabled(index == pages.count - 1)
-                Button(role: .destructive) { pages.remove(at: index) } label: { Label("Remove", systemImage: "trash") }
+                Button(role: .destructive) { pages.removeAll { $0.id == page.id } } label: { Label("Remove", systemImage: "trash") }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
+            #if os(macOS)
             .menuStyle(.button)
+            #endif
             .buttonStyle(.borderless)
             .fixedSize()
         }
@@ -303,7 +330,7 @@ struct ScanPagesView: View {
     }
 
     private var canUpload: Bool {
-        !pages.isEmpty && !isUploading && !isPreparing && model.canUseCloudImport && ocrConfig != nil
+        !pages.isEmpty && !collectionSelection.isEmpty && !isUploading && !isPreparing && model.canUseCloudImport && ocrConfig != nil
             && (collectionSelection != Self.newCookbookTag || !newTitle.trimmingCharacters(in: .whitespaces).isEmpty)
     }
 
@@ -326,38 +353,63 @@ struct ScanPagesView: View {
     }
 
     private func addPhotoItems(_ items: [PhotosPickerItem]) {
+        prepare(count: items.count) { index in
+            let item = items[index]
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+            return await Task.detached(priority: .userInitiated) {
+                autoreleasepool { ImportImageProcessor.prepare(imageData: data) }
+            }.value
+        }
+    }
+
+    private func addFiles(_ urls: [URL], shared: Bool = false) {
+        prepare(count: urls.count, sharedFiles: shared ? urls : []) { index in
+            let url = urls[index]
+            return await Task.detached(priority: .userInitiated) {
+                autoreleasepool { ImportImageProcessor.prepare(fileURL: url) }
+            }.value
+        }
+    }
+
+    private func prepare(
+        count: Int, sharedFiles: [URL] = [], load: @escaping @MainActor (Int) async -> ImportPreparedPage?
+    ) {
+        guard !isPreparing, !isUploading else { return }
         isPreparing = true
-        Task {
-            var datas: [Data] = []
-            for item in items {
-                if let d = try? await item.loadTransferable(type: Data.self) { datas.append(d) }
+        errorMessage = nil
+        preparation = Task {
+            defer { isPreparing = false }
+            var prepared: [ImportPreparedPage] = []
+            var available = remainingBytes
+            for index in 0..<min(count, max(0, Self.maxPages - pages.count)) {
+                guard !Task.isCancelled else { return }
+                guard let page = await load(index) else { continue }
+                available -= page.fullJpeg.count + page.thumbJpeg.count
+                guard available >= 0 else { break }
+                prepared.append(page)
             }
-            await prepareAndAppend(datas)
+            guard !Task.isCancelled else { return }
+            appendPrepared(prepared, requested: count)
+            if prepared.count == count { ImportSharedFiles.remove(sharedFiles) }
         }
     }
 
-    private func addFiles(_ urls: [URL]) {
-        isPreparing = true
-        Task {
-            let datas = urls.compactMap { try? ImportSharedFiles.readData(at: $0) }
-            await prepareAndAppend(datas)
-        }
+    private var remainingBytes: Int {
+        Self.maxPreparedBytes - pages.reduce(0) { $0 + $1.fullJpeg.count + $1.thumbJpeg.count }
     }
 
-    private func addImageData(_ datas: [Data]) {
-        isPreparing = true
-        Task { await prepareAndAppend(datas) }
-    }
-
-    private func prepareAndAppend(_ datas: [Data]) async {
-        let prepared = await Task.detached(priority: .userInitiated) {
-            datas.compactMap { ImportImageProcessor.prepare(imageData: $0) }
-        }.value
-        pages.append(contentsOf: prepared)
-        if prepared.count < datas.count {
-            errorMessage = "\(datas.count - prepared.count) image(s) couldn't be read."
+    private func appendPrepared(_ prepared: [ImportPreparedPage], requested: Int) {
+        var added = 0
+        var available = remainingBytes
+        for page in prepared.prefix(max(0, Self.maxPages - pages.count)) {
+            available -= page.fullJpeg.count + page.thumbJpeg.count
+            guard available >= 0 else { break }
+            pages.append(page)
+            added += 1
         }
-        isPreparing = false
+        errorMessage = added < requested
+            ? "Added \(added) of \(requested) images. Some could not be read or exceeded the scan size limit."
+            : nil
     }
 
     // MARK: ISBN
@@ -373,17 +425,18 @@ struct ScanPagesView: View {
     }
 
     private func performLookup(_ isbn: String) async {
-        do {
-            newIsbn = isbn
-            if let meta = await OpenLibrary.lookup(isbn: isbn) {
-                lookedUp = meta
-                if let t = meta.title, newTitle.isEmpty { newTitle = t }
-                if let a = meta.author, newAuthor.isEmpty { newAuthor = a }
-                if batchName.isEmpty, let t = meta.title { batchName = t }
-                isbnMessage = "Found “\(meta.title ?? isbn)”\(meta.publicationYear.map { " (\($0))" } ?? "")."
-            } else {
-                isbnMessage = "No Open Library match for \(isbn). Enter the details by hand."
-            }
+        newIsbn = isbn
+        let metadata = await OpenLibrary.lookup(isbn: isbn)
+        guard !Task.isCancelled, ISBN.normalize(newIsbn) == isbn else { return }
+        lookedUp = metadata
+        lookedUpIsbn = metadata == nil ? nil : isbn
+        if let meta = metadata {
+            if let title = meta.title, newTitle.isEmpty { newTitle = title }
+            if let author = meta.author, newAuthor.isEmpty { newAuthor = author }
+            if batchName.isEmpty, let title = meta.title { batchName = title }
+            isbnMessage = "Found “\(meta.title ?? isbn)”\(meta.publicationYear.map { " (\($0))" } ?? "")."
+        } else {
+            isbnMessage = "No Open Library match for \(isbn). Enter the details by hand."
         }
     }
 
@@ -415,14 +468,17 @@ struct ScanPagesView: View {
 
     private func loadConfig() async {
         guard model.canUseCloudImport else {
+            ocrConfig = nil
             configLoaded = true
             return
         }
         let client = model.supabaseClient
         async let cfg = try? client.getEffectiveOcrConfig()
         async let models = try? client.listSavedOcrModels()
-        ocrConfig = await cfg
-        savedModels = (await models) ?? []
+        let (config, choices) = await (cfg, models)
+        guard !Task.isCancelled else { return }
+        ocrConfig = config.flatMap { $0.isConfigured ? $0 : nil }
+        savedModels = choices ?? []
         configLoaded = true
     }
 
@@ -438,24 +494,32 @@ struct ScanPagesView: View {
     }
 
     private func upload() {
-        guard canUpload, let config = effectiveConfig(), let repo = model.repository else { return }
+        guard canUpload, let config = effectiveConfig() else { return }
+        guard let repo = model.repository else {
+            errorMessage = ImportSaveError.noLibrary.localizedDescription
+            return
+        }
         isUploading = true
         errorMessage = nil
-        Task {
+        let capturedPages = pages.map(\.upload)
+        let selection = collectionSelection
+        uploadTask = Task {
             defer { isUploading = false }
             do {
                 let owner = model.currentOwnerId
-                var targetId: String? = collectionSelection
+                var targetId = selection
                 var name = batchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if collectionSelection == Self.newCookbookTag {
+                if selection == Self.newCookbookTag {
+                    let isbn = ISBN.normalize(newIsbn)
+                    let metadata = isbn == lookedUpIsbn ? lookedUp : nil
                     let title = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cookbook = RecipeCollection.cookbook(
                         ownerId: owner,
                         title: title,
                         author: newAuthor.isEmpty ? nil : newAuthor,
-                        isbn: ISBN.normalize(newIsbn),
-                        publisher: lookedUp?.publisher,
-                        publicationYear: lookedUp?.publicationYear
+                        isbn: isbn,
+                        publisher: metadata?.publisher,
+                        publicationYear: metadata?.publicationYear
                     )
                     try repo.saveCollection(cookbook, ownerId: owner)
                     model.refreshOutboxCount()
@@ -463,36 +527,40 @@ struct ScanPagesView: View {
                     collectionSelection = cookbook.id
                     if name.isEmpty { name = title }
                 }
+                guard let destination = try repo.fetchCollectionRecord(id: targetId),
+                      !destination.deleted, destination.ownerId == owner else {
+                    throw ImportSaveError.collectionNotWritable
+                }
                 if name.isEmpty {
                     name = model.collectionSummaries.first { $0.id == targetId }?.title ?? "Scan \(Date().formatted(date: .abbreviated, time: .shortened))"
                 }
                 // import_batches.target_collection_id is an FK: make sure a freshly
                 // created (outbox-pending) collection reaches the server first.
                 if model.pendingOutboxCount > 0 {
-                    while model.isSyncing { try? await Task.sleep(for: .milliseconds(200)) }
+                    while model.isSyncing { try await Task.sleep(for: .milliseconds(200)) }
                     await model.syncNow()
                 }
+                try Task.checkCancellation()
+                guard owner == model.currentOwnerId else { throw ImportSaveError.notSignedIn }
                 let input = ImportBatchUploadInput(
                     ownerId: owner,
                     name: name,
                     targetCollectionId: targetId,
                     config: config,
                     sourceKind: sourceKind,
-                    pages: pages.map(\.upload)
+                    pages: capturedPages
                 )
                 let tracker = self.tracker
                 tracker.progress = nil
                 let result = try await model.supabaseClient.uploadImportBatch(input, onProgress: { p in
                     Task { @MainActor in tracker.progress = p }
                 })
-                if let kickError = result.kickError {
-                    errorMessage = kickError
-                }
                 ImportSharedFiles.remove(sharedFileURLs)
                 pages.removeAll()
-                createdBatch = ImportBatchRoute(id: result.batchId)
+                guard !Task.isCancelled else { return }
+                createdBatch = ImportBatchRoute(id: result.batchId, kickError: result.kickError)
             } catch {
-                errorMessage = importErrorMessage(error)
+                if !Task.isCancelled { errorMessage = importErrorMessage(error) }
             }
         }
     }
@@ -500,6 +568,7 @@ struct ScanPagesView: View {
 
 struct ImportBatchRoute: Identifiable, Hashable {
     let id: String
+    let kickError: String?
 }
 
 /// Main-actor progress relay so the `@Sendable` upload callback never captures the view.
@@ -514,8 +583,8 @@ final class ImportUploadTracker {
 #if canImport(VisionKit) && os(iOS)
 /// `VNDocumentCameraViewController` wrapper returning one JPEG per scanned page.
 struct ImportDocumentCamera: UIViewControllerRepresentable {
-    let onFinish: @MainActor @Sendable ([Data]) -> Void
-    let onCancel: @MainActor @Sendable () -> Void
+    let onFinish: @MainActor @Sendable ([ImportPreparedPage], Int) -> Void
+    let onCancel: @MainActor @Sendable (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish, onCancel: onCancel) }
 
@@ -528,34 +597,40 @@ struct ImportDocumentCamera: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: VNDocumentCameraViewController, context: Context) {}
 
     final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate, @unchecked Sendable {
-        let onFinish: @MainActor @Sendable ([Data]) -> Void
-        let onCancel: @MainActor @Sendable () -> Void
+        let onFinish: @MainActor @Sendable ([ImportPreparedPage], Int) -> Void
+        let onCancel: @MainActor @Sendable (String?) -> Void
 
-        init(onFinish: @escaping @MainActor @Sendable ([Data]) -> Void, onCancel: @escaping @MainActor @Sendable () -> Void) {
+        init(onFinish: @escaping @MainActor @Sendable ([ImportPreparedPage], Int) -> Void,
+             onCancel: @escaping @MainActor @Sendable (String?) -> Void) {
             self.onFinish = onFinish
             self.onCancel = onCancel
         }
 
         nonisolated func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
-            var datas: [Data] = []
-            for i in 0..<scan.pageCount {
-                if let d = scan.imageOfPage(at: i).jpegData(compressionQuality: 0.9) { datas.append(d) }
+            let count = scan.pageCount
+            var pages: [ImportPreparedPage] = []
+            var bytes = 0
+            for index in 0..<min(count, 120) {
+                let page = autoreleasepool {
+                    scan.imageOfPage(at: index).jpegData(compressionQuality: 0.9)
+                        .flatMap { ImportImageProcessor.prepare(imageData: $0) }
+                }
+                guard let page else { continue }
+                bytes += page.fullJpeg.count + page.thumbJpeg.count
+                guard bytes <= 48 * 1024 * 1024 else { break }
+                pages.append(page)
             }
-            let captured = datas
-            let finish = self.onFinish
-            MainActor.assumeIsolated {
-                finish(captured)
-            }
+            let prepared = pages
+            Task { @MainActor in onFinish(prepared, count) }
         }
 
         nonisolated func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
-            let cancel = self.onCancel
-            MainActor.assumeIsolated { cancel() }
+            Task { @MainActor in onCancel(nil) }
         }
 
         nonisolated func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
-            let cancel = self.onCancel
-            MainActor.assumeIsolated { cancel() }
+            let message = error.localizedDescription
+            Task { @MainActor in onCancel(message) }
         }
     }
 }

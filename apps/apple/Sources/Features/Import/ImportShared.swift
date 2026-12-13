@@ -1,6 +1,7 @@
 import CookYourBooksData
 import CookYourBooksDomain
 import CookYourBooksSync
+import CryptoKit
 import Foundation
 import ImageIO
 import SwiftUI
@@ -44,6 +45,17 @@ enum ImportImageProcessor {
 
     static func prepare(imageData: Data) -> ImportPreparedPage? {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
+        return prepare(source: source)
+    }
+
+    static func prepare(fileURL: URL) -> ImportPreparedPage? {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return prepare(source: source)
+    }
+
+    private static func prepare(source: CGImageSource) -> ImportPreparedPage? {
         guard let full = downscaled(source: source, targetWidth: pageWidth),
               let thumb = downscaled(source: source, targetWidth: thumbWidth),
               let fullJpeg = jpegData(full),
@@ -53,9 +65,11 @@ enum ImportImageProcessor {
     }
 
     static func prepare(cgImage: CGImage, sourcePdfPage: Int? = nil) -> ImportPreparedPage? {
-        guard let data = jpegData(cgImage), var page = prepare(imageData: data) else { return nil }
-        page.sourcePdfPage = sourcePdfPage
-        return page
+        guard let data = jpegData(cgImage),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumb = downscaled(source: source, targetWidth: thumbWidth),
+              let thumbData = jpegData(thumb) else { return nil }
+        return ImportPreparedPage(fullJpeg: data, thumbJpeg: thumbData, sourcePdfPage: sourcePdfPage)
     }
 
     /// Thumbnail-API downscale (applies EXIF orientation, never upscales).
@@ -66,7 +80,8 @@ enum ImportImageProcessor {
         if let orientation = props?[kCGImagePropertyOrientation] as? UInt32, (5...8).contains(orientation) {
             swap(&w, &h)
         }
-        let scale = min(1, targetWidth / max(w, 1))
+        guard w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
+        let scale = min(1, targetWidth / w, (targetWidth * 2) / max(w, h))
         let maxPixel = max(1, Int((max(w, h) * scale).rounded()))
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -109,6 +124,7 @@ struct ImportJPEGThumbnail: View {
 struct ImportStorageThumbnail: View {
     @Environment(AppModel.self) private var model
     let path: String?
+    var fits = false
     @State private var url: URL?
 
     var body: some View {
@@ -116,7 +132,7 @@ struct ImportStorageThumbnail: View {
             if let url {
                 AsyncImage(url: url) { phase in
                     switch phase {
-                    case .success(let image): image.resizable().scaledToFill()
+                    case .success(let image): image.resizable().aspectRatio(contentMode: fits ? .fit : .fill)
                     case .failure: Image(systemName: "photo").foregroundStyle(.secondary)
                     default: ProgressView()
                     }
@@ -127,8 +143,10 @@ struct ImportStorageThumbnail: View {
             }
         }
         .task(id: path) {
+            url = nil
             guard let path, !path.isEmpty else { return }
-            url = try? await model.supabaseClient.importImageURL(path: path)
+            let signed = try? await model.supabaseClient.importImageURL(path: path)
+            if !Task.isCancelled { url = signed }
         }
     }
 }
@@ -162,49 +180,48 @@ struct ImportDraftEditorState: Equatable {
         return "\(ing.name)\(desc)\(prep)"
     }
 
-    /// Rebuild a recipe. Ingredients/steps whose line text is unchanged keep their
-    /// original parsed structure (ids, quantities, step refs); edited lines are re-parsed.
-    func recipe(from original: ParsedRecipeDraft, sourceUrl: String?) -> Recipe {
-        let origIngredients = Dictionary(original.ingredients.map { (Self.line(for: $0), $0) }, uniquingKeysWith: { a, _ in a })
-        let ingredients: [Ingredient] = ingredientsText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .compactMap { origIngredients[$0] ?? IngredientParser.parseLine($0) }
-        let keptIds = Set(ingredients.map(\.id))
-        let origSteps = Dictionary(original.instructions.map { ($0.text, $0) }, uniquingKeysWith: { a, _ in a })
-        let instructions: [Instruction] = instructionsText
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .enumerated()
-            .map { idx, text in
-                if let orig = origSteps[text] {
-                    return Instruction(
-                        id: orig.id, stepNumber: idx + 1, text: text,
-                        ingredientRefs: orig.ingredientRefs.filter { keptIds.contains($0.ingredientId) },
-                        temperature: orig.temperature, subInstructions: orig.subInstructions,
-                        simplifiedSteps: orig.simplifiedSteps, notes: orig.notes
-                    )
-                }
-                return Instruction(stepNumber: idx + 1, text: text)
+    /// Reuse unchanged fields verbatim, including folded steps and serving ranges.
+    func editedDraft(_ original: ParsedRecipeDraft) -> ParsedRecipeDraft {
+        let baseline = Self(draft: original)
+        var edited = original
+        edited.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if edited.title?.isEmpty == true { edited.title = nil }
+        if servings != baseline.servings {
+            let amount = Double(servings.trimmingCharacters(in: .whitespaces))
+            edited.servings = amount.flatMap { try? Servings(amount: $0, description: original.servings?.description) }
+        }
+        edited.description = description.isEmpty ? nil : description
+        edited.timeEstimate = timeEstimate.isEmpty ? nil : timeEstimate
+        if ingredientsText != baseline.ingredientsText {
+            var existing = Dictionary(grouping: original.ingredients, by: Self.line(for:))
+            edited.ingredients = Self.lines(ingredientsText).compactMap { text in
+                existing[text]?.isEmpty == false ? existing[text]?.removeFirst() : IngredientParser.parseLine(text)
             }
-        let servingsValue = Double(servings.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil }
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Recipe(
-            title: trimmedTitle.isEmpty ? "Untitled Recipe" : trimmedTitle,
-            servings: servingsValue.map { Servings(uncheckedAmount: $0, description: original.servings?.description) },
-            ingredients: ingredients,
-            instructions: instructions,
-            description: description.isEmpty ? nil : description,
-            timeEstimate: timeEstimate.isEmpty ? nil : timeEstimate,
-            equipment: original.equipment,
-            bookTitle: original.bookTitle,
-            pageNumbers: original.pageNumbers,
-            sourceImageText: original.sourceImageText,
-            sourceUrl: sourceUrl
-        )
+        }
+        if instructionsText != baseline.instructionsText {
+            var existing = Dictionary(grouping: original.instructions, by: \.text)
+            edited.instructions = Self.lines(instructionsText).enumerated().map { index, text in
+                let step = existing[text]?.isEmpty == false ? existing[text]?.removeFirst() : nil
+                return Instruction(
+                    id: step?.id ?? UUID().uuidString.lowercased(), stepNumber: index + 1, text: text,
+                    ingredientRefs: step?.ingredientRefs ?? [], temperature: step?.temperature,
+                    subInstructions: step?.subInstructions, simplifiedSteps: step?.simplifiedSteps, notes: step?.notes
+                )
+            }
+        }
+        return edited
     }
+
+    func recipe(from original: ParsedRecipeDraft, sourceUrl: String?) -> Recipe {
+        ImportRecipeDraft(draft: editedDraft(original)).recipe(sourceUrl: sourceUrl)
+    }
+
+    private static func lines(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
 }
 
 /// Form sections for editing a draft in place.
@@ -311,7 +328,7 @@ enum ImportSaver {
     static func findOrCreateWebCollection(model: AppModel, platformTitle: String, sourceUrl: String?) throws -> String {
         guard let repo = model.repository else { throw ImportSaveError.noLibrary }
         let owner = model.currentOwnerId
-        let existing = model.collectionSummaries
+        let existing = try repo.listCollectionSummaries(ownerId: owner, includeHousehold: false)
             .filter { $0.ownerId == owner && $0.sourceType == SourceType.website.rawValue && $0.title == platformTitle }
             .min { $0.updatedAt < $1.updatedAt }
         if let existing { return existing.id }
@@ -330,22 +347,83 @@ enum ImportSaver {
 
     static func save(_ recipe: Recipe, model: AppModel, collectionId: String) throws {
         guard let repo = model.repository else { throw ImportSaveError.noLibrary }
+        guard let collection = try repo.fetchCollectionRecord(id: collectionId),
+              !collection.deleted, collection.ownerId == model.currentOwnerId else {
+            throw ImportSaveError.collectionNotWritable
+        }
         try repo.saveRecipe(recipe, collectionId: collectionId)
         model.refreshOutboxCount()
     }
 
-    /// Kick a background sync so the save reaches Supabase.
+    static func destination(for item: ImportItem, batch: ImportBatch?, model: AppModel) -> String? {
+        [item.assignedCollectionId, batch?.targetCollectionId].compactMap { $0 }.first { id in
+            model.collectionSummaries.contains { $0.id == id && $0.ownerId == model.currentOwnerId }
+        }
+    }
+
+    static func promote(
+        _ item: ImportItem, index: Int, editor: ImportDraftEditorState? = nil,
+        model: AppModel, collectionId: String
+    ) throws -> String {
+        let entry = item.recipeDrafts[index]
+        var draft = entry
+        if let editor { draft.draft = editor.editedDraft(entry.draft) }
+        let target = model.collectionSummaries.first { $0.id == collectionId }
+        let usesAssignment = item.assignedCollectionId == nil || item.assignedCollectionId == collectionId
+        let assignedPage = usesAssignment ? item.assignedPageNumber.map { [$0] } : nil
+        var assignedId: String?
+        if usesAssignment, index == 0, item.createdRecipeIds.isEmpty, let id = item.assignedRecipeId,
+           let existing = try model.repository?.fetchRecipeRecord(id: id),
+           !existing.deleted, existing.collectionId == collectionId {
+            assignedId = id
+        }
+        // A failed or ambiguous acknowledgement can be retried against the
+        // same draft revision without creating a second local recipe.
+        let fingerprint = "\(item.id)|\(item.updatedAt ?? "")|\(index)"
+        let digest = Array(SHA256.hash(data: Data(fingerprint.utf8)).prefix(16))
+        let stableId = UUID(uuid: (
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], (digest[6] & 0x0f) | 0x80, digest[7],
+            (digest[8] & 0x3f) | 0x80, digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+        )).uuidString.lowercased()
+        let recipe = draft.recipe(
+            id: assignedId ?? stableId,
+            bookTitle: target?.sourceType == SourceType.publishedBook.rawValue ? target?.title : nil,
+            pageNumbers: assignedPage
+        )
+        try save(recipe, model: model, collectionId: collectionId)
+        return recipe.id
+    }
+
+    /// Keep the OCR drafts available until the saved recipes have synced.
+    static func syncBeforeReview(model: AppModel) async throws {
+        let owner = model.currentOwnerId
+        while model.isSyncing { try await Task.sleep(for: .milliseconds(200)) }
+        guard model.canUseCloudImport, model.currentOwnerId == owner else { throw ImportSaveError.notSignedIn }
+        await model.syncNow()
+        guard model.currentOwnerId == owner else { throw ImportSaveError.notSignedIn }
+        if let error = model.lastSyncError { throw ImportSaveError.syncFailed(error) }
+    }
+
+    /// Kick a background sync so a single-source import reaches Supabase.
     static func syncSoon(model: AppModel) {
-        Task { await model.syncNow() }
+        let owner = model.currentOwnerId
+        Task {
+            while model.isSyncing { try? await Task.sleep(for: .milliseconds(200)) }
+            if model.currentOwnerId == owner, model.pendingOutboxCount > 0 { await model.syncNow() }
+        }
     }
 }
 
 enum ImportSaveError: LocalizedError {
     case noLibrary
     case notSignedIn
+    case collectionNotWritable
+    case syncFailed(String)
 
     var errorDescription: String? {
         switch self {
+        case .syncFailed(let details): "The recipe is saved on this device. Retry to sync it and finish review. \(details)"
+        case .collectionNotWritable: "Choose a collection you own to save this recipe."
         case .noLibrary: "Your library isn't open yet. Try again in a moment."
         case .notSignedIn: "Sign in to use AI import — it runs on your account's server-side key."
         }
@@ -364,18 +442,66 @@ func importErrorMessage(_ error: Error) -> String {
     (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
 }
 
-/// Removes files the Share Extension copied into the app-group container once consumed.
+/// App Group shares are published atomically by the extension as share.json.
 enum ImportSharedFiles {
-    static func remove(_ urls: [URL]) {
-        for url in urls where url.isFileURL {
-            try? FileManager.default.removeItem(at: url)
-        }
+    struct Share: Decodable {
+        let kind: String
+        let values: [String]
     }
 
-    /// Reads a shared file, tolerating security-scoped URLs (fileImporter on macOS/iOS).
-    static func readData(at url: URL) throws -> Data {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        return try Data(contentsOf: url)
+    static var directory: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.cookyourbooks")?
+            .appendingPathComponent("SharedImports", isDirectory: true).resolvingSymlinksInPath()
     }
+
+    static func pending() -> [(folder: URL, share: Share)] {
+        guard let root = directory, let children = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var shares: [(URL, Share, Date)] = []
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+        for child in children {
+            guard child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { continue }
+            let date = (try? child.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if date < cutoff {
+                try? FileManager.default.removeItem(at: child)
+                continue
+            }
+            guard UUID(uuidString: child.lastPathComponent) != nil,
+                  let data = try? Data(contentsOf: child.appendingPathComponent("share.json")),
+                  let share = try? JSONDecoder().decode(Share.self, from: data) else { continue }
+            shares.append((child, share, date))
+        }
+        return shares.sorted { $0.2 < $1.2 }.map { ($0.0, $0.1) }
+    }
+
+    static func validatedFile(_ url: URL) -> URL? {
+        guard url.isFileURL, let root = directory else { return nil }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        let immediate = resolved.deletingLastPathComponent()
+        guard immediate.path == root.path ||
+            (immediate.deletingLastPathComponent().path == root.path && UUID(uuidString: immediate.lastPathComponent) != nil),
+            (try? resolved.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+        return resolved
+    }
+
+    static func remove(_ urls: [URL]) {
+        for url in urls.compactMap(validatedFile) {
+            let parent = url.deletingLastPathComponent()
+            if parent.path != directory?.path, UUID(uuidString: parent.lastPathComponent) != nil {
+                try? FileManager.default.removeItem(at: parent)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+}
+
+
+func importWebURL(_ text: String) -> URL? {
+    let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+          ["http", "https"].contains(scheme), url.host?.isEmpty == false else { return nil }
+    return url
 }

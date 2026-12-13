@@ -62,7 +62,7 @@ private func sampleDraft() -> [String: Any] { [
 struct ImportSyncTests {
     // MARK: Upload + batch creation + kick
 
-    @Test("uploadImportBatch uploads pages+thumbs, upserts batch & items, then kicks ocr_kick")
+    @Test("uploadImportBatch reserves a batch, uploads pages and referenced thumbs, then starts OCR")
     func uploadBatchWirePaths() async throws {
         let transport = ImportTransport { _ in HTTPResponse(statusCode: 200, body: Data("null".utf8)) }
         let sb = client(transport)
@@ -87,7 +87,8 @@ struct ImportSyncTests {
 
         let reqs = await transport.requests
         let uploads = reqs.filter { $0.url.path.contains("/storage/v1/object/imports/") }
-        #expect(uploads.count == 6)
+        #expect(uploads.count == 5)
+        #expect(!uploads.contains { $0.url.path.hasSuffix("/thumbs/p1.jpg") })
         let uploadPaths = Set(uploads.map(\.url.path))
         #expect(uploadPaths.contains("/storage/v1/object/imports/user-42/batch-1/pages/p1.jpg"))
         #expect(uploadPaths.contains("/storage/v1/object/imports/user-42/batch-1/thumbs/p2.jpg"))
@@ -101,8 +102,8 @@ struct ImportSyncTests {
 
         let batchReq = try #require(reqs.first { $0.url.path == "/rest/v1/import_batches" })
         #expect(batchReq.method == "POST")
-        #expect(batchReq.url.query == "on_conflict=id")
-        #expect(batchReq.headers["Prefer"]?.contains("resolution=merge-duplicates") == true)
+        #expect(batchReq.url.query == nil)
+        #expect(batchReq.headers["Prefer"] == "return=minimal")
         let batch = try #require(body(batchReq) as? [String: Any])
         #expect(batch["id"] as? String == "batch-1")
         #expect(batch["owner_id"] as? String == "user-42")
@@ -130,12 +131,12 @@ struct ImportSyncTests {
         #expect(items[1]["is_toc"] as? Bool == true)
         #expect(items[1]["page_index"] as? Int == 1)
 
-        // Ordering: storage → batch → items → kick.
+        // Ordering: reserve batch → storage → items → kick.
         let kickIdx = try #require(reqs.lastIndex { $0.url.path == "/rest/v1/rpc/ocr_kick" })
         let itemsIdx = try #require(reqs.firstIndex { $0.url.path == "/rest/v1/import_items" })
         let batchIdx = try #require(reqs.firstIndex { $0.url.path == "/rest/v1/import_batches" })
         let lastUpload = try #require(reqs.lastIndex { $0.url.path.contains("/storage/v1/object/") })
-        #expect(lastUpload < batchIdx && batchIdx < itemsIdx && itemsIdx < kickIdx)
+        #expect(batchIdx < lastUpload && lastUpload < itemsIdx && itemsIdx < kickIdx)
         #expect(body(reqs[kickIdx]) as? [String: String] == ["p_batch_id": "batch-1"])
     }
 
@@ -202,7 +203,8 @@ struct ImportSyncTests {
         let transport = ImportTransport { req in
             let b = body(req) as? [String: Any]
             if b?["caption"] == nil {
-                return ok(["error": "Paste the caption", "code": "NEEDS_CAPTION", "platform": "instagram"], status: 422)
+                return ok(["error": "Paste the caption", "code": "NEEDS_CAPTION", "platform": "instagram",
+                           "sourceUrl": "https://instagram.com/p/1"], status: 422)
             }
             return ok(["platform": "instagram", "platformTitle": "Instagram", "sourceUrl": "https://instagram.com/p/1", "drafts": [sampleDraft()]])
         }
@@ -213,6 +215,7 @@ struct ImportSyncTests {
         } catch let err as ImportFunctionError {
             #expect(err.code == "NEEDS_CAPTION")
             #expect(err.platform == "instagram")
+            #expect(err.sourceUrl == "https://instagram.com/p/1")
             #expect(err.statusCode == 422)
         }
         let retried = try await sb.importFromLink(url: "https://instagram.com/p/1", caption: "2 eggs\nwhisk")
@@ -262,6 +265,20 @@ struct ImportSyncTests {
         #expect(req.url.path == "/functions/v1/isbn-scan")
         #expect(body(req) as? [String: String] == ["imageBase64": "IMG", "mimeType": "image/jpeg"])
 
+        let named = ImportTransport { request in
+            if request.url.path.hasSuffix("/user_ocr_keys") {
+                return ok([["provider": "openai-compatible", "endpoint": "groq"]])
+            }
+            return ok([])
+        }
+        let namedConfig = try #require(try await client(named).getEffectiveOcrConfig())
+        #expect(namedConfig.endpoint == "groq")
+        #expect(namedConfig.fallbackModel == "gpt-5.4")
+        try await client(named).resetImportItem(itemId: "i", config: namedConfig)
+        let reset = try #require(await named.requests.last)
+        #expect((body(reset) as? [String: Any])?["p_model"] as? String == "gpt-5.4")
+        #expect((body(reset) as? [String: Any])?["p_endpoint"] as? String == "groq")
+
         let none = ImportTransport { _ in ok(["error": "No ISBN found in the image.", "code": "NO_ISBN_FOUND"], status: 422) }
         #expect(try await client(none).scanIsbn(imageBase64: "IMG").isbn == nil)
 
@@ -293,9 +310,11 @@ struct ImportSyncTests {
     @Test("Reset with config re-snapshots OCR settings; retry RPCs return counts")
     func resetAndBulkRetry() async throws {
         let transport = ImportTransport { req in
-            req.url.path.hasSuffix("import_retry_recitation_failures") || req.url.path.hasSuffix("import_retry_failures")
-                ? HTTPResponse(statusCode: 200, body: Data("3".utf8))
-                : HTTPResponse(statusCode: 204)
+            if req.url.path.hasSuffix("/import_items") { return ok([["id": "parked"]]) }
+            if req.url.path.hasSuffix("import_retry_recitation_failures") || req.url.path.hasSuffix("import_retry_failures") {
+                return ok(3)
+            }
+            return HTTPResponse(statusCode: 204)
         }
         let sb = client(transport)
         let cfg = OcrBatchConfig(provider: "gemini", model: "gemini-2.5-pro", prompt: "P", keyOwnerId: "hh-owner")
@@ -303,7 +322,7 @@ struct ImportSyncTests {
         let n = try await sb.retryRecitationFailures(
             batchId: "b", override: SavedOcrModel(id: "m", provider: "gemini", model: "gemini-2.5-flash")
         )
-        #expect(n == 3)
+        #expect(n == 4)
         #expect(try await sb.retryFailures(batchId: "b") == 3)
 
         let reqs = await transport.requests
@@ -317,6 +336,9 @@ struct ImportSyncTests {
         #expect(body(rec) as? [String: String] == [
             "p_batch_id": "b", "p_fallback_provider": "gemini", "p_fallback_model": "gemini-2.5-flash", "p_fallback_endpoint": "default",
         ])
+        let policy = try #require(reqs.first { $0.url.path.hasSuffix("import_set_recitation_policy") })
+        #expect(body(policy) as? [String: String] == ["p_batch_id": "b", "p_policy": "FALLBACK"])
+
     }
 
     // MARK: Row decoding
@@ -385,7 +407,7 @@ struct ImportSyncTests {
 
     @Test("Accepting a draft records created ids, drops it, and marks REVIEWED when empty")
     func acceptAndDiscard() async throws {
-        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        let transport = ImportTransport { _ in ok([["id": "i1"]]) }
         let sb = client(transport)
         let draft = try #require(ImportDraftDecoder.decodeDraft(sampleDraft()))
         var second = draft
@@ -405,7 +427,8 @@ struct ImportSyncTests {
         let full = try #require(body(reqs[1]) as? [String: Any])
         #expect(full["status"] as? String == "REVIEWED")
         #expect((full["parsed_drafts_json"] as? [Any])?.isEmpty == true)
-        #expect(reqs[1].url.query == "id=eq.i1")
+        #expect(reqs[1].url.query?.contains("id=eq.i1&status=eq.OCR_DONE") == true)
+        #expect(reqs[1].headers["Prefer"] == "return=representation")
         #expect(body(reqs[2]) as? [String: String] == ["status": "DISCARDED"])
     }
 
@@ -416,19 +439,141 @@ struct ImportSyncTests {
         #expect(await transport.requests.isEmpty)
     }
 
-    @Test("Delete batch clears storage then deletes the row")
+    @Test("Deletion recovers unreferenced objects and stops when Storage removal fails")
     func deleteBatch() async throws {
-        let transport = ImportTransport { req in
-            req.url.path.hasSuffix("clear_my_import_storage") ? ok(["u/b/pages/1.jpg", "u/b/thumbs/1.jpg"]) : HTTPResponse(statusCode: 200)
+        for status in [200, 503] {
+            let transport = ImportTransport { req in
+                switch (req.method, req.url.path) {
+                case ("GET", "/rest/v1/import_batches"): return ok([["id": "b", "owner_id": "u"]])
+                case ("POST", "/rest/v1/rpc/clear_my_import_storage"): return ok(["u/b/pages/1.jpg"])
+                case ("POST", "/storage/v1/object/list/imports"):
+                    let prefix = (body(req) as? [String: Any])?["prefix"] as? String
+                    if prefix == "u/b" { return ok([["name": "raw", "id": NSNull()]]) }
+                    return ok([["name": "attempt.txt", "id": "storage-id"]])
+                case ("DELETE", "/storage/v1/object/imports"): return ok([], status: status)
+                default: return HTTPResponse(statusCode: 204)
+                }
+            }
+            if status == 200 {
+                try await client(transport).deleteImportBatch(batchId: "b")
+            } else {
+                await #expect(throws: SupabaseError.self) { try await client(transport).deleteImportBatch(batchId: "b") }
+            }
+            let requests = await transport.requests
+            let rpc = try #require(requests.first { $0.url.path.hasSuffix("clear_my_import_storage") })
+            #expect(body(rpc) as? [String: String] == ["p_scope": "batch", "p_id": "b"])
+            let removal = try #require(requests.first { $0.url.path == "/storage/v1/object/imports" })
+            #expect((body(removal) as? [String: [String]])?["prefixes"] == ["u/b/pages/1.jpg", "u/b/raw/attempt.txt"])
+            #expect(requests.contains { $0.method == "DELETE" && $0.url.path == "/rest/v1/import_batches" } == (status == 200))
         }
-        try await client(transport).deleteImportBatch(batchId: "b")
-        let reqs = await transport.requests
-        #expect(reqs.map(\.url.path) == ["/rest/v1/rpc/clear_my_import_storage", "/storage/v1/object/imports", "/rest/v1/import_batches"])
-        #expect((body(reqs[0]) as? [String: String]) == ["p_scope": "batch", "p_id": "b"])
-        #expect(reqs[1].method == "DELETE")
-        #expect((body(reqs[1]) as? [String: [String]])?["prefixes"] == ["u/b/pages/1.jpg", "u/b/thumbs/1.jpg"])
-        #expect(reqs[2].method == "DELETE")
-        #expect(reqs[2].url.query == "id=eq.b")
+    }
+
+    @Test("Upload resolves a blank model and rolls back a partially staged batch")
+    func uploadRollback() async throws {
+        let transport = ImportTransport { req in
+            if req.method == "POST", req.url.path.hasSuffix("/import_items") {
+                return ok(["message": "write failed"], status: 500)
+            }
+            return HTTPResponse(statusCode: 204)
+        }
+        let input = ImportBatchUploadInput(
+            ownerId: "user-42", name: "Batch", targetCollectionId: nil,
+            config: OcrBatchConfig(provider: "openai-compatible"),
+            pages: [.init(fullJpeg: Data([1]), thumbJpeg: Data([2]))]
+        )
+        await #expect(throws: SupabaseError.self) {
+            _ = try await client(transport).uploadImportBatch(input, batchId: "b", makeId: { "p" })
+        }
+        let requests = await transport.requests
+        #expect((body(requests[0]) as? [String: Any])?["default_model"] as? String == "gpt-5.4")
+        #expect(requests.suffix(2).map(\.method) == ["DELETE", "DELETE"])
+        #expect((body(requests.last!) as? [String: [String]])?["prefixes"] == [
+            "user-42/b/pages/p.jpg", "user-42/b/thumbs/p.jpg",
+        ])
+        #expect(!requests.contains { $0.url.path.hasSuffix("/ocr_kick") })
+    }
+
+    @Test("A batch ID collision cannot clean up the existing batch")
+    func uploadConflict() async throws {
+        let transport = ImportTransport { _ in ok(["message": "duplicate"], status: 409) }
+        let input = ImportBatchUploadInput(
+            ownerId: "user-42", name: "Batch", targetCollectionId: nil, config: OcrBatchConfig(),
+            pages: [.init(fullJpeg: Data([1]), thumbJpeg: Data([2]))]
+        )
+        await #expect(throws: SupabaseError.self) { _ = try await client(transport).uploadImportBatch(input, batchId: "existing") }
+        #expect(await transport.requests.map(\.method) == ["POST"])
+    }
+
+    @Test("Review keeps untouched draft JSON, promotes metadata, and detects a stale revision")
+    func staleReview() async throws {
+        var first = sampleDraft()
+        first["notes"] = "Good cold"
+        first["sourceUrl"] = "https://food.example/garlic"
+        first["description"] = "Crunchy"
+        first["equipment"] = ["Toaster"]
+        first["timeEstimate"] = "10 minutes"
+        first["bookTitle"] = "Bread"
+        first["servings"] = ["amount": 2, "amountMax": 4, "description": "slices"]
+        first["futureField"] = ["enabled": true]
+        let json = ok([[
+            "id": "i", "status": "OCR_DONE", "updated_at": "2026-07-12T01:02:03+00:00",
+            "assigned_page_number": 18, "assigned_recipe_id": "stub",
+            "parsed_drafts_json": [["title": "Other"], first],
+        ]]).body
+        let item = try #require(JSONDecoder().decode([ImportItem].self, from: json).first)
+        #expect(item.assignedPageNumber == 18)
+        #expect(item.assignedRecipeId == "stub")
+        let promoted = item.recipeDrafts[1].recipe(pageNumbers: [18])
+        #expect(promoted.sourceUrl == "https://food.example/garlic")
+        #expect(promoted.notes == "Good cold")
+        #expect(promoted.servings?.amountMax == 4)
+        #expect(promoted.description == "Crunchy")
+        #expect(promoted.equipment == ["Toaster"])
+        #expect(promoted.timeEstimate == "10 minutes")
+        #expect(promoted.bookTitle == "Bread")
+        #expect(promoted.pageNumbers == [18])
+        #expect(promoted.ingredients[0].id != "i1")
+        #expect(promoted.instructions[0].ingredientRefs.first?.ingredientId == promoted.ingredients[0].id)
+
+        let transport = ImportTransport { _ in ok([]) }
+        await #expect(throws: ImportFunctionError.self) {
+            try await client(transport).markImportItemAccepted(item, acceptedDraftIndices: [0], recipeIds: ["r"])
+        }
+        let request = try #require(await transport.requests.first)
+        #expect(request.url.absoluteString.contains("updated_at=eq.2026-07-12T01:02:03%2B00:00"))
+        let payload = try #require(body(request) as? [String: Any])
+        let remaining = try #require((payload["parsed_drafts_json"] as? [[String: Any]])?.first)
+        #expect(remaining["futureField"] as? [String: Bool] == ["enabled": true])
+        #expect(remaining["notes"] as? String == "Good cold")
+        #expect(remaining["sourceUrl"] as? String == "https://food.example/garlic")
+    }
+
+    @Test("Batch lists can read past PostgREST's response limit")
+    func batchPagination() async throws {
+        let transport = ImportTransport { req in
+            if req.url.query?.contains("offset=0") == true {
+                return ok((0..<500).map { ["id": "batch-\($0)"] })
+            }
+            return ok([["id": "older"]])
+        }
+        let batches = try await client(transport).listImportBatches(limit: 501)
+        #expect(batches.count == 501)
+        #expect(batches.last?.id == "older")
+        #expect(await transport.requests.last?.url.query?.contains("limit=1&offset=500") == true)
+    }
+
+    @Test("Import lists paginate stable result sets")
+    func itemPagination() async throws {
+        let transport = ImportTransport { req in
+            if req.url.query?.contains("offset=0") == true {
+                return ok((0..<500).map { ["id": "item-\($0)"] })
+            }
+            return ok([["id": "last"]])
+        }
+        let items = try await client(transport).listImportItems(batchId: "b")
+        #expect(items.count == 501)
+        #expect(items.last?.id == "last")
+        #expect(await transport.requests.last?.url.query?.contains("offset=500") == true)
     }
 
     @Test("Effective OCR config: own prefs with key, else household share")
@@ -457,8 +602,71 @@ struct ImportSyncTests {
         #expect(hh.source == .household)
         #expect(hh.keyOwnerId == "owner-9")
 
+        let named = ImportTransport { request in
+            if request.url.path.hasSuffix("/user_ocr_keys") {
+                return ok([["provider": "openai-compatible", "endpoint": "groq"]])
+            }
+            return ok([])
+        }
+        let namedConfig = try #require(try await client(named).getEffectiveOcrConfig())
+        #expect(namedConfig.endpoint == "groq")
+        #expect(namedConfig.fallbackModel == "gpt-5.4")
+        try await client(named).resetImportItem(itemId: "i", config: namedConfig)
+        let reset = try #require(await named.requests.last)
+        #expect((body(reset) as? [String: Any])?["p_model"] as? String == "gpt-5.4")
+        #expect((body(reset) as? [String: Any])?["p_endpoint"] as? String == "groq")
+
         let none = ImportTransport { _ in ok([]) }
         #expect(try await client(none).getEffectiveOcrConfig() == nil)
+    }
+
+    @Test("Malformed page numbers and servings cannot crash or discard valid fields")
+    func malformedNumericDraft() throws {
+        let draft = try #require(ImportDraftDecoder.decodeDraft([
+            "title": "Soup", "pageNumbers": ["NaN", "Infinity", "1e32", 1.5, true, 7],
+            "servings": ["amount": "Infinity", "amountMax": 4],
+        ]))
+        #expect(draft.pageNumbers == [7])
+        #expect(draft.servings == nil)
+        #expect(PdfSourceURLExtractor.findSourceURL(pageLines: ["https://food.example"], band: -1) == nil)
+    }
+
+    @Test("PDF function limits reject oversized requests locally")
+    func pdfRequestLimits() async throws {
+        let transport = ImportTransport { _ in ok([]) }
+        let sb = client(transport)
+        await #expect(throws: ImportFunctionError.self) {
+            _ = try await sb.importFromPdf(pagesBase64: Array(repeating: "JPEG", count: 21))
+        }
+        await #expect(throws: ImportFunctionError.self) {
+            _ = try await sb.importFromPdf(pagesBase64: [String(repeating: "A", count: 24 * 1024 * 1024 + 1)])
+        }
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test("Preferences without credentials cannot enqueue an OCR batch")
+    func prefsWithoutKey() async throws {
+        let transport = ImportTransport { req in
+            if req.url.path.hasSuffix("/user_ocr_prefs") {
+                return ok([["provider": "gemini", "model": "gemini-3.1-flash-lite"]])
+            }
+            return ok([])
+        }
+        let sb = client(transport)
+        let config = try #require(try await sb.getEffectiveOcrConfig())
+        #expect(!config.isConfigured)
+        let input = ImportBatchUploadInput(
+            ownerId: "user-42", name: "Batch", targetCollectionId: nil, config: config,
+            pages: [.init(fullJpeg: Data([1]), thumbJpeg: Data([2]))]
+        )
+        await #expect(throws: ImportFunctionError.self) { _ = try await sb.uploadImportBatch(input) }
+        #expect(await transport.requests.allSatisfy { $0.method == "GET" })
+    }
+
+    @Test("Malformed ISBN success responses report a scan failure")
+    func invalidIsbnResponse() async throws {
+        let transport = ImportTransport { _ in ok(["isbn": "not-an-isbn"]) }
+        await #expect(throws: ImportFunctionError.self) { _ = try await client(transport).scanIsbn(imageBase64: "IMG") }
     }
 
     // MARK: Pure helpers
