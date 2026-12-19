@@ -31,6 +31,7 @@ supabase/.temp/
 # Playwright artifacts
 apps/web/test-results/
 apps/web/playwright-report/
+apps/web/screenshots/
 
 # Capacitor native projects: we commit ios/ (source-controlled bits only —
 # Pods/, build/, the generated capacitor.config.json are excluded by the

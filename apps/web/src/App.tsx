@@ -50,6 +50,7 @@ import { ImportPdfPage } from './pages/ImportPdfPage.js';
 import { LandingPage } from './pages/LandingPage.js';
 import { LegalPage } from './pages/LegalPage.js';
 import { LibraryPage } from './pages/LibraryPage.js';
+import { MulticookPage } from './pages/MulticookPage.js';
 import { NewCollectionPage } from './pages/NewCollectionPage.js';
 import { RecentlyViewedPage } from './pages/RecentlyViewedPage.js';
 import { RecipeEditorPage } from './pages/RecipeEditorPage.js';
@@ -250,6 +251,22 @@ export function App() {
               element={
                 <RequireAuth>
                   <CookSessionPage />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/multicook"
+              element={
+                <RequireAuth>
+                  <MulticookPage />
+                </RequireAuth>
+              }
+            />
+            <Route
+              path="/multicook/:sessionId"
+              element={
+                <RequireAuth>
+                  <MulticookPage />
                 </RequireAuth>
               }
             />

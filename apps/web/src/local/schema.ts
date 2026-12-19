@@ -407,6 +407,47 @@ export const SCHEMA_STATEMENTS: string[] = [
   `create index if not exists collection_notes_collection_idx on collection_notes(collection_id, sort_order)`,
   `create index if not exists collection_notes_owner_idx on collection_notes(owner_id)`,
 
+  // ---------- Multicook sessions & AI plan jobs (2026-07-18) ----------
+  `create table if not exists multicook_sessions (
+    id text primary key not null default '',
+    owner_id text not null default '',
+    title text not null default '',
+    status text not null default 'ACTIVE',
+    planned_date text,
+    meal_slot text,
+    target_serve_time text,
+    notes text,
+    recipes text not null default '[]',
+    progress_state text not null default '{}',
+    ai_plan text,
+    ai_plan_fingerprint text,
+    shared_with_household_id text,
+    updated_at integer not null default 0,
+    deleted integer not null default 0
+  )`,
+  `create index if not exists multicook_sessions_owner_idx
+    on multicook_sessions(owner_id, updated_at)`,
+  `create index if not exists multicook_sessions_planned_idx
+    on multicook_sessions(owner_id, planned_date)
+    where planned_date is not null`,
+  `create table if not exists multicook_plan_jobs (
+    id text primary key not null default '',
+    owner_id text not null default '',
+    session_id text not null default '',
+    status text not null default 'PENDING',
+    provider text not null default 'gemini',
+    model text not null default '',
+    user_note text not null default '',
+    fingerprint text not null default '',
+    attempts integer not null default 0,
+    last_error text,
+    result_json text,
+    updated_at integer not null default 0,
+    deleted integer not null default 0
+  )`,
+  `create index if not exists multicook_plan_jobs_session_idx
+    on multicook_plan_jobs(session_id, updated_at)`,
+
   // recipe_views: LOCAL-ONLY personal browsing history. NOT CRR, never
   // synced, never shared — "your own record" stays on this device, and
   // routing the app's highest-frequency write through sync would be a
@@ -495,6 +536,8 @@ export const CRR_TABLES = [
   'cooking_events',
   'recipe_tags',
   'collection_notes',
+  'multicook_sessions',
+  'multicook_plan_jobs',
 ];
 
 // Idempotent post-schema migrations. Appended to over time as columns
@@ -883,4 +926,47 @@ export const POST_SCHEMA_MIGRATIONS: string[] = [
   // for fresh DBs.
   `alter table import_batches add column default_endpoint text`,
   `alter table import_batches add column fallback_endpoint text`,
+  // Multicook sessions & AI plan jobs (2026-07-18).
+  `create table if not exists multicook_sessions (
+    id text primary key not null default '',
+    owner_id text not null default '',
+    title text not null default '',
+    status text not null default 'ACTIVE',
+    planned_date text,
+    meal_slot text,
+    target_serve_time text,
+    notes text,
+    recipes text not null default '[]',
+    progress_state text not null default '{}',
+    ai_plan text,
+    ai_plan_fingerprint text,
+    shared_with_household_id text,
+    updated_at integer not null default 0,
+    deleted integer not null default 0
+  )`,
+  `create index if not exists multicook_sessions_owner_idx
+    on multicook_sessions(owner_id, updated_at)`,
+  `create index if not exists multicook_sessions_planned_idx
+    on multicook_sessions(owner_id, planned_date)
+    where planned_date is not null`,
+  `create index if not exists multicook_sessions_household_idx
+    on multicook_sessions(shared_with_household_id)
+    where shared_with_household_id is not null`,
+  `create table if not exists multicook_plan_jobs (
+    id text primary key not null default '',
+    owner_id text not null default '',
+    session_id text not null default '',
+    status text not null default 'PENDING',
+    provider text not null default 'gemini',
+    model text not null default '',
+    user_note text not null default '',
+    fingerprint text not null default '',
+    attempts integer not null default 0,
+    last_error text,
+    result_json text,
+    updated_at integer not null default 0,
+    deleted integer not null default 0
+  )`,
+  `create index if not exists multicook_plan_jobs_session_idx
+    on multicook_plan_jobs(session_id, updated_at)`,
 ];

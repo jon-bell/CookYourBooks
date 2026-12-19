@@ -22,6 +22,9 @@ export type RecipeTagRow = Tables['recipe_tags']['Row'];
 export type RecipeTagInsert = Tables['recipe_tags']['Insert'];
 export type CollectionNoteRow = Tables['collection_notes']['Row'];
 export type CollectionNoteInsert = Tables['collection_notes']['Insert'];
+export type MulticookSessionRow = Tables['multicook_sessions']['Row'];
+export type MulticookSessionInsert = Tables['multicook_sessions']['Insert'];
+export type MulticookPlanJobRow = Tables['multicook_plan_jobs']['Row'];
 
 // ---- Collection ----
 

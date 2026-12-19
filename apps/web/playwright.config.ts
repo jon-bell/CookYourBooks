@@ -30,7 +30,18 @@ export default defineConfig({
   // fast and leaves its artifacts behind, rather than timing out the
   // job after every single test has been retried twice.
   maxFailures: process.env.CI ? 5 : 0,
-  reporter: process.env.CI ? [['html', { open: 'never' }], ['list']] : 'list',
+  reporter: process.env.CI
+    ? [
+        ['html', { open: 'never' }],
+        ['list'],
+        [
+          '@argos-ci/playwright/reporter',
+          {
+            uploadToArgos: Boolean(process.env.ARGOS_TOKEN),
+          },
+        ],
+      ]
+    : 'list',
   use: {
     baseURL: 'http://localhost:5173',
     // On CI we want a trace for *every* test — if one hangs, we want

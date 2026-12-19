@@ -589,6 +589,11 @@ public struct AIJobSnapshot: Sendable, Hashable {
         guard status == .done, let resultJSON else { return nil }
         return RemixDraft.decode(resultJSON)
     }
+
+    public var multicookAIPlan: MulticookAIPlan? {
+        guard status == .done, let resultJSON else { return nil }
+        return try? JSONDecoder().decode(MulticookAIPlan.self, from: resultJSON)
+    }
 }
 
 public enum AIJobError: Error, Sendable, LocalizedError, Equatable {
@@ -978,6 +983,80 @@ extension SupabaseClient {
                     try Task.checkCancellation()
                     guard let snapshot = try await self.fetchAIJob(kind, jobId: jobId) else {
                         throw AIJobError.failed("This AI job is no longer available.")
+                    }
+                    if snapshot.status.isTerminal { return snapshot }
+                    try await Task.sleep(for: max(pollInterval, .milliseconds(10)))
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw AIJobError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let snapshot = try await group.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return snapshot
+        }
+    }
+
+    // MARK: - Multicook AI Plan Jobs
+
+    public func startMulticookPlan(
+        sessionId: String,
+        userNote: String = "",
+        fingerprint: String,
+        payloadData: Data,
+        prefs: AIJobPrefs
+    ) async throws -> String {
+        let payloadObj = (try? JSONSerialization.jsonObject(with: payloadData)) ?? [:]
+        let body = try LooseJSON.encode([
+            "p_session_id": sessionId,
+            "p_provider": prefs.provider.rawValue,
+            "p_model": prefs.effectiveModel,
+            "p_prompt": prefs.prompt,
+            "p_user_note": userNote,
+            "p_fingerprint": fingerprint,
+            "p_input_payload_json": payloadObj,
+        ] as [String: Any])
+        return try Self.decodeJobId(try await rpc("multicook_plan_start", jsonBody: body))
+    }
+
+    public func kickMulticookPlan(sessionId: String?) async throws {
+        var payload: [String: Any] = [:]
+        if let sessionId { payload["p_session_id"] = sessionId }
+        do {
+            _ = try await rpc("multicook_plan_kick", jsonBody: LooseJSON.encode(payload))
+        } catch SupabaseError.httpError(_, let message) where message.contains("OCR_WORKER_NOT_CONFIGURED") {
+            throw AIJobError.workerNotConfigured(Self.postgrestMessage(message))
+        }
+    }
+
+    public func cancelMulticookPlan(jobId: String) async throws {
+        _ = try await rpc("multicook_plan_cancel", jsonBody: LooseJSON.encode(["p_job_id": jobId]))
+    }
+
+    public func fetchMulticookPlanJob(jobId: String) async throws -> AIJobSnapshot? {
+        let select = "id,status,last_error,attempts,result_json"
+        let data = try await restSelect(table: "multicook_plan_jobs", queryItems: [
+            URLQueryItem(name: "select", value: select),
+            URLQueryItem(name: "id", value: "eq.\(jobId)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        guard let row = (LooseJSON.object(data) as? [[String: Any]])?.first else { return nil }
+        return Self.jobSnapshot(from: row)
+    }
+
+    public func waitForMulticookPlanJob(
+        jobId: String,
+        pollInterval: Duration = .seconds(1),
+        timeout: Duration = .seconds(300)
+    ) async throws -> AIJobSnapshot {
+        try await withThrowingTaskGroup(of: AIJobSnapshot.self) { group in
+            group.addTask {
+                while true {
+                    try Task.checkCancellation()
+                    guard let snapshot = try await self.fetchMulticookPlanJob(jobId: jobId) else {
+                        throw AIJobError.failed("This Multicook AI plan job is no longer available.")
                     }
                     if snapshot.status.isTerminal { return snapshot }
                     try await Task.sleep(for: max(pollInterval, .milliseconds(10)))

@@ -60,11 +60,13 @@ public enum ReconcileScope: Sendable, Hashable {
     case ownCookingEvents(ownerId: String)
     case ownCollectionNotes(ownerId: String)
     case ownConversionRules(ownerId: String)
+    case ownMulticookSessions(ownerId: String)
     case householdCollections(householdId: String)
     case householdRecipes(householdId: String)
     case householdRecipeTags(householdId: String)
     case householdCookingEvents(householdId: String)
     case householdCollectionNotes(householdId: String)
+    case householdMulticookSessions(householdId: String)
 }
 
 /// Primary repository façade over `CookYourBooksDatabase`.
@@ -719,6 +721,79 @@ public final class LibraryRepository: Sendable {
         }
     }
 
+    // MARK: - Multicook Sessions
+
+    public func listMulticookSessions(ownerId: String) throws -> [MulticookSession] {
+        try writer.read { db in
+            try MulticookSessionRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM multicook_sessions
+                    WHERE deleted = 0
+                      AND (owner_id = ? OR shared_with_household_id IS NOT NULL)
+                    ORDER BY
+                      CASE status WHEN 'ACTIVE' THEN 0 WHEN 'PLANNED' THEN 1 ELSE 2 END ASC,
+                      updated_at DESC
+                    """,
+                arguments: [ownerId]
+            ).map { $0.toDomain() }
+        }
+    }
+
+    public func fetchMulticookSession(id: String) throws -> MulticookSession? {
+        try writer.read { db in
+            try MulticookSessionRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM multicook_sessions WHERE id = ? AND deleted = 0",
+                arguments: [id]
+            )?.toDomain()
+        }
+    }
+
+    public func findMulticookSession(ownerId: String, plannedDate: String, mealSlot: MealSlot? = nil) throws -> MulticookSession? {
+        try writer.read { db in
+            if let mealSlot {
+                return try MulticookSessionRecord.fetchOne(
+                    db,
+                    sql: """
+                        SELECT * FROM multicook_sessions
+                        WHERE deleted = 0 AND owner_id = ? AND planned_date = ? AND meal_slot = ?
+                        ORDER BY updated_at DESC LIMIT 1
+                        """,
+                    arguments: [ownerId, plannedDate, mealSlot.rawValue]
+                )?.toDomain()
+            }
+            return try MulticookSessionRecord.fetchOne(
+                db,
+                sql: """
+                    SELECT * FROM multicook_sessions
+                    WHERE deleted = 0 AND owner_id = ? AND planned_date = ? AND meal_slot IS NULL
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                arguments: [ownerId, plannedDate]
+            )?.toDomain()
+        }
+    }
+
+    public func saveMulticookSession(_ session: MulticookSession, ownerId: String) throws {
+        let now = Self.nowMs()
+        let rec = MulticookSessionRecord(domain: session, ownerId: ownerId, updatedAt: now)
+        try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "multicook_sessions", id: rec.id)
+            try rec.save(db)
+            try Self.enqueueOutbox(db, kind: .multicookSessionSave, entityId: rec.id, collectionId: nil, now: now)
+        }
+    }
+
+    public func deleteMulticookSession(id: String) throws {
+        let now = Self.nowMs()
+        try writer.write { db in
+            try Self.assertNotHouseholdRow(db, table: "multicook_sessions", id: id)
+            try db.execute(sql: "DELETE FROM multicook_sessions WHERE id = ?", arguments: [id])
+            try Self.enqueueOutbox(db, kind: .multicookSessionDelete, entityId: id, collectionId: nil, now: now)
+        }
+    }
+
     public func listTags(forRecipeId recipeId: String) throws -> [RecipeTag] {
         try writer.read { db in
             try RecipeTagRecord.fetchAll(
@@ -1115,6 +1190,11 @@ public final class LibraryRepository: Sendable {
     }
 
     @discardableResult
+    public func applyPulledMulticookSessions(_ records: [MulticookSessionRecord]) throws -> Int {
+        try applyPulled(records, id: \.id, saveKind: .multicookSessionSave, deleteKind: .multicookSessionDelete)
+    }
+
+    @discardableResult
     public func applyPulledCollectionNotes(_ records: [CollectionNoteRecord]) throws -> Int {
         try applyPulled(records, id: \.id, saveKind: .collectionNoteSave, deleteKind: .collectionNoteDelete) { db, note in
             guard let collectionId = note.collectionId else { return true }
@@ -1178,7 +1258,7 @@ public final class LibraryRepository: Sendable {
             )
             try Self.hardDeleteRecipes(db, inCollections: staleCollections, evictingHousehold: true)
             var removed = 0
-            for table in ["recipe_collections", "cooking_events", "recipe_tags", "collection_notes"] {
+            for table in ["recipe_collections", "cooking_events", "recipe_tags", "collection_notes", "multicook_sessions"] {
                 try db.execute(sql: "DELETE FROM \(table) WHERE \(whereSql)", arguments: StatementArguments(keepArgs))
                 removed += db.changesCount
             }
@@ -1292,12 +1372,16 @@ public final class LibraryRepository: Sendable {
                 args: [ownerId],
                 pendingKinds: [.conversionRuleSave, .conversionRuleDelete]
             )
+        case .ownMulticookSessions(let ownerId):
+            return ownTable("multicook_sessions", ownerId, [.multicookSessionSave, .multicookSessionDelete])
         case .householdRecipeTags(let householdId):
             return householdTable("recipe_tags", householdId)
         case .householdCookingEvents(let householdId):
             return householdTable("cooking_events", householdId)
         case .householdCollectionNotes(let householdId):
             return householdTable("collection_notes", householdId)
+        case .householdMulticookSessions(let householdId):
+            return householdTable("multicook_sessions", householdId)
         }
     }
 
@@ -1448,6 +1532,7 @@ public final class LibraryRepository: Sendable {
         case .conversionRuleSave: restoredKind = .conversionRuleDelete
         case .cookingEventSave: restoredKind = .cookingEventDelete
         case .collectionNoteSave: restoredKind = .collectionNoteDelete
+        case .multicookSessionSave: restoredKind = .multicookSessionDelete
         default: restoredKind = nil
         }
         if let restoredKind {

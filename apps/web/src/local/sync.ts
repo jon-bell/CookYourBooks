@@ -4,6 +4,8 @@ import type {
   CookingEventRow,
   Database,
   Json,
+  MulticookPlanJobRow,
+  MulticookSessionRow,
   RecipeRow,
   RecipeTagRow,
 } from '@cookyourbooks/db';
@@ -44,6 +46,8 @@ import {
   upsertCookingEventRow,
   upsertLocalEmbedding,
   upsertLocalEmbeddingsBatch,
+  upsertMulticookPlanJobRow,
+  upsertMulticookSessionRow,
   upsertRecipeRowsOnly,
   upsertRecipesBatchInner,
   upsertRecipeTagRow,
@@ -592,28 +596,33 @@ interface RemixJobRow {
 // first pull of the new table.
 // v7 (2026-06-27): added the remix_jobs topic (merged alongside v6) — bump so
 // users who already reached v6 (collection_notes) also reset remix_jobs.
-const SYNC_RESET_VERSION = 7;
+const SYNC_RESET_VERSION = 8;
 
 async function maybeResetWatermarks(ownerId: string): Promise<void> {
   const versionTopic = `sync_reset_version:${ownerId}`;
   const current = await getWatermark(versionTopic);
   if (current >= SYNC_RESET_VERSION) return;
   const db = await getLocalDb();
-  await db.exec(`delete from sync_state where topic in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
-    `collections:${ownerId}`,
-    `recipes:${ownerId}`,
-    `import_batches:${ownerId}`,
-    `import_items:${ownerId}`,
-    `import_item_attempts:${ownerId}`,
-    `import_toc_entries:${ownerId}`,
-    `conversion_rules:${ownerId}`,
-    `rewrite_jobs:${ownerId}`,
-    `remix_jobs:${ownerId}`,
-    `recipe_embeddings:${ownerId}`,
-    `cooking_events:${ownerId}`,
-    `recipe_tags:${ownerId}`,
-    `collection_notes:${ownerId}`,
-  ]);
+  await db.exec(
+    `delete from sync_state where topic in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      `collections:${ownerId}`,
+      `recipes:${ownerId}`,
+      `import_batches:${ownerId}`,
+      `import_items:${ownerId}`,
+      `import_item_attempts:${ownerId}`,
+      `import_toc_entries:${ownerId}`,
+      `conversion_rules:${ownerId}`,
+      `rewrite_jobs:${ownerId}`,
+      `remix_jobs:${ownerId}`,
+      `recipe_embeddings:${ownerId}`,
+      `cooking_events:${ownerId}`,
+      `recipe_tags:${ownerId}`,
+      `collection_notes:${ownerId}`,
+      `multicook_sessions:${ownerId}`,
+      `multicook_plan_jobs:${ownerId}`,
+    ],
+  );
   await bumpWatermark(versionTopic, SYNC_RESET_VERSION);
 }
 
@@ -635,7 +644,9 @@ export interface PullCallbacks {
       | 'recipe_embeddings'
       | 'cooking_events'
       | 'recipe_tags'
-      | 'collection_notes',
+      | 'collection_notes'
+      | 'multicook_sessions'
+      | 'multicook_plan_jobs',
     /** How many rows this phase actually wrote to local SQLite. The consumer
      *  uses it to skip React-Query invalidation on no-op pulls (the common
      *  steady-state case) — which otherwise re-runs every active query,
@@ -977,6 +988,8 @@ export async function pullAll(
   const cookingPhase = Date.now();
   const tagsPhase = Date.now();
   const notesPhase = Date.now();
+  const multicookPhase = Date.now();
+  const multicookJobsPhase = Date.now();
   const [
     importCounts,
     conversionRulesPulled,
@@ -1025,6 +1038,19 @@ export async function pullAll(
     pullCollectionNotes(client, ownerId).then((n) => {
       logSync('info', `pull collection_notes: ${n} rows in ${Date.now() - notesPhase}ms`);
       callbacks?.onPhaseComplete?.('collection_notes', n);
+      return n;
+    }),
+    pullMulticookSessions(client, ownerId).then((n) => {
+      logSync('info', `pull multicook_sessions: ${n} rows in ${Date.now() - multicookPhase}ms`);
+      callbacks?.onPhaseComplete?.('multicook_sessions', n);
+      return n;
+    }),
+    pullMulticookPlanJobs(client, ownerId).then((n) => {
+      logSync(
+        'info',
+        `pull multicook_plan_jobs: ${n} rows in ${Date.now() - multicookJobsPhase}ms`,
+      );
+      callbacks?.onPhaseComplete?.('multicook_plan_jobs', n);
       return n;
     }),
   ]);
@@ -1243,7 +1269,7 @@ async function pullHouseholdSharedContent(
   // genuinely-changed-row count so a co-member's recipe/event/tag/note edit
   // still drives a UI invalidation (the caller gates invalidation on the total
   // — a recipe-only change wouldn't bump the collection count).
-  const [eventsChanged, tagsChanged, notesChanged, embeddingsChanged] = [
+  const [eventsChanged, tagsChanged, notesChanged, embeddingsChanged, multicookChanged] = [
     await pullHouseholdCookingEvents(client, ownerId, householdId, coMemberIds),
     await pullHouseholdRecipeTags(client, ownerId, householdId, coMemberIds),
     await pullHouseholdCollectionNotes(client, ownerId, householdId, coMemberIds),
@@ -1252,6 +1278,7 @@ async function pullHouseholdSharedContent(
     // recipe_id; the collection's shared_with_household_id marker is what
     // listEmbeddingVectors joins on to surface them.
     await pullHouseholdEmbeddings(client, ownerId, householdId, coMemberIds),
+    await pullHouseholdMulticookSessions(client, ownerId, householdId, coMemberIds),
   ];
 
   // Total household rows that actually changed this pull (collections counted
@@ -1263,7 +1290,8 @@ async function pullHouseholdSharedContent(
     eventsChanged +
     tagsChanged +
     notesChanged +
-    embeddingsChanged
+    embeddingsChanged +
+    multicookChanged
   );
 }
 
@@ -1522,6 +1550,40 @@ const COOKING_EVENT_COLS = [
   'deleted',
 ] as const;
 
+const MULTICOOK_SESSION_COLS = [
+  'id',
+  'owner_id',
+  'title',
+  'status',
+  'planned_date',
+  'meal_slot',
+  'target_serve_time',
+  'notes',
+  'recipes',
+  'progress_state',
+  'ai_plan',
+  'ai_plan_fingerprint',
+  'shared_with_household_id',
+  'updated_at',
+  'deleted',
+] as const;
+
+const MULTICOOK_PLAN_JOB_COLS = [
+  'id',
+  'owner_id',
+  'session_id',
+  'status',
+  'provider',
+  'model',
+  'user_note',
+  'fingerprint',
+  'attempts',
+  'last_error',
+  'result_json',
+  'updated_at',
+  'deleted',
+] as const;
+
 const RECIPE_TAG_COLS = [
   'id',
   'owner_id',
@@ -1699,6 +1761,49 @@ function remixJobToParams(row: RemixJobRow): readonly unknown[] {
     row.completion_tokens,
     row.cost_usd_micros,
     row.latency_ms,
+    toMs(row.updated_at),
+    0,
+  ];
+}
+
+function multicookSessionToParams(
+  row: MulticookSessionRow,
+  householdId: string | null,
+): readonly unknown[] {
+  return [
+    row.id,
+    row.owner_id,
+    row.title ?? '',
+    row.status ?? 'ACTIVE',
+    row.planned_date ?? null,
+    row.meal_slot ?? null,
+    row.target_serve_time ?? null,
+    row.notes ?? null,
+    JSON.stringify(row.recipes ?? []),
+    JSON.stringify(row.progress_state ?? {}),
+    row.ai_plan === null || row.ai_plan === undefined ? null : JSON.stringify(row.ai_plan),
+    row.ai_plan_fingerprint ?? null,
+    householdId,
+    toMs(row.updated_at),
+    0,
+  ];
+}
+
+function multicookPlanJobToParams(row: MulticookPlanJobRow): readonly unknown[] {
+  return [
+    row.id,
+    row.owner_id,
+    row.session_id,
+    row.status,
+    row.provider ?? 'gemini',
+    row.model ?? '',
+    row.user_note ?? '',
+    row.fingerprint ?? '',
+    row.attempts ?? 0,
+    row.last_error ?? null,
+    row.result_json === null || row.result_json === undefined
+      ? null
+      : JSON.stringify(row.result_json),
     toMs(row.updated_at),
     0,
   ];
@@ -2112,6 +2217,117 @@ async function applyPulledEmbeddings(rows: RecipeEmbeddingRow[]): Promise<void> 
     });
   }
   await upsertLocalEmbeddingsBatch(local);
+}
+
+// ---------- pull: multicook sessions & plan jobs ----------
+
+async function pullMulticookSessions(client: CookbooksClient, ownerId: string): Promise<number> {
+  const topic = `multicook_sessions:${ownerId}`;
+  const start = await getRecipeCursor(topic);
+  const rows = await fetchAllByUpdatedKeyset<MulticookSessionRow>((cur) => {
+    let q = client.from('multicook_sessions').select('*').eq('owner_id', ownerId);
+    if (cur.id !== '') q = q.or(updatedKeysetOr(cur, 'id'));
+    return q
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+  }, start);
+  if (rows.length > 0) {
+    const fresh = await dropLocallyDeleted(
+      'multicook_session_delete',
+      await filterFresherIncoming(
+        'multicook_sessions',
+        rows,
+        (r) => r.id,
+        (r) => toMs(r.updated_at),
+      ),
+      (r) => r.id,
+    );
+    if (fresh.length > 0) {
+      await withSuppressedCrrTriggers(['multicook_sessions'], fresh.length, () =>
+        bulkInsertOnConflictId('multicook_sessions', MULTICOOK_SESSION_COLS, fresh, (r) =>
+          multicookSessionToParams(r, null),
+        ),
+      );
+    }
+  }
+  const next = maxCursor(rows, start);
+  if (next.ts !== '') await setRecipeCursor(topic, next);
+  return rows.length;
+}
+
+async function pullHouseholdMulticookSessions(
+  client: CookbooksClient,
+  ownerId: string,
+  householdId: string,
+  coMemberIds: readonly string[],
+): Promise<number> {
+  if (coMemberIds.length === 0) return 0;
+  const topic = `household_multicook_sessions:${ownerId}:${householdId}`;
+  const start = await getRecipeCursor(topic);
+  const rows = await fetchAllByUpdatedKeyset<MulticookSessionRow>((cur) => {
+    let q = client
+      .from('multicook_sessions')
+      .select('*')
+      .eq('household_id', householdId)
+      .in('owner_id', [...coMemberIds]);
+    if (cur.id !== '') q = q.or(updatedKeysetOr(cur, 'id'));
+    return q
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+  }, start);
+  let written = 0;
+  if (rows.length > 0) {
+    const fresh = await filterFresherIncoming(
+      'multicook_sessions',
+      rows,
+      (r) => r.id,
+      (r) => toMs(r.updated_at),
+    );
+    if (fresh.length > 0) {
+      written = fresh.length;
+      await withSuppressedCrrTriggers(['multicook_sessions'], fresh.length, () =>
+        bulkInsertOnConflictId('multicook_sessions', MULTICOOK_SESSION_COLS, fresh, (r) =>
+          multicookSessionToParams(r, householdId),
+        ),
+      );
+    }
+  }
+  const next = maxCursor(rows, start);
+  if (next.ts !== '') await setRecipeCursor(topic, next);
+  return written;
+}
+
+async function pullMulticookPlanJobs(client: CookbooksClient, ownerId: string): Promise<number> {
+  const topic = `multicook_plan_jobs:${ownerId}`;
+  const start = await getRecipeCursor(topic);
+  const rows = await fetchAllByUpdatedKeyset<MulticookPlanJobRow>((cur) => {
+    let q = client.from('multicook_plan_jobs').select('*').eq('owner_id', ownerId);
+    if (cur.id !== '') q = q.or(updatedKeysetOr(cur, 'id'));
+    return q
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+  }, start);
+  if (rows.length > 0) {
+    const fresh = await filterFresherIncoming(
+      'multicook_plan_jobs',
+      rows,
+      (r) => r.id,
+      (r) => toMs(r.updated_at),
+    );
+    if (fresh.length > 0) {
+      await withSuppressedCrrTriggers(['multicook_plan_jobs'], fresh.length, () =>
+        bulkInsertOnConflictId('multicook_plan_jobs', MULTICOOK_PLAN_JOB_COLS, fresh, (r) =>
+          multicookPlanJobToParams(r),
+        ),
+      );
+    }
+  }
+  const next = maxCursor(rows, start);
+  if (next.ts !== '') await setRecipeCursor(topic, next);
+  return rows.length;
 }
 
 // ---------- pull: cooking tracker ----------
@@ -3032,6 +3248,34 @@ export function subscribeRealtime(
         await handleCollectionNoteEvent(payload);
         onLocalUpdate();
       },
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'multicook_sessions',
+        filter: `owner_id=eq.${ownerId}`,
+      },
+      async (payload) => {
+        await handleMulticookSessionEvent(payload);
+        onLocalUpdate();
+      },
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'multicook_plan_jobs',
+        filter: `owner_id=eq.${ownerId}`,
+      },
+      async (payload) => {
+        await handleMulticookPlanJobEvent(payload);
+        const status = (payload.new as { status?: string } | undefined)?.status;
+        if (status === 'DONE') onNeedsPull();
+        onLocalUpdate();
+      },
     );
 
   // Household library sharing is membership-driven, so there's no
@@ -3066,6 +3310,18 @@ export function subscribeRealtime(
     channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'recipes', filter: `household_id=eq.${householdId}` },
+      () => {
+        onNeedsPull();
+      },
+    );
+    channel.on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'multicook_sessions',
+        filter: `owner_id=neq.${ownerId}`,
+      },
       () => {
         onNeedsPull();
       },
@@ -3292,6 +3548,33 @@ async function handleCollectionNoteEvent(payload: RealtimePayload): Promise<void
   await upsertCollectionNoteRow(row);
 }
 
+async function handleMulticookSessionEvent(payload: RealtimePayload): Promise<void> {
+  if (payload.eventType === 'DELETE') {
+    const id = (payload.old as { id?: string }).id;
+    if (id) {
+      const db = await getLocalDb();
+      await db.exec(`delete from multicook_sessions where id = ?`, [id]);
+    }
+    return;
+  }
+  const row = payload.new as unknown as MulticookSessionRow;
+  if ((await locallyDeletedIds('multicook_session_delete', [row.id])).size > 0) return;
+  await upsertMulticookSessionRow(row);
+}
+
+async function handleMulticookPlanJobEvent(payload: RealtimePayload): Promise<void> {
+  if (payload.eventType === 'DELETE') {
+    const id = (payload.old as { id?: string }).id;
+    if (id) {
+      const db = await getLocalDb();
+      await db.exec(`delete from multicook_plan_jobs where id = ?`, [id]);
+    }
+    return;
+  }
+  const row = payload.new as unknown as MulticookPlanJobRow;
+  await upsertMulticookPlanJobRow(row);
+}
+
 // ---------- push ----------
 
 export async function pushOutbox(
@@ -3506,7 +3789,56 @@ async function pushOne(
       if (error) throw error;
       return;
     }
+    case 'multicook_session_save':
+      return pushMulticookSession(client, ownerId, entry.entity_id);
+    case 'multicook_session_delete': {
+      const { error } = await client.from('multicook_sessions').delete().eq('id', entry.entity_id);
+      if (error) throw error;
+      return;
+    }
   }
+}
+
+async function pushMulticookSession(
+  client: CookbooksClient,
+  ownerId: string,
+  id: string,
+): Promise<void> {
+  const db = await getLocalDb();
+  const rows = await db.execO<Record<string, unknown>>(
+    `select * from multicook_sessions where id = ?`,
+    [id],
+  );
+  const local = rows[0];
+  if (!local) return;
+  if (local.deleted === 1 || local.deleted === true) {
+    const { error } = await client.from('multicook_sessions').delete().eq('id', id);
+    if (error) throw error;
+    return;
+  }
+  type SessionInsert = Database['public']['Tables']['multicook_sessions']['Insert'];
+  const payload: SessionInsert = {
+    id: String(local.id),
+    owner_id: ownerId,
+    title: typeof local.title === 'string' ? local.title : '',
+    status: typeof local.status === 'string' ? local.status : 'ACTIVE',
+    planned_date: typeof local.planned_date === 'string' ? local.planned_date : null,
+    meal_slot: typeof local.meal_slot === 'string' ? local.meal_slot : null,
+    target_serve_time: typeof local.target_serve_time === 'string' ? local.target_serve_time : null,
+    notes: typeof local.notes === 'string' ? local.notes : null,
+    recipes: (parseJsonField(local.recipes) ?? []) as Json,
+    progress_state: (parseJsonField(local.progress_state) ?? {}) as Json,
+    ai_plan:
+      local.ai_plan === null || local.ai_plan === undefined
+        ? null
+        : ((parseJsonField(local.ai_plan) ?? null) as Json),
+    ai_plan_fingerprint:
+      typeof local.ai_plan_fingerprint === 'string' ? local.ai_plan_fingerprint : null,
+  };
+  const { error } = await client
+    .from('multicook_sessions')
+    .upsert(payload, { onConflict: 'id' });
+  if (error) throw error;
 }
 
 async function pushRecipeEmbedding(client: CookbooksClient, recipeId: string): Promise<void> {

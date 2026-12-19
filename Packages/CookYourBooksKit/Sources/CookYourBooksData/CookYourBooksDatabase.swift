@@ -442,6 +442,36 @@ public final class CookYourBooksDatabase: Sendable {
                 """)
         }
 
+        m.registerMigration("v3_multicook_sessions") { db in
+            try db.execute(sql: """
+                CREATE TABLE multicook_sessions (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    planned_date TEXT,
+                    meal_slot TEXT,
+                    target_serve_time TEXT,
+                    notes TEXT,
+                    recipes TEXT NOT NULL DEFAULT '[]',
+                    progress_state TEXT NOT NULL DEFAULT '{}',
+                    ai_plan TEXT,
+                    ai_plan_fingerprint TEXT,
+                    shared_with_household_id TEXT,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX multicook_sessions_owner_idx
+                    ON multicook_sessions(owner_id, updated_at DESC) WHERE deleted = 0;
+                CREATE INDEX multicook_sessions_planned_idx
+                    ON multicook_sessions(owner_id, planned_date)
+                    WHERE planned_date IS NOT NULL AND deleted = 0;
+                CREATE INDEX multicook_sessions_household_idx
+                    ON multicook_sessions(shared_with_household_id)
+                    WHERE shared_with_household_id IS NOT NULL;
+                """)
+        }
+
         return m
     }
 }

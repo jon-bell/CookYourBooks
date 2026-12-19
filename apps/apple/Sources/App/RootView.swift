@@ -130,6 +130,8 @@ private struct MacSplitShell: View {
                 }
 
                 Section("Cook") {
+                    Label("Multicook", systemImage: "square.stack.3d.up")
+                        .tag(AppModel.SidebarItem.multicook)
                     Label("Shopping List", systemImage: "cart")
                         .tag(AppModel.SidebarItem.shoppingList)
                     Label("Cooking Tracker", systemImage: "calendar")
@@ -200,6 +202,7 @@ private struct MacSplitShell: View {
         case .discover: DiscoverView()
         case .search: SearchView()
         case .shoppingList: ShoppingListView()
+        case .multicook: MulticookHubView()
         case .cookingTracker: CookingTrackerView()
         case .importHub: ImportHubView()
         case .activity: ActivityView()
