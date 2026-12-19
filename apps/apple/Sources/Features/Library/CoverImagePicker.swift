@@ -234,22 +234,30 @@ extension AppModel {
         let missing = Self.recipesMissingCovers(cards)
         guard !missing.isEmpty else { return .recipeCoversQueued(0) }
         let client = supabaseClient
-        let maxConcurrent = 4
+        let queued = try await Self.enqueueMissingCovers(client: client, ids: missing)
+        if queued > 0 { try await client.kickCoverWorker() }
+        return .recipeCoversQueued(queued)
+    }
+
+    private nonisolated static func enqueueMissingCovers(
+        client: SupabaseClient, ids: [String], maxConcurrent: Int = 4
+    ) async throws -> Int {
         var queued = 0
         var start = 0
-        while start < missing.count {
+        while start < ids.count {
             try Task.checkCancellation()
-            let batch = missing[start..<min(start + maxConcurrent, missing.count)]
+            let batch = Array(ids[start..<min(start + maxConcurrent, ids.count)])
             queued += try await withThrowingTaskGroup(of: Int.self) { group in
                 for id in batch {
                     group.addTask { try await client.enqueueCoverJobs(scope: .recipe, targetId: id) }
                 }
-                return try await group.reduce(0, +)
+                var sum = 0
+                for try await count in group { sum += count }
+                return sum
             }
             start += maxConcurrent
         }
-        if queued > 0 { try await client.kickCoverWorker() }
-        return .recipeCoversQueued(queued)
+        return queued
     }
 
     /// Ids of cards that are real recipes (not placeholders) with no cover.
