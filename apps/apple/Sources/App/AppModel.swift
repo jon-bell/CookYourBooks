@@ -160,6 +160,7 @@ public final class AppModel {
         case discover
         case search
         case shoppingList
+        case multicook
         case cookingTracker
         case importHub
         case activity
@@ -208,6 +209,34 @@ public final class AppModel {
     private func persistShoppingRecipeIds() {
         guard let ownerId = session?.userId else { return }
         UserDefaults.standard.set(selectedShoppingRecipeIds.sorted(), forKey: "\(Self.shoppingDefaultsKey).\(ownerId)")
+    }
+
+    /// Adds a recipe to the most recent active Multicook session (or starts a new one).
+    @discardableResult
+    public func quickAddToMulticook(
+        recipeId: String,
+        recipeTitle: String? = nil,
+        scaleFactor: Double = 1.0
+    ) -> MulticookSession? {
+        guard let repo = repository else { return nil }
+        let ownerId = currentOwnerId
+        let all = (try? repo.listMulticookSessions(ownerId: ownerId)) ?? []
+        let active = all.first { $0.status == .active && $0.ownerId == ownerId && $0.sharedWithHouseholdId == nil }
+        let updated: MulticookSession
+        if let active {
+            updated = active.addingRecipe(recipeId, scaleFactor: scaleFactor)
+        } else {
+            let title = recipeTitle.map { "\($0) + …" } ?? "Quick Multicook"
+            updated = MulticookSession(
+                ownerId: ownerId,
+                title: title,
+                status: .active,
+                recipes: [MulticookRecipeEntry(recipeId: recipeId, scaleFactor: scaleFactor, colorIndex: 0)]
+            )
+        }
+        try? repo.saveMulticookSession(updated, ownerId: ownerId)
+        syncCookingChanges()
+        return updated
     }
 
     public static func defaultSupabaseConfig() -> SupabaseConfig {

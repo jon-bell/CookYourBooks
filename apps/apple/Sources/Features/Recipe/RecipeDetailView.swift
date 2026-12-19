@@ -50,6 +50,7 @@ struct RecipeDetailView: View {
     @State private var attribution = HouseholdAttribution(currentUserId: "")
     @State private var editingEvent: RecipeCookEditTarget?
     @State private var sessionTarget: CookingTrackerView.SessionTarget?
+    @State private var activeMulticookSessionId: String?
     @State private var showingCoverPicker = false
     @State private var showingRemoveCoverConfirm = false
     @State private var isGeneratingCover = false
@@ -174,6 +175,19 @@ struct RecipeDetailView: View {
         .sheet(item: $sessionTarget, onDismiss: load) { target in
             CookSessionView(dateISO: target.dateISO)
         }
+        .sheet(
+            isPresented: Binding(
+                get: { activeMulticookSessionId != nil },
+                set: { if !$0 { activeMulticookSessionId = nil } }
+            )
+        ) {
+            if let sessionId = activeMulticookSessionId {
+                NavigationStack {
+                    MulticookWorkspaceView(sessionId: sessionId, showCloseButton: true)
+                }
+                .cookingSheetSize(width: 720, height: 640)
+            }
+        }
         #if os(iOS)
         .fullScreenCover(isPresented: $showingScan) {
             RecipeScanSheet(items: importItems)
@@ -235,6 +249,18 @@ struct RecipeDetailView: View {
                     Button { cookSheetMode = .log } label: { Label("Log Cook…", systemImage: "checkmark.seal") }
                         .disabled(!isBodyLoaded)
                     Button { cookSheetMode = .plan } label: { Label("Plan Meal…", systemImage: "calendar.badge.plus") }
+                    Button {
+                        if let created = model.quickAddToMulticook(
+                            recipeId: base.id,
+                            recipeTitle: base.title,
+                            scaleFactor: scaleFactor
+                        ) {
+                            activeMulticookSessionId = created.id
+                        }
+                    } label: {
+                        Label("Add to Multicook", systemImage: "square.stack.3d.up")
+                    }
+                    .disabled(!isBodyLoaded)
                     Button {
                         if model.selectedShoppingRecipeIds.contains(base.id) {
                             model.selectedShoppingRecipeIds.remove(base.id)

@@ -502,6 +502,135 @@ export type Database = {
           },
         ]
       }
+      multicook_plan_jobs: {
+        Row: {
+          attempts: number
+          claim_expires_at: string
+          claim_token: string | null
+          completion_tokens: number
+          cost_usd_micros: number
+          created_at: string
+          fingerprint: string
+          household_id: string | null
+          id: string
+          input_payload_json: Json | null
+          last_error: string | null
+          latency_ms: number
+          model: string
+          owner_id: string
+          prompt: string
+          prompt_tokens: number
+          provider: string
+          result_json: Json | null
+          session_id: string
+          status: string
+          updated_at: string
+          user_note: string
+        }
+        Insert: {
+          attempts?: number
+          claim_expires_at?: string
+          claim_token?: string | null
+          completion_tokens?: number
+          cost_usd_micros?: number
+          created_at?: string
+          fingerprint?: string
+          household_id?: string | null
+          id?: string
+          input_payload_json?: Json | null
+          last_error?: string | null
+          latency_ms?: number
+          model?: string
+          owner_id: string
+          prompt?: string
+          prompt_tokens?: number
+          provider?: string
+          result_json?: Json | null
+          session_id: string
+          status?: string
+          updated_at?: string
+          user_note?: string
+        }
+        Update: {
+          attempts?: number
+          claim_expires_at?: string
+          claim_token?: string | null
+          completion_tokens?: number
+          cost_usd_micros?: number
+          created_at?: string
+          fingerprint?: string
+          household_id?: string | null
+          id?: string
+          input_payload_json?: Json | null
+          last_error?: string | null
+          latency_ms?: number
+          model?: string
+          owner_id?: string
+          prompt?: string
+          prompt_tokens?: number
+          provider?: string
+          result_json?: Json | null
+          session_id?: string
+          status?: string
+          updated_at?: string
+          user_note?: string
+        }
+        Relationships: []
+      }
+      multicook_sessions: {
+        Row: {
+          ai_plan: Json | null
+          ai_plan_fingerprint: string | null
+          created_at: string
+          household_id: string | null
+          id: string
+          meal_slot: string | null
+          notes: string | null
+          owner_id: string
+          planned_date: string | null
+          progress_state: Json
+          recipes: Json
+          status: string
+          target_serve_time: string | null
+          title: string
+          updated_at: string
+        }
+        Insert: {
+          ai_plan?: Json | null
+          ai_plan_fingerprint?: string | null
+          created_at?: string
+          household_id?: string | null
+          id?: string
+          meal_slot?: string | null
+          notes?: string | null
+          owner_id: string
+          planned_date?: string | null
+          progress_state?: Json
+          recipes?: Json
+          status?: string
+          target_serve_time?: string | null
+          title?: string
+          updated_at?: string
+        }
+        Update: {
+          ai_plan?: Json | null
+          ai_plan_fingerprint?: string | null
+          created_at?: string
+          household_id?: string | null
+          id?: string
+          meal_slot?: string | null
+          notes?: string | null
+          owner_id?: string
+          planned_date?: string | null
+          progress_state?: Json
+          recipes?: Json
+          status?: string
+          target_serve_time?: string | null
+          title?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
       cooking_events: {
         Row: {
           adjustments: Json
@@ -3904,6 +4033,21 @@ export type Database = {
           p_next_state: string
         }
         Returns: boolean
+      }
+      multicook_plan_cancel: { Args: { p_job_id: string }; Returns: boolean }
+      multicook_plan_kick: { Args: { p_session_id?: string }; Returns: undefined }
+      multicook_plan_retry: { Args: { p_job_id: string }; Returns: boolean }
+      multicook_plan_start: {
+        Args: {
+          p_fingerprint?: string
+          p_input_payload_json?: Json
+          p_model: string
+          p_prompt?: string
+          p_provider: string
+          p_session_id: string
+          p_user_note?: string
+        }
+        Returns: string
       }
       remix_kick: { Args: { p_recipe_id?: string }; Returns: undefined }
       remix_retry: { Args: { p_job_id: string }; Returns: boolean }

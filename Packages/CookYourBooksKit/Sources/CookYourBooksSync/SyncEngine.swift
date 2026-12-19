@@ -305,6 +305,7 @@ public actor SyncEngine {
         let f = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
         tally.auxiliary += try await pullRecipeTags(filters: f, topic: "recipe_tags:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
         tally.auxiliary += try await pullCookingEvents(filters: f, topic: "cooking_events:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
+        tally.auxiliary += try await pullMulticookSessions(filters: f, topic: "multicook_sessions:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
         tally.auxiliary += try await pullCollectionNotes(filters: f, topic: "collection_notes:\(ownerId)", sharedHouseholdId: nil, tally: &tally)
         tally.auxiliary += try await pullConversionRules(ownerId: ownerId, tally: &tally)
         tally.auxiliary += try await pullEmbeddings(filters: f, topic: "recipe_embeddings:\(ownerId)", tally: &tally)
@@ -384,6 +385,7 @@ public actor SyncEngine {
         let suffix = "\(ownerId):\(householdId)"
         tally.auxiliary += try await pullRecipeTags(filters: ctx.filters, topic: "household_recipe_tags:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
         tally.auxiliary += try await pullCookingEvents(filters: ctx.filters, topic: "household_cooking_events:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
+        tally.auxiliary += try await pullMulticookSessions(filters: ctx.filters, topic: "household_multicook_sessions:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
         tally.auxiliary += try await pullCollectionNotes(filters: ctx.filters, topic: "household_collection_notes:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
         tally.auxiliary += try await pullEmbeddings(filters: ctx.filters, topic: "household_embeddings:\(suffix)", tally: &tally)
     }
@@ -434,6 +436,7 @@ public actor SyncEngine {
             (.ownRecipes(ownerId: ownerId), "recipes", "id", own),
             (.ownRecipeTags(ownerId: ownerId), "recipe_tags", "id", own),
             (.ownCookingEvents(ownerId: ownerId), "cooking_events", "id", own),
+            (.ownMulticookSessions(ownerId: ownerId), "multicook_sessions", "id", own),
             (.ownCollectionNotes(ownerId: ownerId), "collection_notes", "id", own),
             (.ownConversionRules(ownerId: ownerId), "conversion_rules", "id", own),
         ]
@@ -444,6 +447,7 @@ public actor SyncEngine {
                 (.householdRecipes(householdId: hh), "recipes", "id", household.filters),
                 (.householdRecipeTags(householdId: hh), "recipe_tags", "id", household.filters),
                 (.householdCookingEvents(householdId: hh), "cooking_events", "id", household.filters),
+                (.householdMulticookSessions(householdId: hh), "multicook_sessions", "id", household.filters),
                 (.householdCollectionNotes(householdId: hh), "collection_notes", "id", household.filters),
             ]
         }
@@ -679,6 +683,18 @@ public actor SyncEngine {
         }
     }
 
+    private func pullMulticookSessions(
+        filters: [URLQueryItem],
+        topic: String,
+        sharedHouseholdId: String?,
+        tally: inout PullTally
+    ) async throws -> Int {
+        let repo = repository
+        return try await keysetPull(table: "multicook_sessions", filters: filters, topic: topic, tally: &tally) { rows in
+            try repo.applyPulledMulticookSessions(rows.compactMap { Self.multicookSessionRecord(fromJSON: $0, sharedHouseholdId: sharedHouseholdId) })
+        }
+    }
+
     private func pullCollectionNotes(filters: [URLQueryItem], topic: String, sharedHouseholdId: String?, tally: inout PullTally) async throws -> Int {
         let repo = repository
         return try await keysetPull(table: "collection_notes", filters: filters, topic: topic, tally: &tally) { rows in
@@ -876,6 +892,9 @@ public actor SyncEngine {
         case .collectionNoteDelete:
             try await client.restDelete(table: "collection_notes", filterQuery: [URLQueryItem(name: "id", value: "eq.\(entry.entityId)")])
 
+        case .multicookSessionDelete:
+            try await client.restDelete(table: "multicook_sessions", filterQuery: [URLQueryItem(name: "id", value: "eq.\(entry.entityId)")])
+
         case .conversionRuleSave:
             let rules = try repository.listHouseConversionRules(ownerId: ownerId)
             guard let rule = rules.first(where: { $0.id == entry.entityId }) else { return }
@@ -911,6 +930,28 @@ public actor SyncEngine {
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             try await client.restUpsert(table: "cooking_events", jsonBody: body, onConflict: "id")
+
+        case .multicookSessionSave:
+            let rec = try await repository.database.writer.read { db in
+                try MulticookSessionRecord.fetchOne(db, key: entry.entityId)
+            }
+            guard let rec, rec.ownerId == ownerId else { return }
+            let payload: [String: Any] = [
+                "id": rec.id,
+                "owner_id": ownerId,
+                "title": rec.title,
+                "status": rec.status,
+                "planned_date": Self.orNull(rec.plannedDate),
+                "meal_slot": Self.orNull(rec.mealSlot),
+                "target_serve_time": Self.orNull(rec.targetServeTime),
+                "notes": Self.orNull(rec.notes),
+                "recipes": Self.parseJSONValue(rec.recipes) ?? [],
+                "progress_state": Self.parseJSONValue(rec.progressState) ?? [:],
+                "ai_plan": rec.aiPlan.flatMap { Self.parseJSONValue($0) } ?? NSNull(),
+                "ai_plan_fingerprint": Self.orNull(rec.aiPlanFingerprint),
+            ]
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            try await client.restUpsert(table: "multicook_sessions", jsonBody: body, onConflict: "id")
 
         case .recipeTagSave:
             let tag = try await repository.database.writer.read { db in
@@ -1202,6 +1243,26 @@ public actor SyncEngine {
             ownerId: (row["owner_id"] as? String) ?? "",
             recipeId: recipeId,
             label: (row["label"] as? String) ?? "",
+            sharedWithHouseholdId: sharedHouseholdId,
+            updatedAt: parseTimestampMs(row["updated_at"] as? String)
+        )
+    }
+
+    private static func multicookSessionRecord(fromJSON row: [String: Any], sharedHouseholdId: String?) -> MulticookSessionRecord? {
+        guard let id = row["id"] as? String else { return nil }
+        return MulticookSessionRecord(
+            id: id,
+            ownerId: (row["owner_id"] as? String) ?? "",
+            title: (row["title"] as? String) ?? "",
+            status: (row["status"] as? String) ?? "ACTIVE",
+            plannedDate: row["planned_date"] as? String,
+            mealSlot: row["meal_slot"] as? String,
+            targetServeTime: row["target_serve_time"] as? String,
+            notes: row["notes"] as? String,
+            recipes: stringifyJSONField(row["recipes"]) ?? "[]",
+            progressState: stringifyJSONField(row["progress_state"]) ?? "{}",
+            aiPlan: stringifyJSONField(row["ai_plan"]),
+            aiPlanFingerprint: row["ai_plan_fingerprint"] as? String,
             sharedWithHouseholdId: sharedHouseholdId,
             updatedAt: parseTimestampMs(row["updated_at"] as? String)
         )

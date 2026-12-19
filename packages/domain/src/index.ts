@@ -7,6 +7,7 @@ export * from './model/servings.js';
 export * from './model/recipe.js';
 export * from './model/collection.js';
 export * from './model/cookingEvent.js';
+export * from './model/multicook.js';
 export * from './model/tag.js';
 export * from './model/collectionNote.js';
 
@@ -18,6 +19,7 @@ export * from './conversion/registry.js';
 // Services
 export * from './services/search.js';
 export * from './services/shoppingList.js';
+export * from './services/multicookEngine.js';
 export * from './services/parseIngredient.js';
 export * from './services/parseRecipeText.js';
 export * from './services/embeddingModel.js';

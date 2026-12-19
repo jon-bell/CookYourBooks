@@ -105,6 +105,11 @@ struct CookingTrackerView: View {
                         Label("Add Planned Meals to Shopping List", systemImage: "cart.badge.plus")
                     }
                 }
+                NavigationLink {
+                    MulticookHubView()
+                } label: {
+                    Label("Multicook · Cook Recipes Together", systemImage: "square.stack.3d.up")
+                }
                 if plannedRecipeIds(on: todayISO).count > 0 {
                     Button {
                         session = SessionTarget(dateISO: todayISO)
