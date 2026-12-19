@@ -740,7 +740,10 @@ extension SupabaseClient {
     /// `fallbackDisabled`, so it is never silently turned back into the
     /// GPT-5.4 default; an unset preference still resolves to the default.
     func effectiveOcrConfigWithDeviceFallback() async throws -> OcrBatchConfig? {
-        let fallback = FallbackModelPrefs.load().resolved
-        return try await getEffectiveOcrConfig(fallback: fallback, fallbackDisabled: fallback == nil)
+        let stored = FallbackModelPrefs.loadStored()
+        return try await getEffectiveOcrConfig(
+            fallback: stored?.resolved,
+            fallbackDisabled: stored?.isExplicitlyDisabled == true
+        )
     }
 }
