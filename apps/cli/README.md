@@ -84,6 +84,12 @@ cyb demo load --no-wait                         # queue and exit; the worker fin
 cyb demo load --fallback-model gemini-3.5-flash # retry pages Gemini refuses as "recitation"
 ```
 
+`$CYB_OCR_MODEL` and `$CYB_FALLBACK_MODEL` stand in for `--model` and
+`--fallback-model`. In CI, `mobile.yml` fills them from the dispatch inputs
+`demo_ocr_model` / `demo_fallback_model`, else the repo variables
+`CYB_DEMO_OCR_MODEL` / `CYB_DEMO_FALLBACK_MODEL`, so moving to a new model
+generation is a variable change, not a code change.
+
 Each batch gets a small `demo-manifest.json` in Storage beside its pages,
 recording which recipe each import item was uploaded for. A later run resumes
 from that record, so renaming or adding corpus folders doesn't re-pair items.
