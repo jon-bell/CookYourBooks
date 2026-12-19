@@ -284,6 +284,8 @@ struct HouseholdView: View {
             Text("Sharing is library-wide. Turning it on requires a one-time attestation that you have the rights to share your content.")
         }
 
+        HouseholdOcrSection(household: hh)
+
         if hh.isOwner {
             inviteSection(hh)
         }
@@ -700,6 +702,227 @@ private struct LibrarySharingAttestationSheet: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 420)
         #endif
+    }
+}
+
+// MARK: - Shared OCR (web `HouseholdOcrSection`)
+
+/// Owner-only control to share one OCR setup (provider / model / prompt /
+/// fallback + one member's API key) with the whole household, so members
+/// without their own key can still run bulk imports. Members see a read-only
+/// status card. The key itself never leaves Vault — the row only points at
+/// `key_owner_id`, and the worker resolves the key at run time.
+struct HouseholdOcrSection: View {
+    @Environment(AppModel.self) private var model
+    let household: MyHousehold
+
+    @State private var config: HouseholdOcrConfig?
+    @State private var loadedFor: String?
+    @State private var loadError: String?
+    @State private var saveError: String?
+    @State private var notice: String?
+    @State private var isSaving = false
+    @State private var reload = 0
+
+    // Owner form (seeded from the saved config once it loads).
+    @State private var provider: OcrProvider = .gemini
+    @State private var modelName: String = ""
+    @State private var prompt = ""
+    @State private var fallbackProvider: OcrProvider?
+    @State private var fallbackModel = ""
+    /// "" ⇒ "Me (the owner)" (the RPC defaults `p_key_owner_id` to the caller).
+    @State private var keyOwnerId = ""
+
+    private var loadKey: String { "\(household.household.id)|\(model.currentOwnerId)|\(reload)" }
+    private var isLoaded: Bool { loadedFor == loadKey }
+    private var enabled: Bool { config?.ocrShareEnabled ?? false }
+    private var myUserId: String? { model.session?.userId }
+
+    private var keyOwnerName: String {
+        guard let id = config?.keyOwnerId, !id.isEmpty else { return "a member" }
+        if id == myUserId { return "your" }
+        return household.members.first { $0.userId == id }.map { "\($0.label)'s" } ?? "a member's"
+    }
+
+    var body: some View {
+        Group {
+            if household.isOwner {
+                ownerSections
+            } else {
+                memberSection
+            }
+        }
+        .task(id: loadKey) { await load() }
+    }
+
+    // MARK: Member (read-only)
+
+    private var memberSection: some View {
+        Section {
+            if !isLoaded && loadError == nil {
+                ProgressView()
+            } else if let loadError {
+                SettingsMessage(text: loadError)
+                Button("Retry") { reload += 1 }
+            } else if let config, config.ocrShareEnabled {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(Color.green)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shared OCR is on").font(.headline)
+                        Text("\(household.household.name) shares OCR using \(keyOwnerName) key — you can import without configuring your own.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Provider", value: config.provider.label)
+                LabeledContent("Model", value: config.model)
+                if let fallback = config.fallbackProvider {
+                    LabeledContent("Fallback", value: [fallback.label, config.fallbackModel].compactMap { $0 }.joined(separator: " · "))
+                }
+                if let prompt = config.prompt, !prompt.isEmpty {
+                    LabeledContent("Prompt", value: "Custom")
+                }
+            } else {
+                Label("The household owner hasn't shared an OCR setup.", systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Shared OCR")
+        }
+    }
+
+    // MARK: Owner (editable)
+
+    @ViewBuilder
+    private var ownerSections: some View {
+        Section {
+            HStack {
+                Text("Status")
+                Spacer()
+                Text(enabled ? "Sharing on" : "Sharing off")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(enabled ? Color.green : Color.secondary)
+                    .background(enabled ? Color.green.opacity(0.12) : Color.secondary.opacity(0.12), in: Capsule())
+            }
+            if !isLoaded && loadError == nil {
+                ProgressView()
+            }
+            if let loadError {
+                SettingsMessage(text: loadError)
+                Button("Retry") { reload += 1 }
+            }
+
+            Picker("Provider", selection: $provider) {
+                ForEach(OcrProvider.allCases) { Text($0.label).tag($0) }
+            }
+            TextField("Model", text: $modelName, prompt: Text(provider.defaultModel))
+                .settingsPlainInput()
+            TextField("Prompt (optional)", text: $prompt, prompt: Text("Leave blank to use the built-in recipe prompt."), axis: .vertical)
+                .lineLimit(2...6)
+
+            Picker("Fallback provider", selection: $fallbackProvider) {
+                Text("None").tag(OcrProvider?.none)
+                ForEach(OcrProvider.allCases) { Text($0.label).tag(OcrProvider?.some($0)) }
+            }
+            if let fallbackProvider {
+                TextField("Fallback model", text: $fallbackModel, prompt: Text(fallbackProvider.defaultModel))
+                    .settingsPlainInput()
+            }
+
+            Picker("Whose key to use", selection: $keyOwnerId) {
+                Text("Me (the owner)").tag("")
+                ForEach(household.members.filter { $0.leftAt == nil && $0.userId != myUserId }) { member in
+                    Text(member.label).tag(member.userId)
+                }
+            }
+
+            if let saveError { SettingsMessage(text: saveError) }
+            if let notice { SettingsMessage(text: notice, kind: .success) }
+
+            HStack {
+                if enabled {
+                    Button("Turn Off", role: .destructive) { Task { await save(enabled: false) } }
+                        .buttonStyle(.bordered)
+                        .disabled(isSaving || !isLoaded)
+                }
+                Spacer()
+                Button {
+                    Task { await save(enabled: true) }
+                } label: {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Text(enabled ? "Save Changes" : "Share OCR")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSaving || !isLoaded)
+            }
+        } header: {
+            Text("Shared OCR")
+        } footer: {
+            Text("Share one OCR setup with everyone in \(household.household.name). Members who haven't added their own key import using the key owner's account. Costs bill to the key owner's provider, and the key owner needs a saved key for the chosen provider.")
+        }
+    }
+
+    // MARK: Actions
+
+    private func load() async {
+        let key = loadKey
+        loadError = nil
+        do {
+            let cfg = try await model.supabaseClient.fetchHouseholdOcrConfig()
+            guard !Task.isCancelled, key == loadKey else { return }
+            apply(cfg)
+            loadedFor = key
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled, key == loadKey { loadError = supabaseUserMessage(error) }
+        }
+    }
+
+    private func apply(_ cfg: HouseholdOcrConfig?) {
+        // A stale row from a previous household is ignored.
+        let cfg = cfg?.householdId == household.household.id ? cfg : nil
+        config = cfg
+        guard let cfg else { return }
+        provider = cfg.provider
+        modelName = cfg.model
+        prompt = cfg.prompt ?? ""
+        fallbackProvider = cfg.fallbackProvider
+        fallbackModel = cfg.fallbackModel ?? ""
+        keyOwnerId = cfg.keyOwnerId == myUserId ? "" : cfg.keyOwnerId
+    }
+
+    private func save(enabled nextEnabled: Bool) async {
+        guard household.isOwner, !isSaving else { return }
+        let key = loadKey
+        isSaving = true
+        saveError = nil
+        notice = nil
+        defer { isSaving = false }
+        do {
+            try await model.supabaseClient.setHouseholdOcrConfig(
+                householdId: household.household.id,
+                enabled: nextEnabled,
+                provider: provider,
+                model: modelName,
+                prompt: prompt,
+                fallbackProvider: fallbackProvider,
+                fallbackModel: fallbackModel,
+                keyOwnerId: keyOwnerId.isEmpty ? nil : keyOwnerId
+            )
+            guard key == loadKey else { return }
+            let cfg = try await model.supabaseClient.fetchHouseholdOcrConfig()
+            guard key == loadKey else { return }
+            apply(cfg)
+            notice = nextEnabled ? "Shared OCR saved." : "Shared OCR turned off."
+        } catch {
+            if key == loadKey { saveError = supabaseUserMessage(error) }
+        }
     }
 }
 

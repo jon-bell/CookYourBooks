@@ -160,6 +160,82 @@ struct HouseholdAndSettingsTests {
         #expect(bodyJSON(reqs[8]) as? [String: String] == ["p_new_owner_id": "u-2"])
     }
 
+    // MARK: Household shared OCR
+
+    @Test func fetchHouseholdOcrConfigDecodesRow() async throws {
+        let transport = SettingsMockTransport { req in
+            guard req.url.path == "/rest/v1/household_ocr_config" else { return respond([], status: 404) }
+            return respond([[
+                "household_id": "hh1", "ocr_share_enabled": true, "provider": "openai-compatible",
+                "model": "gpt-5.4", "prompt": NSNull(), "fallback_provider": "gemini",
+                "fallback_model": "gemini-3.1-flash-lite", "key_owner_id": "owner-9",
+                "updated_at": "2026-07-01T00:00:00+00:00",
+            ]])
+        }
+        let client = makeClient(transport)
+        let cfg = try #require(try await client.fetchHouseholdOcrConfig())
+        #expect(cfg.householdId == "hh1")
+        #expect(cfg.ocrShareEnabled)
+        #expect(cfg.provider == .openaiCompatible)
+        #expect(cfg.model == "gpt-5.4")
+        #expect(cfg.prompt == nil)
+        #expect(cfg.fallbackProvider == .gemini)
+        #expect(cfg.fallbackModel == "gemini-3.1-flash-lite")
+        #expect(cfg.keyOwnerId == "owner-9")
+
+        let req = try #require(await transport.requests.first)
+        #expect(req.method == "GET")
+        #expect(query(req)["select"] == "household_id,ocr_share_enabled,provider,model,prompt,fallback_provider,fallback_model,key_owner_id,updated_at")
+    }
+
+    @Test func fetchHouseholdOcrConfigReturnsNilWithoutRow() async throws {
+        let client = makeClient(SettingsMockTransport { _ in respond([]) })
+        #expect(try await client.fetchHouseholdOcrConfig() == nil)
+    }
+
+    @Test func setHouseholdOcrConfigMatchesWebRpcContract() async throws {
+        let transport = SettingsMockTransport { _ in HTTPResponse(statusCode: 204) }
+        let client = makeClient(transport)
+        try await client.setHouseholdOcrConfig(
+            householdId: "hh1", enabled: true, provider: .gemini, model: "  ",
+            prompt: " Read carefully. ", fallbackProvider: .openaiCompatible, fallbackModel: "gpt-5.4",
+            keyOwnerId: "member-2"
+        )
+        // Disabling with no fallback / default key owner omits the optional params.
+        try await client.setHouseholdOcrConfig(
+            householdId: "hh1", enabled: false, provider: .openaiCompatible, model: "gpt-x",
+            prompt: "", fallbackProvider: nil, fallbackModel: "ignored", keyOwnerId: nil
+        )
+        let reqs = await transport.requests
+        #expect(reqs.map(\.url.path) == ["/rest/v1/rpc/set_household_ocr_config", "/rest/v1/rpc/set_household_ocr_config"])
+        let first = bodyJSON(reqs[0])
+        #expect(first["p_household_id"] as? String == "hh1")
+        #expect(first["p_enabled"] as? Bool == true)
+        #expect(first["p_provider"] as? String == "gemini")
+        #expect(first["p_model"] as? String == OcrProvider.gemini.defaultModel)
+        #expect(first["p_prompt"] as? String == "Read carefully.")
+        #expect(first["p_fallback_provider"] as? String == "openai-compatible")
+        #expect(first["p_fallback_model"] as? String == "gpt-5.4")
+        #expect(first["p_key_owner_id"] as? String == "member-2")
+
+        let second = bodyJSON(reqs[1])
+        #expect(Set(second.keys) == ["p_household_id", "p_enabled", "p_provider", "p_model"])
+        #expect(second["p_enabled"] as? Bool == false)
+        #expect(second["p_model"] as? String == "gpt-x")
+    }
+
+    @Test func setHouseholdOcrConfigSurfacesServerMessage() async throws {
+        let transport = SettingsMockTransport { _ in
+            respond(["message": "The chosen key owner has no gemini key configured."], status: 400)
+        }
+        let client = makeClient(transport)
+        await #expect {
+            try await client.setHouseholdOcrConfig(householdId: "hh1", enabled: true, provider: .gemini, model: "")
+        } throws: { error in
+            supabaseUserMessage(error) == "The chosen key owner has no gemini key configured."
+        }
+    }
+
     @Test func setLibrarySharingCanBeRetriedAfterExplicitTosAcceptance() async throws {
         let attempts = Counter()
         let transport = SettingsMockTransport { req in

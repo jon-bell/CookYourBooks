@@ -28,6 +28,7 @@ struct DiscoverView: View {
     @State private var isBlocking = false
     @State private var blocking: PublicCollectionSummary?
     @State private var showingBlocked = false
+    @State private var reporting: PublicCollectionSummary?
     @State private var moreTask: Task<Void, Never>?
 
     private struct Request: Equatable {
@@ -92,6 +93,9 @@ struct DiscoverView: View {
         }
         .sheet(isPresented: $showingBlocked, onDismiss: { reload = UUID() }) {
             BlockedAuthorsSheet()
+        }
+        .sheet(item: $reporting) { item in
+            ReportCollectionSheet(collectionId: item.id, collectionTitle: item.title)
         }
     }
 
@@ -160,10 +164,13 @@ struct DiscoverView: View {
                                 Button("Block Author", systemImage: "hand.raised") { blocking = item }
                                     .tint(.red)
                                     .disabled(isBlocking)
+                                Button("Report", systemImage: "flag") { reporting = item }
+                                    .tint(.orange)
                             }
                         }
                         .contextMenu {
                             if isSignedIn {
+                                Button("Report…", systemImage: "flag") { reporting = item }
                                 Button("Block Author…", systemImage: "hand.raised", role: .destructive) { blocking = item }
                                     .disabled(isBlocking)
                             }
@@ -333,6 +340,10 @@ struct PublicCollectionDetailView: View {
     @State private var previewRetry = 0
     @State private var isBlocking = false
     @State private var confirmingBlock = false
+    @State private var showingReport = false
+    /// Set when `fork_collection` answered `TOS_NOT_ACCEPTED:`; accepting
+    /// in the inline gate retries the fork for this account automatically.
+    @State private var tosGateOwner: String?
 
     private var isSignedIn: Bool { model.session?.accessToken.isEmpty == false }
 
@@ -418,9 +429,32 @@ struct PublicCollectionDetailView: View {
         .toolbar {
             if isSignedIn {
                 ToolbarItem(placement: .automatic) {
-                    Button("Block Author…", systemImage: "hand.raised") { confirmingBlock = true }
-                        .disabled(isBlocking || isForking)
+                    Menu {
+                        Button("Report Collection…", systemImage: "flag") { showingReport = true }
+                        Button("Block Author…", systemImage: "hand.raised", role: .destructive) { confirmingBlock = true }
+                            .disabled(isBlocking || isForking)
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
                 }
+            }
+        }
+        .sheet(isPresented: $showingReport) {
+            ReportCollectionSheet(collectionId: summary.id, collectionTitle: summary.title)
+        }
+        .sheet(isPresented: Binding(
+            get: { tosGateOwner != nil },
+            set: { if !$0 { tosGateOwner = nil } }
+        )) {
+            AcceptTosSheet {
+                guard let owner = tosGateOwner, owner == model.currentOwnerId, isSignedIn else {
+                    throw SupabaseError.unauthenticated
+                }
+                try await model.supabaseClient.acceptCurrentTos(version: LegalContent.currentTosVersion)
+                tosGateOwner = nil
+                errorMessage = nil
+                guard owner == model.currentOwnerId else { return }
+                fork()
             }
         }
         .confirmationDialog("Block this author?", isPresented: $confirmingBlock, titleVisibility: .visible) {
@@ -467,9 +501,14 @@ struct PublicCollectionDetailView: View {
                 }
                 forkedCollectionId = id
             } catch {
-                errorMessage = SupabaseClient.isTosNotAcceptedError(error)
-                    ? "Accept the current Terms of Service in Settings before forking."
-                    : error.localizedDescription
+                guard owner == model.currentOwnerId else { return }
+                if SupabaseClient.isTosNotAcceptedError(error) {
+                    // Open the gate inline; accepting retries the fork.
+                    errorMessage = "Forking requires accepting the current Terms of Service."
+                    tosGateOwner = owner
+                } else {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -489,6 +528,115 @@ struct PublicCollectionDetailView: View {
         }
     }
 
+}
+
+// MARK: - Report content (web `ReportDialog`)
+
+/// Files a `reports` row for a public collection. The server rate-limits
+/// reporters (20 / 24h) and that message is shown verbatim.
+struct ReportCollectionSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let collectionId: String
+    let collectionTitle: String
+
+    @State private var reason: ContentReportReason = .spam
+    @State private var details = ""
+    @State private var isSubmitting = false
+    @State private var sent = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("\u{201C}\(collectionTitle)\u{201D}")
+                        .font(.headline)
+                }
+                if sent {
+                    Section {
+                        Label("Thanks — an admin will review this report shortly.", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                } else {
+                    Section("Reason") {
+                        Picker("Reason", selection: $reason) {
+                            ForEach(ContentReportReason.allCases) { reason in
+                                Text(reason.label).tag(reason)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+                    Section {
+                        TextField("Anything an admin should know?", text: $details, axis: .vertical)
+                            .lineLimit(3...8)
+                            .onChange(of: details) { _, value in
+                                if value.count > SupabaseClient.reportMessageMaxLength {
+                                    details = String(value.prefix(SupabaseClient.reportMessageMaxLength))
+                                }
+                            }
+                    } header: {
+                        Text("Details (optional)")
+                    } footer: {
+                        Text("Reports go to the CookYourBooks moderators. The author isn't told who reported them.")
+                    }
+                    if let errorMessage {
+                        Section {
+                            Text(errorMessage).foregroundStyle(.red).font(.footnote)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Report Collection")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                if sent {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }.disabled(isSubmitting)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if isSubmitting {
+                            ProgressView()
+                        } else {
+                            Button("Submit") { submit() }
+                        }
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(isSubmitting)
+        #if os(macOS)
+        .frame(minWidth: 380, minHeight: 440)
+        #endif
+    }
+
+    private func submit() {
+        guard !isSubmitting, !sent else { return }
+        isSubmitting = true
+        errorMessage = nil
+        let owner = model.currentOwnerId
+        let reason = reason
+        let message = details
+        Task {
+            defer { isSubmitting = false }
+            do {
+                try await model.supabaseClient.reportPublicCollection(
+                    collectionId: collectionId, reason: reason, details: message
+                )
+                if owner == model.currentOwnerId { sent = true }
+            } catch {
+                if owner == model.currentOwnerId { errorMessage = supabaseUserMessage(error) }
+            }
+        }
+    }
 }
 
 // MARK: - Global catalog cookbook

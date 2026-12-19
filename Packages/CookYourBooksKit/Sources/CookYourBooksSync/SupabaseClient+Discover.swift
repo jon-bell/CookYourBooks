@@ -1,4 +1,5 @@
 import CookYourBooksData
+import CookYourBooksDomain
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -180,6 +181,114 @@ public struct GlobalTocEntry: Sendable, Codable, Hashable {
     }
 }
 
+// MARK: - Moderation reports (`moderation/api.ts` `submitReport`)
+
+/// `reports.reason` check constraint (`20260419000400_moderation.sql`).
+public enum ContentReportReason: String, Sendable, Codable, Hashable, CaseIterable, Identifiable {
+    case spam = "SPAM"
+    case offTopic = "OFF_TOPIC"
+    case offensive = "OFFENSIVE"
+    case copyright = "COPYRIGHT"
+    case other = "OTHER"
+
+    public var id: String { rawValue }
+
+    /// `REASON_LABELS` in `apps/web/src/moderation/ReportDialog.tsx`.
+    public var label: String {
+        switch self {
+        case .spam: "Spam or scam"
+        case .offTopic: "Not a recipe / off-topic"
+        case .offensive: "Offensive content"
+        case .copyright: "Copyright violation"
+        case .other: "Other"
+        }
+    }
+}
+
+/// `reports.target_type` check constraint.
+public enum ContentReportTarget: String, Sendable, Codable, Hashable {
+    case collection = "COLLECTION"
+    case recipe = "RECIPE"
+    case user = "USER"
+}
+
+// MARK: - Shared recipe (`/r/:recipeId`, `packages/db/src/sharedRecipe.ts`)
+
+/// `SharedRecipeCollectionMeta`: the parent collection's public-safe fields.
+public struct SharedRecipeCollectionMeta: Sendable, Hashable, Codable {
+    public let id: String
+    public let title: String
+    /// `PUBLISHED_BOOK` | `WEBSITE` | `PERSONAL`.
+    public let sourceType: String
+    public let author: String?
+    public let siteName: String?
+    public let isPublic: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, author
+        case sourceType = "source_type"
+        case siteName = "site_name"
+        case isPublic = "is_public"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        sourceType = try c.decodeIfPresent(String.self, forKey: .sourceType) ?? "PERSONAL"
+        author = try c.decodeIfPresent(String.self, forKey: .author)
+        siteName = try c.decodeIfPresent(String.self, forKey: .siteName)
+        isPublic = try c.decodeIfPresent(Bool.self, forKey: .isPublic) ?? false
+    }
+
+    public init(id: String, title: String, sourceType: String, author: String? = nil, siteName: String? = nil, isPublic: Bool = false) {
+        self.id = id
+        self.title = title
+        self.sourceType = sourceType
+        self.author = author
+        self.siteName = siteName
+        self.isPublic = isPublic
+    }
+}
+
+/// `SharedRecipeResult`: the remote recipe graph plus its collection meta.
+public struct SharedRecipeResult: Sendable, Hashable {
+    public let recipe: Recipe
+    /// The recipe's server `collection_id`.
+    public let collectionId: String
+    /// nil only if the collection row itself was RLS-filtered (defensive).
+    public let collection: SharedRecipeCollectionMeta?
+
+    public init(recipe: Recipe, collectionId: String, collection: SharedRecipeCollectionMeta?) {
+        self.recipe = recipe
+        self.collectionId = collectionId
+        self.collection = collection
+    }
+}
+
+/// Where `saveSharedRecipeToLibrary` put the fork.
+public struct SavedSharedRecipe: Sendable, Hashable {
+    public let collectionId: String
+    public let recipeId: String
+    /// True when the default "Saved recipes" collection had to be created.
+    public let createdCollection: Bool
+}
+
+/// `profiles.tos_version` vs `current_tos_version()`.
+public struct TosStatus: Sendable, Hashable {
+    public let acceptedVersion: Int
+    public let currentVersion: Int
+    public let acceptedAt: String?
+
+    public var isCurrent: Bool { acceptedVersion >= currentVersion }
+
+    public init(acceptedVersion: Int, currentVersion: Int, acceptedAt: String? = nil) {
+        self.acceptedVersion = acceptedVersion
+        self.currentVersion = currentVersion
+        self.acceptedAt = acceptedAt
+    }
+}
+
 extension SupabaseClient {
     /// Matches web `CURRENT_TOS_VERSION` (`apps/web/src/legal/content.ts`).
     public static let currentTosVersion = 1
@@ -231,6 +340,168 @@ extension SupabaseClient {
             return id
         }
         throw SupabaseError.invalidResponse("fork_collection did not return an id")
+    }
+
+    // MARK: - Moderation reports
+
+    /// `submitReport`: inserts into `reports` with `reporter_id = auth.uid()`
+    /// (the `reports_insert_own` policy). The rate-limit trigger raises
+    /// "Too many reports in the last 24 hours…" which callers show verbatim.
+    /// Max `message` length the web form allows (`maxLength={1000}`).
+    public static let reportMessageMaxLength = 1000
+
+    public func submitContentReport(
+        targetType: ContentReportTarget,
+        targetId: String,
+        reason: ContentReportReason,
+        message: String? = nil
+    ) async throws {
+        guard let userId = session?.userId, session?.accessToken.isEmpty == false else {
+            throw SupabaseError.invalidResponse("Sign in to report content.")
+        }
+        let trimmed = String((message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").prefix(Self.reportMessageMaxLength))
+        let row: [String: Any] = [
+            "reporter_id": userId,
+            "target_type": targetType.rawValue,
+            "target_id": targetId,
+            "reason": reason.rawValue,
+            "message": trimmed.isEmpty ? NSNull() : trimmed,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: row)
+        try await restInsert(table: "reports", jsonBody: body, returnRepresentation: false)
+    }
+
+    /// Report a public collection from Discover (web `ReportDialog` on a collection).
+    public func reportPublicCollection(collectionId: String, reason: ContentReportReason, details: String? = nil) async throws {
+        try await submitContentReport(targetType: .collection, targetId: collectionId, reason: reason, message: details)
+    }
+
+    // MARK: - Shared recipe
+
+    private static let uuidPattern = #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#
+
+    /// `UUID_RE` in `SharedRecipePage.tsx`.
+    public nonisolated static func isValidSharedRecipeId(_ id: String) -> Bool {
+        id.range(of: uuidPattern, options: .regularExpression) != nil
+    }
+
+    /// Web `fetchSharedRecipe`: direct PostgREST read of one recipe by bare id,
+    /// then its collection meta. RLS decides visibility (owner, household
+    /// co-member via JWT claim, or anyone when the collection is public), so
+    /// this works signed out. Returns nil when the recipe is invisible or
+    /// nonexistent (indistinguishable by design) or the id isn't a UUID.
+    public func fetchSharedRecipe(id rawId: String) async throws -> SharedRecipeResult? {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.isValidSharedRecipeId(id) else { return nil }
+        let recipeData = try await discoverSelect(table: "recipes", queryItems: [
+            URLQueryItem(name: "select", value: "*"),
+            URLQueryItem(name: "id", value: "eq.\(id)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        guard let rows = (try? JSONSerialization.jsonObject(with: recipeData)) as? [[String: Any]] else {
+            throw SupabaseError.invalidResponse("Unexpected recipe response")
+        }
+        guard let row = rows.first, let record = Self.sharedRecipeRecord(fromJSON: row) else { return nil }
+
+        var collection: SharedRecipeCollectionMeta?
+        if !record.collectionId.isEmpty {
+            let collData = try await discoverSelect(table: "recipe_collections", queryItems: [
+                URLQueryItem(name: "select", value: "id,title,source_type,author,site_name,is_public"),
+                URLQueryItem(name: "id", value: "eq.\(record.collectionId)"),
+                URLQueryItem(name: "limit", value: "1"),
+            ])
+            collection = try JSONDecoder().decode([SharedRecipeCollectionMeta].self, from: collData).first
+        }
+        return SharedRecipeResult(recipe: record.toDomain(), collectionId: record.collectionId, collection: collection)
+    }
+
+    /// Decodes a PostgREST `recipes` row (JSONB children arrive as arrays).
+    static func sharedRecipeRecord(fromJSON row: [String: Any]) -> RecipeRecord? {
+        guard let id = row["id"] as? String, !id.isEmpty else { return nil }
+        func jsonText(_ value: Any?) -> String? {
+            switch value {
+            case let s as String: return s
+            case nil, is NSNull: return nil
+            case let v?:
+                guard JSONSerialization.isValidJSONObject(v),
+                      let d = try? JSONSerialization.data(withJSONObject: v) else { return nil }
+                return String(data: d, encoding: .utf8)
+            }
+        }
+        func double(_ value: Any?) -> Double? {
+            if let n = value as? NSNumber { return n.doubleValue }
+            if let s = value as? String { return Double(s) }
+            return nil
+        }
+        return RecipeRecord(
+            id: id,
+            collectionId: (row["collection_id"] as? String) ?? "",
+            title: (row["title"] as? String) ?? "",
+            servingsAmount: double(row["servings_amount"]),
+            servingsDescription: row["servings_description"] as? String,
+            servingsAmountMax: double(row["servings_amount_max"]),
+            sortOrder: (row["sort_order"] as? NSNumber)?.intValue ?? 0,
+            notes: row["notes"] as? String,
+            parentRecipeId: row["parent_recipe_id"] as? String,
+            description: row["description"] as? String,
+            timeEstimate: row["time_estimate"] as? String,
+            equipment: jsonText(row["equipment"]),
+            bookTitle: row["book_title"] as? String,
+            pageNumbers: jsonText(row["page_numbers"]),
+            sourceImageText: row["source_image_text"] as? String,
+            sourceUrl: row["source_url"] as? String,
+            starred: false,
+            coverImagePath: row["cover_image_path"] as? String,
+            ingredients: jsonText(row["ingredients"]) ?? "[]",
+            instructions: jsonText(row["instructions"]) ?? "[]"
+        )
+    }
+
+    /// Title of the auto-created personal collection share-link forks land in
+    /// (`SAVED_RECIPES_TITLE` in `SharedRecipePage.tsx`).
+    public static let savedRecipesCollectionTitle = "Saved recipes"
+    public static let savedRecipesCollectionDescription = "Recipes saved from share links."
+
+    /// Web `forkToLibrary`: entirely client-side — no RPC. Mints fresh ids for
+    /// the whole graph via `adapted` (child ids are global), records
+    /// provenance in `parentRecipeId`, and saves locally so the outbox pushes
+    /// it through `save_recipes_graph`. Without a `targetCollectionId` the
+    /// fork lands in the caller's PERSONAL "Saved recipes" collection, which
+    /// is created on first use. Callers should `syncNow()` afterwards.
+    @discardableResult
+    public nonisolated static func saveSharedRecipeToLibrary(
+        _ shared: SharedRecipeResult,
+        ownerId: String,
+        into repository: LibraryRepository,
+        targetCollectionId: String? = nil
+    ) throws -> SavedSharedRecipe {
+        var created = false
+        let targetId: String
+        if let targetCollectionId {
+            guard let record = try repository.fetchCollectionRecord(id: targetCollectionId),
+                  !record.deleted, record.ownerId == ownerId else {
+                throw SupabaseError.invalidResponse("Choose one of your own collections.")
+            }
+            targetId = targetCollectionId
+        } else if let existing = try repository.listCollectionSummaries(ownerId: ownerId, includeHousehold: false)
+            .first(where: {
+                $0.ownerId == ownerId && $0.sourceType == SourceType.personal.rawValue
+                    && $0.title == savedRecipesCollectionTitle
+            }) {
+            targetId = existing.id
+        } else {
+            let collection = RecipeCollection.personal(
+                ownerId: ownerId,
+                title: savedRecipesCollectionTitle,
+                description: savedRecipesCollectionDescription
+            )
+            try repository.saveCollection(collection, ownerId: ownerId)
+            targetId = collection.id
+            created = true
+        }
+        let fork = shared.recipe.adapted(title: shared.recipe.title, notes: shared.recipe.notes)
+        try repository.saveRecipe(fork, collectionId: targetId)
+        return SavedSharedRecipe(collectionId: targetId, recipeId: fork.id, createdCollection: created)
     }
 
     // MARK: - Author blocks
@@ -446,6 +717,27 @@ extension SupabaseClient {
     public func acceptCurrentTos(version: Int = SupabaseClient.currentTosVersion) async throws {
         let body = try JSONSerialization.data(withJSONObject: ["p_version": version])
         try await rpc("accept_tos", jsonBody: body)
+    }
+
+    /// `profiles.tos_version` / `tos_accepted_at` vs the server's
+    /// `current_tos_version()` (falls back to the bundled constant).
+    public func fetchTosStatus() async throws -> TosStatus {
+        let uid = try await validSession().userId
+        let data = try await restSelect(table: "profiles", queryItems: [
+            URLQueryItem(name: "select", value: "tos_version,tos_accepted_at"),
+            URLQueryItem(name: "id", value: "eq.\(uid)"),
+        ])
+        struct Row: Decodable {
+            let tos_version: Int?
+            let tos_accepted_at: String?
+        }
+        let row = try JSONDecoder().decode([Row].self, from: data).first
+        var current = Self.currentTosVersion
+        if let raw = try? await rpc("current_tos_version", jsonBody: Data("{}".utf8)),
+           let server = try? JSONDecoder().decode(Int.self, from: raw) {
+            current = server
+        }
+        return TosStatus(acceptedVersion: row?.tos_version ?? 0, currentVersion: current, acceptedAt: row?.tos_accepted_at)
     }
 
     /// `attest_public_share(p_collection_id, p_attestation)`.
