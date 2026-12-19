@@ -223,10 +223,44 @@ enum CoverGenerationOutcome: Equatable {
 extension AppModel {
     var isOnlineSession: Bool { session?.accessToken.isEmpty == false }
 
-    /// Gemini covers for every imported recipe in a collection that doesn't
-    /// have one queued (`cover_jobs_enqueue('collection', id)` + kick).
-    func generateMissingRecipeCovers(collectionId: String) async throws -> CoverGenerationOutcome {
-        .recipeCoversQueued(try await supabaseClient.generateCovers(scope: .collection, targetId: collectionId))
+    /// Gemini covers for the imported recipes in a collection that have **no
+    /// cover yet**. The server's `cover_jobs_enqueue('collection', …)` scope
+    /// selects every recipe with content — including ones that already have a
+    /// photo, which the worker then deletes and replaces — so this enqueues
+    /// per-recipe jobs only for the cover-less, non-placeholder cards, with
+    /// bounded concurrency, and kicks the worker once at the end.
+    func generateMissingRecipeCovers(cards: [RecipeCard]) async throws -> CoverGenerationOutcome {
+        let missing = Self.recipesMissingCovers(cards)
+        guard !missing.isEmpty else { return .recipeCoversQueued(0) }
+        let client = supabaseClient
+        let maxConcurrent = 4
+        var queued = 0
+        var start = 0
+        while start < missing.count {
+            try Task.checkCancellation()
+            let batch = missing[start..<min(start + maxConcurrent, missing.count)]
+            queued += try await withThrowingTaskGroup(of: Int.self) { group in
+                for id in batch {
+                    group.addTask { try await client.enqueueCoverJobs(scope: .recipe, targetId: id) }
+                }
+                return try await group.reduce(0, +)
+            }
+            start += maxConcurrent
+        }
+        if queued > 0 { try await client.kickCoverWorker() }
+        return .recipeCoversQueued(queued)
+    }
+
+    /// Ids of cards that are real recipes (not placeholders) with no cover.
+    nonisolated static func recipesMissingCovers(_ cards: [RecipeCard]) -> [String] {
+        var seen = Set<String>()
+        return cards.compactMap { card in
+            guard card.hasContent,
+                  (card.coverImagePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(card.id).inserted
+            else { return nil }
+            return card.id
+        }
     }
 
     /// Gemini covers for the whole library (`cover_jobs_enqueue('library')`).
@@ -238,9 +272,24 @@ extension AppModel {
     /// (`collection_cover_enqueue`). Any pending local edits to the collection
     /// are pushed first so the worker sees the current title.
     func generateCollectionCover(collectionId: String) async throws -> CoverGenerationOutcome {
-        if (try? repository?.hasPendingCollectionWrite(id: collectionId)) == true {
-            try? await waitForCurrentSync()
+        guard let repo = repository else { throw CollectionCoverError.workspaceChanged }
+        let ownerId = currentOwnerId
+        if try repo.hasPendingCollectionWrite(id: collectionId) {
+            try await waitForCurrentSync()
+            try Task.checkCancellation()
             await syncNow()
+            try Task.checkCancellation()
+            // The account may have switched while we waited; never enqueue
+            // against a different workspace.
+            guard let current = repository, current === repo, currentOwnerId == ownerId else {
+                throw CollectionCoverError.workspaceChanged
+            }
+            // `syncNow()` reports push failures via model state, so check the
+            // outbox directly: if the edit is still queued the server would
+            // render an outdated title (or a collection it has never seen).
+            if try current.hasPendingCollectionWrite(id: collectionId) {
+                throw CollectionCoverError.pendingWrite
+            }
         }
         try await supabaseClient.enqueueCollectionCover(collectionId: collectionId)
         return .collectionCoverQueued
@@ -258,10 +307,27 @@ extension AppModel {
             let finishedSomething = lastDone.map { progress.done + progress.failed > $0 } ?? false
             lastDone = progress.done + progress.failed
             if finishedSomething || progress.inFlight == 0 {
-                try? await waitForCurrentSync()
+                do { try await waitForCurrentSync() } catch { return }
+                guard !Task.isCancelled, isOnlineSession else { return }
                 await syncNow()
+                guard !Task.isCancelled else { return }
             }
             if progress.inFlight == 0 { return }
+        }
+    }
+}
+
+/// Why a collection cover couldn't be queued (both retryable).
+enum CollectionCoverError: LocalizedError, Equatable {
+    case pendingWrite
+    case workspaceChanged
+
+    var errorDescription: String? {
+        switch self {
+        case .pendingWrite:
+            "This collection's latest changes haven't synced yet. Check your connection and try again once sync finishes."
+        case .workspaceChanged:
+            "Your account changed while preparing the cover. Please try again."
         }
     }
 }

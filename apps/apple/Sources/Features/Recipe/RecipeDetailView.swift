@@ -95,7 +95,7 @@ struct RecipeDetailView: View {
         .task(id: "\(recipeId)#\(model.currentOwnerId)#\(model.isOnlineAccount)") {
             await loadOnlineContext()
         }
-        .task(id: coverPollToken) {
+        .task(id: CoverPollKey(token: coverPollToken, ownerId: model.currentOwnerId, recipeId: recipeId)) {
             await pollForGeneratedCover()
         }
     }
@@ -780,13 +780,20 @@ struct RecipeDetailView: View {
             recipeEvents = []
             return
         }
-        parentEntry = base.parentRecipeId.flatMap { try? repo.fetchLineageEntry(recipeId: $0, ownerId: ownerId) }
-        adaptations = (try? repo.listChildAdaptations(parentRecipeId: base.id, ownerId: ownerId)) ?? []
+        // Visibility is scoped to the *active* household so cached rows from
+        // a previous household never surface as lineage or link targets.
+        let householdId = model.session?.householdId
+        parentEntry = base.parentRecipeId.flatMap {
+            try? repo.fetchLineageEntry(recipeId: $0, ownerId: ownerId, householdId: householdId)
+        }
+        adaptations = (try? repo.listChildAdaptations(
+            parentRecipeId: base.id, ownerId: ownerId, householdId: householdId
+        )) ?? []
         // Dynamic resolution on load: fills same-collection auto-links, drops dead
         // targets, flags placeholders. Display-only — never written here (the
         // editor's save path persists links; co-members' recipes are read-only).
         linkTargets = (try? repo.resolveRecipeIngredientLinks(
-            recipe: base, collectionId: collectionId, ownerId: ownerId
+            recipe: base, collectionId: collectionId, ownerId: ownerId, householdId: householdId
         ))?.targets ?? [:]
         recipeEvents = ((try? repo.listCookingEvents(ownerId: ownerId)) ?? []).filter { $0.recipeId == base.id }
     }
@@ -812,10 +819,14 @@ struct RecipeDetailView: View {
         coverStatus = nil
         let client = model.supabaseClient
         let id = recipeId
+        let ownerId = model.currentOwnerId
         Task {
             defer { isGeneratingCover = false }
             do {
                 let queued = try await client.generateRecipeCover(recipeId: id)
+                // The account or recipe may have changed while the enqueue
+                // was in flight; don't start polling on someone else's view.
+                guard model.currentOwnerId == ownerId, recipeId == id else { return }
                 coverStatus = queued > 0
                     ? "Generating cover… it will appear here once the worker finishes."
                     : "A cover is already being generated for this recipe."
@@ -828,13 +839,23 @@ struct RecipeDetailView: View {
 
     /// The worker stamps `cover_image_path` server-side; pull a few times
     /// (bounded, cancelled when the view goes away) until it lands.
+    /// Keyed by job token + account + recipe so an account switch or
+    /// navigation cancels the loop, and a finished loop (token cleared)
+    /// never restarts on the next appearance.
     private func pollForGeneratedCover() async {
-        guard coverPollToken != nil else { return }
+        guard let token = coverPollToken else { return }
+        let ownerId = model.currentOwnerId
+        let id = recipeId
         let before = baseRecipe?.coverImagePath
+        defer {
+            // Clear only our own token — a newer enqueue owns a newer one.
+            if coverPollToken == token { coverPollToken = nil }
+        }
         for _ in 0..<8 {
-            try? await Task.sleep(for: .seconds(15))
-            if Task.isCancelled { return }
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard !Task.isCancelled, model.currentOwnerId == ownerId, recipeId == id else { return }
             await model.syncNow()
+            guard !Task.isCancelled, model.currentOwnerId == ownerId, recipeId == id else { return }
             load()
             if baseRecipe?.coverImagePath != before {
                 coverStatus = nil
@@ -844,8 +865,11 @@ struct RecipeDetailView: View {
         coverStatus = nil
     }
 
-    /// Clear the cover (local-first save + push), then best-effort delete the
-    /// storage object unless another recipe/collection still points at it.
+    /// Clear the cover (local-first save + push). The storage object is
+    /// deliberately NOT deleted here: the push may still fail (leaving the
+    /// server pointing at a deleted object), and this device can't see every
+    /// fork/copy that might reference the same path. Orphan cleanup belongs
+    /// server-side after the recipe update commits.
     private func removeCover() {
         guard canEdit, let repo = model.repository else { return }
         do {
@@ -860,10 +884,6 @@ struct RecipeDetailView: View {
             try repo.saveRecipe(fields.recipe, collectionId: current.collectionId)
             model.syncCookingChanges()
             load()
-            if model.isOnlineAccount, !(try repo.isCoverPathReferenced(path, excludingRecipeId: recipeId)) {
-                let client = model.supabaseClient
-                Task { try? await client.removeRecipeCoverObject(path: path) }
-            }
         } catch {
             actionError = error.localizedDescription
         }
@@ -1311,4 +1331,11 @@ struct RecipeScanSheet: View {
         .padding()
         .background(.bar)
     }
+}
+
+/// `.task(id:)` identity for recipe-cover polling: job token + account + recipe.
+private struct CoverPollKey: Hashable {
+    let token: UUID?
+    let ownerId: String
+    let recipeId: String
 }

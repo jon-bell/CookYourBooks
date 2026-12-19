@@ -45,7 +45,7 @@ struct RecipeParityTests {
             RecipeRecord(id: "x1", collectionId: "xc", title: "Stranger chili", parentRecipeId: "p", hasContent: true, updatedAt: 1000),
         ])
 
-        let kids = try repo.listChildAdaptations(parentRecipeId: "p", ownerId: me)
+        let kids = try repo.listChildAdaptations(parentRecipeId: "p", ownerId: me, householdId: "hh")
         #expect(kids.map(\.id) == ["a1", "h1", "a2"])
         #expect(kids.first?.collectionId == "c2")
         #expect(try repo.listChildAdaptations(parentRecipeId: "other", ownerId: me).isEmpty)
@@ -155,7 +155,7 @@ struct RecipeParityTests {
             ing("m", "garlic aioli", linked: "custom", source: .manual),
             ing("d", "garlic aioli", source: .dismissed),
         ])
-        let out = try repo.applyIngredientLinks(to: host, collectionId: "c1")
+        let out = try repo.applyIngredientLinks(to: host, collectionId: "c1", ownerId: me)
         let byId = Dictionary(uniqueKeysWithValues: out.ingredients.map { ($0.id, $0) })
         #expect(byId["n"]?.linkedRecipeId == "aioli")
         #expect(byId["n"]?.linkSource == .auto)
@@ -168,10 +168,10 @@ struct RecipeParityTests {
 
         // Nothing auto-managed → identity.
         let manualOnly = Recipe(id: "h2", title: "X", ingredients: [ing("m", "garlic aioli", source: .manual)])
-        #expect(try repo.applyIngredientLinks(to: manualOnly, collectionId: "c1") == manualOnly)
+        #expect(try repo.applyIngredientLinks(to: manualOnly, collectionId: "c1", ownerId: me) == manualOnly)
         // Self-title never links to itself.
         let selfRef = Recipe(id: "aioli", title: "Garlic Aioli", ingredients: [ing("s", "garlic aioli")])
-        #expect(try repo.applyIngredientLinks(to: selfRef, collectionId: "c1").ingredients[0].linkedRecipeId == nil)
+        #expect(try repo.applyIngredientLinks(to: selfRef, collectionId: "c1", ownerId: me).ingredients[0].linkedRecipeId == nil)
     }
 
     @Test("isCoverPathReferenced detects copies sharing a cover object")
@@ -183,5 +183,72 @@ struct RecipeParityTests {
         #expect(try repo.isCoverPathReferenced("u1/recipes/a.jpg", excludingRecipeId: "a"))
         try repo.deleteRecipe(id: "b")
         #expect(try repo.isCoverPathReferenced("u1/recipes/a.jpg", excludingRecipeId: "a") == false)
+    }
+
+    // MARK: Household visibility (regression: Codex review #4)
+
+    /// A cached collection shared by a household the viewer is no longer in
+    /// ("old"), one shared by the viewer's active household ("hh"), plus a
+    /// stranger's collection.
+    private func makeHouseholdRepo() throws -> LibraryRepository {
+        let repo = try makeRepo()
+        try repo.saveRecipe(Recipe(id: "p", title: "Chili"), collectionId: "c1")
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "hc", ownerId: "partner", title: "Partner", sourceType: "PERSONAL", sharedWithHouseholdId: "hh", updatedAt: 1000),
+            CollectionRecord(id: "oc", ownerId: "ex", title: "Old household", sourceType: "PERSONAL", sharedWithHouseholdId: "old", updatedAt: 1000),
+            CollectionRecord(id: "xc", ownerId: "stranger", title: "Stranger", sourceType: "PERSONAL", updatedAt: 1000),
+        ])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "h1", collectionId: "hc", title: "Partner Sauce", parentRecipeId: "p", hasContent: true, updatedAt: 1000),
+            RecipeRecord(id: "o1", collectionId: "oc", title: "Old Sauce", parentRecipeId: "p", hasContent: true, updatedAt: 1000),
+            RecipeRecord(id: "o2", collectionId: "oc", title: "Old Gravy", hasContent: true, updatedAt: 1000),
+            RecipeRecord(id: "x1", collectionId: "xc", title: "Stranger Gravy", hasContent: true, updatedAt: 1000),
+        ])
+        return repo
+    }
+
+    @Test("lineage never admits stale rows from a previous household")
+    func lineageHouseholdScoped() throws {
+        let repo = try makeHouseholdRepo()
+        // No active household: only own content.
+        #expect(try repo.listChildAdaptations(parentRecipeId: "p", ownerId: me).isEmpty)
+        #expect(try repo.fetchLineageEntry(recipeId: "h1", ownerId: me) == nil)
+        #expect(try repo.fetchLineageEntry(recipeId: "o1", ownerId: me) == nil)
+        // Active household "hh": its content, never "old"'s.
+        #expect(try repo.listChildAdaptations(parentRecipeId: "p", ownerId: me, householdId: "hh").map(\.id) == ["h1"])
+        #expect(try repo.fetchLineageEntry(recipeId: "h1", ownerId: me, householdId: "hh")?.title == "Partner Sauce")
+        #expect(try repo.fetchLineageEntry(recipeId: "o1", ownerId: me, householdId: "hh") == nil)
+        #expect(try repo.fetchLineageEntry(recipeId: "x1", ownerId: me, householdId: "hh") == nil)
+    }
+
+    @Test("ingredient links never resolve against inaccessible cached collections")
+    func linksHouseholdScoped() throws {
+        let repo = try makeHouseholdRepo()
+        let host = Recipe(id: "host", title: "Host", ingredients: [
+            ing("a", "anything", linked: "o2", source: .manual),
+            ing("b", "anything", linked: "h1", source: .manual),
+        ])
+        let noHousehold = try repo.resolveRecipeIngredientLinks(recipe: host, collectionId: "c1", ownerId: me)
+        #expect(noHousehold.targets.isEmpty)
+        #expect(noHousehold.deadLinkIngredientIds == ["a", "b"])
+        let active = try repo.resolveRecipeIngredientLinks(recipe: host, collectionId: "c1", ownerId: me, householdId: "hh")
+        #expect(active.target(for: "a") == nil)
+        #expect(active.target(for: "b")?.recipeId == "h1")
+
+        // Title-index auto-linking inside a stale household collection exposes nothing.
+        let inOld = Recipe(id: "host2", title: "Host", ingredients: [ing("g", "old gravy")])
+        let stale = try repo.resolveRecipeIngredientLinks(recipe: inOld, collectionId: "oc", ownerId: me, householdId: "hh")
+        #expect(stale.targets.isEmpty)
+        #expect(stale.autoLinkedIngredientIds.isEmpty)
+        // …and the same for a stranger's collection and for save-time linking.
+        let inStranger = Recipe(id: "host3", title: "Host", ingredients: [ing("g", "stranger gravy")])
+        #expect(try repo.resolveRecipeIngredientLinks(recipe: inStranger, collectionId: "xc", ownerId: me).targets.isEmpty)
+        #expect(try repo.applyIngredientLinks(to: inOld, collectionId: "oc", ownerId: me, householdId: "hh") == inOld)
+        #expect(try repo.applyIngredientLinks(to: inStranger, collectionId: "xc", ownerId: me) == inStranger)
+        // Active household collection still auto-links.
+        let inShared = Recipe(id: "host4", title: "Host", ingredients: [ing("s", "partner sauce")])
+        #expect(try repo.resolveRecipeIngredientLinks(recipe: inShared, collectionId: "hc", ownerId: me, householdId: "hh")
+            .target(for: "s")?.recipeId == "h1")
+        #expect(try repo.resolveRecipeIngredientLinks(recipe: inShared, collectionId: "hc", ownerId: me).targets.isEmpty)
     }
 }

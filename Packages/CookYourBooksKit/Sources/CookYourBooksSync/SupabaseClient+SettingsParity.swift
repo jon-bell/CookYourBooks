@@ -193,6 +193,19 @@ public struct FallbackModelPrefs: Sendable, Hashable, Codable {
         return prefs
     }
 
+    /// The stored preference, or nil when nothing has ever been stored (so the
+    /// caller may apply defaults). Unlike `load`, an explicit "None" choice is
+    /// returned as non-nil with `provider == ""` — callers must honour it and
+    /// never substitute the default fallback. Unreadable blobs decode as
+    /// explicit "none", matching `load`.
+    public static func loadStored(from defaults: UserDefaults = .standard) -> FallbackModelPrefs? {
+        guard defaults.object(forKey: storageKey) != nil else { return nil }
+        return load(from: defaults)
+    }
+
+    /// The user explicitly chose "None" — no fallback model must be used.
+    public var isExplicitlyDisabled: Bool { provider.isEmpty }
+
     /// Stored as the same JSON string the web writes to localStorage.
     public func save(to defaults: UserDefaults = .standard) {
         let encoder = JSONEncoder()

@@ -336,6 +336,18 @@ struct NewCollectionSheet: View {
 
     // ISBN lookup / scan (web `BookMetadataFields`)
     @State private var isbnScanItem: PhotosPickerItem?
+    /// The in-flight barcode scan. Cancelled on manual ISBN edits, catalog
+    /// picks, source-type changes and dismissal; its result only lands while
+    /// `isbnInputRevision` still matches the value captured at scan start.
+    @State private var isbnScanTask: Task<Void, Never>?
+    @State private var isbnInputRevision = 0
+    /// ISBN value most recently written by code (scan / catalog pick), so the
+    /// `onChange(of: isbn)` handler can tell it apart from a manual edit.
+    @State private var programmaticIsbn: String?
+    /// ISBN lookup has its own task (separate from catalog search) keyed by
+    /// normalized ISBN + source type; a new key cancels the previous lookup.
+    @State private var isbnLookupTask: Task<Void, Never>?
+    @State private var isbnLookupKey: IsbnLookupKey?
     @State private var isScanningIsbn = false
     @State private var isbnMessage: String?
     /// Last ISBN a lookup ran for, so the debounced auto-lookup fires once per ISBN.
@@ -388,9 +400,9 @@ struct NewCollectionSheet: View {
                             if normalizedIsbn != nil {
                                 Button("Look Up") { lookUpIsbn() }
                                     .buttonStyle(.borderless)
-                                    .disabled(isSearchingCatalog)
+                                    .disabled(isbnLookupKey != nil && isbnLookupKey == currentIsbnLookupKey)
                             }
-                            if isScanningIsbn {
+                            if isScanningIsbn || isbnLookupKey != nil {
                                 ProgressView().controlSize(.small)
                             } else {
                                 PhotosPicker(selection: $isbnScanItem, matching: .images) {
@@ -473,11 +485,27 @@ struct NewCollectionSheet: View {
             }
         }
         .interactiveDismissDisabled(isSaving)
-        .onDisappear { catalogTask?.cancel() }
+        .onDisappear {
+            catalogTask?.cancel()
+            cancelIsbnLookup()
+            cancelIsbnScan()
+        }
         .onChange(of: catalogQuery) { _, _ in clearCatalogResults() }
-        .onChange(of: sourceType) { _, _ in clearCatalogResults() }
+        .onChange(of: sourceType) { _, _ in
+            clearCatalogResults()
+            cancelIsbnLookup()
+            cancelIsbnScan()
+        }
         .onChange(of: isbn) { _, newValue in
             let normalized = SupabaseClient.normalizeIsbn(newValue)
+            if let programmaticIsbn, programmaticIsbn == newValue {
+                self.programmaticIsbn = nil
+            } else {
+                // A manual edit supersedes any scan still in flight.
+                programmaticIsbn = nil
+                cancelIsbnScan()
+            }
+            if let key = isbnLookupKey, key.isbn != normalized { cancelIsbnLookup() }
             if let book = selectedCatalogBook, normalized != book.isbn {
                 selectedCatalogBook = nil
                 catalogCoverPath = nil
@@ -492,11 +520,11 @@ struct NewCollectionSheet: View {
             }
         }
         // Debounced auto-lookup once a valid ISBN is typed (web `useBookMetadataLookup`).
-        .task(id: normalizedIsbn) {
+        .task(id: currentIsbnLookupKey) {
             guard sourceType == .publishedBook, let isbnValue = normalizedIsbn,
                   isbnValue != lookedUpIsbn, selectedCatalogBook?.isbn != isbnValue else { return }
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, normalizedIsbn == isbnValue, !isSearchingCatalog else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            guard !Task.isCancelled, normalizedIsbn == isbnValue, sourceType == .publishedBook else { return }
             lookUpIsbn()
         }
         .onChange(of: isbnScanItem) { _, item in
@@ -588,15 +616,36 @@ struct NewCollectionSheet: View {
     /// Catalog first, then Open Library (web `lookupBookMetadata`). Fills only
     /// empty fields so it never clobbers what the user typed, selects a catalog
     /// match for TOC seeding, and auto-stages an Open Library cover.
+    private var currentIsbnLookupKey: IsbnLookupKey {
+        IsbnLookupKey(isbn: normalizedIsbn, sourceType: sourceType)
+    }
+
+    private func cancelIsbnLookup() {
+        isbnLookupTask?.cancel()
+        isbnLookupTask = nil
+        isbnLookupKey = nil
+    }
+
+    /// True while `key` is still the lookup the form wants.
+    private func isbnLookupIsCurrent(_ key: IsbnLookupKey) -> Bool {
+        !Task.isCancelled && isbnLookupKey == key && currentIsbnLookupKey == key
+    }
+
     private func lookUpIsbn() {
         let raw = isbn
-        guard !isSearchingCatalog, let normalized = SupabaseClient.normalizeIsbn(raw) else { return }
-        lookedUpIsbn = normalized
+        guard sourceType == .publishedBook, let normalized = SupabaseClient.normalizeIsbn(raw) else { return }
+        let key = IsbnLookupKey(isbn: normalized, sourceType: sourceType)
+        cancelIsbnLookup()
         clearCatalogResults()
         isbnMessage = nil
-        isSearchingCatalog = true
-        catalogTask = Task {
-            defer { if !Task.isCancelled { isSearchingCatalog = false } }
+        isbnLookupKey = key
+        isbnLookupTask = Task {
+            defer {
+                if isbnLookupKey == key {
+                    isbnLookupKey = nil
+                    isbnLookupTask = nil
+                }
+            }
             var book: GlobalCookbookSummary?
             var catalogError: String?
             if canUseServer {
@@ -606,8 +655,9 @@ struct NewCollectionSheet: View {
                     catalogError = error.localizedDescription
                 }
             }
-            guard !Task.isCancelled, isbn == raw else { return }
+            guard isbnLookupIsCurrent(key) else { return }
             if let book {
+                lookedUpIsbn = normalized
                 catalogResults = [book]
                 apply(book, fillOnlyEmpty: true)
                 isbnMessage = "Found “\(book.title)” in the cookbook catalog."
@@ -615,7 +665,9 @@ struct NewCollectionSheet: View {
                 return
             }
             let metadata = await OpenLibrary.lookup(isbn: normalized)
-            guard !Task.isCancelled, isbn == raw else { return }
+            guard isbnLookupIsCurrent(key) else { return }
+            // Record completion only once a result applies to the current ISBN.
+            lookedUpIsbn = normalized
             if let metadata {
                 if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let t = metadata.title { title = t }
                 if author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let a = metadata.author { author = a }
@@ -650,40 +702,64 @@ struct NewCollectionSheet: View {
     /// Reads the ISBN off a cover / barcode photo via the `isbn-scan` Edge
     /// Function, then runs the normal lookup (web `scanIsbnFromImage`).
     private func scanIsbn(from item: PhotosPickerItem) {
-        guard canUseServer, !isScanningIsbn else { return }
+        guard canUseServer, !isScanningIsbn, sourceType == .publishedBook else { return }
+        isbnInputRevision += 1
+        let revision = isbnInputRevision
         isScanningIsbn = true
         isbnMessage = nil
-        Task {
+        isbnScanTask = Task {
             defer {
-                isScanningIsbn = false
-                isbnScanItem = nil
+                if isbnInputRevision == revision {
+                    isScanningIsbn = false
+                    isbnScanItem = nil
+                    isbnScanTask = nil
+                }
+            }
+            func isCurrent() -> Bool {
+                !Task.isCancelled && isbnInputRevision == revision && sourceType == .publishedBook
             }
             do {
                 guard let raw = try await item.loadTransferable(type: Data.self),
                       let prepared = await Task.detached(priority: .userInitiated, operation: { PreparedCover.prepare(from: raw) }).value
                 else {
-                    isbnMessage = "Couldn't read that photo."
+                    if isCurrent() { isbnMessage = "Couldn't read that photo." }
                     return
                 }
+                guard isCurrent() else { return }
                 let result = try await model.supabaseClient.scanIsbn(imageBase64: prepared.full.base64EncodedString())
+                // The user may have typed an ISBN or picked a cookbook meanwhile.
+                guard isCurrent() else { return }
                 guard let found = result.isbn else {
                     isbnMessage = "No ISBN found in that photo. Try the barcode on the back."
                     return
                 }
+                programmaticIsbn = found
                 isbn = found
                 lookedUpIsbn = nil
                 lookUpIsbn()
             } catch let error as ImportFunctionError where error.code == "NO_GEMINI_KEY" {
-                isbnMessage = "Scanning needs a Gemini API key — add one in Settings → AI / OCR."
+                if isCurrent() { isbnMessage = "Scanning needs a Gemini API key — add one in Settings → AI / OCR." }
             } catch {
-                isbnMessage = error.localizedDescription
+                if isCurrent() { isbnMessage = error.localizedDescription }
             }
         }
+    }
+
+    /// Cancels any in-flight scan and invalidates its result.
+    private func cancelIsbnScan() {
+        guard isbnScanTask != nil || isScanningIsbn else { return }
+        isbnInputRevision += 1
+        isbnScanTask?.cancel()
+        isbnScanTask = nil
+        isScanningIsbn = false
+        isbnScanItem = nil
     }
 
     /// Explicit catalog picks overwrite the form; ISBN lookups (`fillOnlyEmpty`)
     /// only fill blanks, like the web `applyMatch`.
     private func apply(_ book: GlobalCookbookSummary, fillOnlyEmpty: Bool = false) {
+        // An explicit catalog pick supersedes a scan still in flight.
+        if !fillOnlyEmpty { cancelIsbnScan() }
         if selectedCatalogBook?.id != book.id {
             tocEntries = []
             tocError = nil
@@ -697,8 +773,12 @@ struct NewCollectionSheet: View {
         fill(&author, book.author)
         if let bookIsbn = book.isbn {
             lookedUpIsbn = bookIsbn
-            fill(&isbn, bookIsbn)
-        } else if !fillOnlyEmpty {
+            if !fillOnlyEmpty || isbn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isbn != bookIsbn {
+                programmaticIsbn = bookIsbn
+                isbn = bookIsbn
+            }
+        } else if !fillOnlyEmpty, !isbn.isEmpty {
+            programmaticIsbn = ""
             isbn = ""
         }
         fill(&publisher, book.publisher)
@@ -1162,4 +1242,10 @@ extension View {
             }
         }
     }
+}
+
+/// Identity of an ISBN metadata lookup: normalized ISBN + source type.
+private struct IsbnLookupKey: Hashable {
+    let isbn: String?
+    let sourceType: SourceType
 }

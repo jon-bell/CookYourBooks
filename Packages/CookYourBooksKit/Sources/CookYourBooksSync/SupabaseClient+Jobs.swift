@@ -447,11 +447,29 @@ extension SupabaseClient {
         try await storageRemove(bucket: "covers", paths: [path, Self.thumbPath(for: path)])
     }
 
+    /// Cancel/retry RPCs return `boolean`: `false` means the job is missing or
+    /// no longer eligible (already finished, claimed, or retried elsewhere), so
+    /// it surfaces as `JobsActionError.staleJob` instead of a silent success.
     private func jobRPC(_ name: String, _ body: [String: String]) async throws {
+        let data: Data
         do {
-            _ = try await rpc(name, jsonBody: try JSONSerialization.data(withJSONObject: body))
+            data = try await rpc(name, jsonBody: try JSONSerialization.data(withJSONObject: body))
         } catch {
             throw JobsActionError(message: Self.jobsErrorMessage(error))
+        }
+        if Self.decodeJobRPCResult(data) == false {
+            throw JobsActionError.staleJob
+        }
+    }
+
+    /// The Boolean RPC result, or nil when the body isn't a JSON boolean.
+    static func decodeJobRPCResult(_ data: Data) -> Bool? {
+        // Compare the literal JSON token: on Linux, `NSNumber` can't
+        // distinguish a JSON boolean from 0/1.
+        switch String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "true": return true
+        case "false": return false
+        default: return nil
         }
     }
 
@@ -469,9 +487,27 @@ extension SupabaseClient {
 }
 
 public struct JobsActionError: Error, Sendable, LocalizedError, Hashable {
+    public enum Kind: String, Sendable, Hashable {
+        /// The server rejected the call (HTTP / PostgREST error).
+        case failed
+        /// The RPC returned `false`: the job is gone or no longer eligible.
+        case staleJob
+    }
+
+    public let kind: Kind
     public let message: String
-    public init(message: String) { self.message = message }
+    public init(message: String, kind: Kind = .failed) {
+        self.message = message
+        self.kind = kind
+    }
     public var errorDescription: String? { message }
+    public var isStaleJob: Bool { kind == .staleJob }
+
+    /// Typed stale-job error for a cancel/retry that changed nothing.
+    public static let staleJob = JobsActionError(
+        message: "This job has already finished or changed. Refresh to see its current status.",
+        kind: .staleJob
+    )
 }
 
 public struct CoverWorkerNotConfiguredError: Error, Sendable, LocalizedError, Hashable {

@@ -93,22 +93,25 @@ extension SupabaseClient {
     }
 
     /// Cover-job status counts the caller can see (web `getCoverJobProgress`).
+    /// One exact `HEAD` count per status — a single unpaginated SELECT is capped
+    /// by PostgREST `max_rows` (1,000) and would undercount large libraries.
     public func fetchCoverJobProgress() async throws -> CoverJobProgress {
-        let data = try await restSelect(table: "recipe_cover_jobs", queryItems: [
-            URLQueryItem(name: "select", value: "status"),
-        ])
-        let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+        async let pending = coverJobCount(status: "PENDING")
+        async let claimed = coverJobCount(status: "CLAIMED")
+        async let done = coverJobCount(status: "DONE")
+        async let failed = coverJobCount(status: "FAILED")
         var progress = CoverJobProgress()
-        for row in rows {
-            switch row["status"] as? String {
-            case "PENDING": progress.pending += 1
-            case "CLAIMED": progress.claimed += 1
-            case "DONE": progress.done += 1
-            case "FAILED": progress.failed += 1
-            default: break
-            }
-        }
+        progress.pending = try await pending
+        progress.claimed = try await claimed
+        progress.done = try await done
+        progress.failed = try await failed
         return progress
+    }
+
+    private func coverJobCount(status: String) async throws -> Int {
+        try await restCount(table: "recipe_cover_jobs", queryItems: [
+            URLQueryItem(name: "status", value: "eq.\(status)"),
+        ])
     }
 
     /// Integer RPC result; anything else counts as 0 (web: `typeof data === 'number' ? data : 0`).

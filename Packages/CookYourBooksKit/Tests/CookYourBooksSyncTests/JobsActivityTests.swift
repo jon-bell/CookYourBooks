@@ -128,6 +128,35 @@ struct JobsActivityTests {
         #expect(reqs.map { body($0)["p_job_id"] as? String } == ["a", "b", "c", "d", "e", "f"])
     }
 
+    @Test("cancel / retry returning false throw a typed stale-job error")
+    func staleJobRPC() async throws {
+        let transport = JobsMockTransport { _ in json(false) }
+        let c = client(transport)
+        for kind in [BatchJobKind.rewrite, .remix, .cover] {
+            await #expect(throws: JobsActionError.staleJob) {
+                try await c.cancelJob(kind: kind, id: "a")
+            }
+            await #expect(throws: JobsActionError.staleJob) {
+                try await c.retryJob(kind: kind, id: "a")
+            }
+        }
+        do {
+            try await c.retryJob(kind: .cover, id: "a")
+            Issue.record("expected stale-job error")
+        } catch let error as JobsActionError {
+            #expect(error.isStaleJob)
+            #expect(error.kind == .staleJob)
+        }
+        // A plain HTTP failure is not classified as stale.
+        let failing = JobsMockTransport { _ in json(["message": "boom"], status: 500) }
+        do {
+            try await client(failing).cancelJob(kind: .cover, id: "a")
+            Issue.record("expected error")
+        } catch let error as JobsActionError {
+            #expect(error.isStaleJob == false)
+        }
+    }
+
     @Test("RPC failures surface the PostgREST message")
     func rpcErrorMessage() async {
         let transport = JobsMockTransport { _ in json(["message": "Not owner of job", "code": "42501"], status: 403) }

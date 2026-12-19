@@ -710,6 +710,10 @@ private struct CoverPrefsSection: View {
     @State private var queuing = false
     @State private var error: String?
     @State private var notice: String?
+    @State private var confirmingLibraryCovers = false
+    /// Non-nil while covers are in flight; drives the view-owned polling
+    /// `.task(id:)` so dismissal cancels it and completion clears it.
+    @State private var coverFollowToken: UUID?
 
     private var draft: UserCoverPrefs {
         UserCoverPrefs(model: modelName.trimmingCharacters(in: .whitespacesAndNewlines), prompt: prompt)
@@ -746,8 +750,8 @@ private struct CoverPrefsSection: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!loaded || busy || !isDirty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            Button {
-                Task { await generateLibraryCovers() }
+            Button(role: .destructive) {
+                confirmingLibraryCovers = true
             } label: {
                 if queuing {
                     ProgressView()
@@ -756,6 +760,18 @@ private struct CoverPrefsSection: View {
                 }
             }
             .disabled(queuing)
+            .confirmationDialog(
+                "Generate covers for every recipe?",
+                isPresented: $confirmingLibraryCovers,
+                titleVisibility: .visible
+            ) {
+                Button("Generate and Replace Covers", role: .destructive) {
+                    Task { await generateLibraryCovers() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This queues an AI cover for every recipe in your library, including recipes that already have a cover. Existing recipe covers and photos can be permanently replaced. This uses your Gemini key for each recipe.")
+            }
         } header: {
             Text("Recipe covers")
         } footer: {
@@ -763,6 +779,13 @@ private struct CoverPrefsSection: View {
         }
         .disabled(!loaded)
         .task { await load() }
+        .task(id: CoverFollowKey(token: coverFollowToken, ownerId: model.currentOwnerId)) {
+            guard let token = coverFollowToken else { return }
+            await model.followCoverJobs()
+            // Clear only our own token (completion, timeout, or cancellation);
+            // a cancelled loop from an account switch must not restart later.
+            if coverFollowToken == token { coverFollowToken = nil }
+        }
     }
 
     private func load() async {
@@ -806,12 +829,13 @@ private struct CoverPrefsSection: View {
         error = nil
         notice = nil
         defer { queuing = false }
+        let ownerId = model.currentOwnerId
         do {
             let outcome = try await model.generateLibraryRecipeCovers()
+            guard model.currentOwnerId == ownerId else { return }
             notice = outcome.message
             if case .recipeCoversQueued(let n) = outcome, n > 0 {
-                let followModel = model
-                Task { await followModel.followCoverJobs() }
+                coverFollowToken = UUID()
             }
         } catch {
             self.error = supabaseUserMessage(error)
@@ -819,3 +843,8 @@ private struct CoverPrefsSection: View {
     }
 }
 
+/// `.task(id:)` identity for cover-job polling: job token + account.
+private struct CoverFollowKey: Hashable {
+    let token: UUID?
+    let ownerId: String
+}
