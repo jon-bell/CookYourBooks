@@ -201,10 +201,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure XcodeGen is installed
+      - name: Verify demo credentials
+        run: |
+          : "${CYB_SCREENSHOT_EMAIL:?Missing CYB_SCREENSHOT_EMAIL repo secret}" "${CYB_SCREENSHOT_PASSWORD:?Missing CYB_SCREENSHOT_PASSWORD repo secret}"
+
+      - name: Ensure XcodeGen and Deno are installed
         run: |
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v deno >/dev/null 2>&1 || brew install deno
           xcodegen --version
+          deno --version
 
       - name: Activate Node 20 + pnpm
         run: |
