@@ -797,12 +797,16 @@ public actor SyncEngine {
                 let body = try JSONSerialization.data(withJSONObject: ["starred": starred])
                 try await client.restUpdate(table: "recipes", filterQuery: [URLQueryItem(name: "id", value: "eq.\(rec.id)")], jsonBody: body)
             } else if !rec.isBodyLoaded {
-                // A library move can be queued before the body download. Replay
-                // the move without sending empty ingredients and instructions.
+                // A library move or title rename can be queued before the body
+                // download. Replay the card-level fields without sending empty
+                // ingredients and instructions.
                 try await saveRecipesGraph(graphRecords)
                 graphRecords.removeAll()
                 let body = try JSONSerialization.data(withJSONObject: [
-                    "collection_id": rec.collectionId, "sort_order": rec.sortOrder, "starred": rec.starred,
+                    "collection_id": rec.collectionId,
+                    "sort_order": rec.sortOrder,
+                    "starred": rec.starred,
+                    "title": rec.title,
                 ])
                 try await client.restUpdate(table: "recipes", filterQuery: [URLQueryItem(name: "id", value: "eq.\(rec.id)")], jsonBody: body)
                 continue

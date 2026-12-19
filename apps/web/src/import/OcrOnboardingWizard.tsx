@@ -5,7 +5,7 @@ import { getEffectiveOcrConfig, setOcrKey, validateOcrKey } from './api.js';
 
 /**
  * Gemini-first onboarding wizard for non-technical users. Walks through, in
- * plain language: what importing needs → how to get a free Google key (exact
+ * plain language: what importing needs → how to get a Gemini API key (exact
  * clicks) → paste + live-validate + save → done. All the technical surface
  * (OpenAI-compatible, base URL, model/prompt) stays behind the "Advanced setup"
  * link to /settings/llm. Replaces the old "go read Settings" hand-off.
@@ -116,13 +116,22 @@ export function OcrOnboardingWizard() {
           <h1 className="text-2xl font-semibold">Set up recipe importing</h1>
           <p className="text-stone-600 dark:text-stone-300">
             CookYourBooks reads recipes from your photos and PDFs using Google's AI. To turn it on,
-            you'll connect it with a <span className="font-medium">free</span> key from Google.
+            you'll connect a <span className="font-medium">Gemini API key</span> from Google AI
+            Studio.
           </p>
           <ul className="space-y-1 text-sm text-stone-600 dark:text-stone-300">
-            <li>• It's free for personal use.</li>
+            <li>
+              • Usage is billed directly by your AI provider (some accounts include a free tier or
+              require prepaid credits).
+            </li>
             <li>• It takes about 2 minutes.</li>
             <li>• You only do this once.</li>
           </ul>
+          <p className="text-xs text-stone-500 dark:text-stone-400">
+            When you use AI import, rewrite/remix, or cover generation, uploaded page photos, PDFs,
+            or recipe text are sent to the third-party AI provider you configure (Google Gemini or
+            your chosen OpenAI-compatible endpoint).
+          </p>
           <button
             type="button"
             onClick={() => setStep('get-key')}
@@ -136,7 +145,7 @@ export function OcrOnboardingWizard() {
 
       {step === 'get-key' && (
         <section className="space-y-4">
-          <h1 className="text-2xl font-semibold">Get your free key from Google</h1>
+          <h1 className="text-2xl font-semibold">Get a Gemini API key from Google AI Studio</h1>
           <p className="text-stone-600 dark:text-stone-300">
             Open Google AI Studio in a new tab and follow these steps:
           </p>

@@ -8,16 +8,17 @@
       "curled-omelet-frittata-in-riccioli",
       "zabaione"
     ],
-    "shot": "04-import-pages"
+    "shot": "04-import-pages",
+    "settleMs": 5000
   },
   { "do": "import-start" },
-  { "do": "import-wait", "shot": "05-import-done" },
-  { "shot": "01-recipes", "path": "/" },
-  { "shot": "02-recipe", "path": "{recipe}" },
-  { "shot": "03-cook-mode", "path": "{recipe}/cook" },
-  { "shot": "06-library", "path": "/library" },
-  { "shot": "07-search", "path": "/search?q=chicken", "settleMs": 2500 },
-  { "shot": "08-shopping", "path": "/shopping" },
+  { "do": "import-wait", "shot": "05-import-done", "settleMs": 4000 },
+  { "shot": "01-recipes", "path": "/", "settleMs": 6000 },
+  { "shot": "02-recipe", "path": "{recipe}", "settleMs": 4500 },
+  { "shot": "03-cook-mode", "path": "{recipe}/cook", "settleMs": 3500 },
+  { "shot": "06-library", "path": "/library", "settleMs": 5000 },
+  { "shot": "07-search", "path": "/search?q=chicken", "settleMs": 4000 },
+  { "shot": "08-shopping", "path": "/shopping", "settleMs": 4000 },
   {
     "do": "cover-generate",
     "book": "italian-cook-book",

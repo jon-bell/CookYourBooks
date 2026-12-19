@@ -29,6 +29,7 @@ struct CookingTrackerView: View {
     @State private var editing: EditTarget?
     @State private var session: SessionTarget?
     @State private var cookingTarget: CookingTarget?
+    @State private var openRecipeId: String?
     @State private var showPast = false
     @State private var flash: String?
     @State private var errorMessage: String?
@@ -131,6 +132,9 @@ struct CookingTrackerView: View {
         }
         .navigationTitle("Cooking Tracker")
         .toolbar { toolbarContent }
+        .navigationDestination(item: $openRecipeId) { id in
+            RecipeDetailView(recipeId: id)
+        }
         .sheet(item: $newSheet, onDismiss: load) { target in
             LogOrPlanCookSheet(mode: target.mode, recipeId: target.recipeId, date: target.date ?? Date())
         }
@@ -271,20 +275,10 @@ struct CookingTrackerView: View {
                 Text("Nothing cooked or planned for this day.").foregroundStyle(.secondary)
             }
             ForEach(dayEvents) { event in
-                HStack(spacing: 8) {
-                    Text(event.status == .cooked ? "Made" : "Planned")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            event.status == .cooked ? Color.secondary.opacity(0.15) : Color.orange.opacity(0.18),
-                            in: Capsule()
-                        )
-                    if event.status == .cooked {
-                        cookedRow(event)
-                    } else {
-                        plannedRow(event)
-                    }
+                if event.status == .cooked {
+                    cookedRow(event, showStatusBadge: true)
+                } else {
+                    plannedRow(event, showStatusBadge: true)
                 }
             }
             .onDelete { offsets in delete(offsets.map { dayEvents[$0] }) }
@@ -366,12 +360,30 @@ struct CookingTrackerView: View {
         event.ownerId == model.currentOwnerId && event.sharedWithHouseholdId == nil
     }
 
-    private func plannedRow(_ event: CookingEvent) -> some View {
-        HStack {
+    private func statusBadge(isCooked: Bool) -> some View {
+        Text(isCooked ? "Made" : "Planned")
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                isCooked ? Color.secondary.opacity(0.15) : Color.orange.opacity(0.18),
+                in: Capsule()
+            )
+    }
+
+    private func plannedRow(_ event: CookingEvent, showStatusBadge: Bool = false) -> some View {
+        HStack(spacing: 8) {
             Button {
-                editing = EditTarget(event: event, mode: .plan)
+                if let rid = event.recipeId {
+                    openRecipeId = rid
+                } else {
+                    editing = EditTarget(event: event, mode: .plan)
+                }
             } label: {
-                HStack {
+                HStack(spacing: 8) {
+                    if showStatusBadge {
+                        statusBadge(isCooked: false)
+                    }
                     if let slot = event.mealSlot {
                         Image(systemName: slot.symbol).foregroundStyle(.orange).frame(width: 22)
                     }
@@ -404,71 +416,115 @@ struct CookingTrackerView: View {
                     .font(.caption)
             }
         }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if isOwned(event) {
+                Button {
+                    editing = EditTarget(event: event, mode: .plan)
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .tint(.orange)
+            }
+        }
         .deleteDisabled(!isOwned(event))
         .contextMenu {
             if let rid = event.recipeId {
-                Button("Cook Now") { openCookMode(rid, plan: isOwned(event) ? event : nil) }
-                Button("Add to Shopping List") { model.selectedShoppingRecipeIds.insert(rid) }
+                Button("View Recipe", systemImage: "book") { openRecipeId = rid }
+                Button("Cook Now", systemImage: "flame") { openCookMode(rid, plan: isOwned(event) ? event : nil) }
+                Button("Add to Shopping List", systemImage: "cart.badge.plus") { model.selectedShoppingRecipeIds.insert(rid) }
             }
             if isOwned(event) {
-                Button("Mark as Cooked…") { editing = EditTarget(event: event, mode: .log) }
-                Button("Edit Plan…") { editing = EditTarget(event: event, mode: .plan) }
-                Button("Delete", role: .destructive) { delete([event]) }
+                Button("Mark as Cooked…", systemImage: "checkmark.seal") { editing = EditTarget(event: event, mode: .log) }
+                Button("Edit Plan…", systemImage: "pencil") { editing = EditTarget(event: event, mode: .plan) }
+                Button("Delete", systemImage: "trash", role: .destructive) { delete([event]) }
             }
         }
     }
 
-    private func cookedRow(_ event: CookingEvent) -> some View {
-        Button {
-            editing = EditTarget(event: event, mode: .log)
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                if let first = event.photoPaths.first {
-                    CookingPhotoThumb(path: first, size: 52)
+    @ViewBuilder
+    private func cookedRow(_ event: CookingEvent, showStatusBadge: Bool = false) -> some View {
+        Group {
+            if let rid = event.recipeId {
+                NavigationLink {
+                    RecipeDetailView(recipeId: rid)
+                } label: {
+                    cookedRowContent(event, showStatusBadge: showStatusBadge)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(event.recipeSnapshot?.title ?? title(for: event))
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 8) {
-                        Text(CookingDay.display(event.eventDate)).font(.caption).foregroundStyle(.secondary)
-                        if let slot = event.mealSlot {
-                            Text(slot.label).font(.caption).foregroundStyle(.orange)
-                        }
-                        if !event.adjustments.isEmpty {
-                            Text("\(event.adjustments.count) adjustment\(event.adjustments.count == 1 ? "" : "s")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if !isOwned(event) {
-                            Label(attribution.label(for: event.ownerId), systemImage: "person.2")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    if let note = event.occasionNote, !note.isEmpty {
-                        Text(note).font(.callout)
-                    }
-                    if let notes = event.notes, !notes.isEmpty {
-                        Text(notes).font(.callout).foregroundStyle(.secondary).lineLimit(3)
-                    }
+            } else {
+                Button {
+                    editing = EditTarget(event: event, mode: .log)
+                } label: {
+                    cookedRowContent(event, showStatusBadge: showStatusBadge)
                 }
-                Spacer(minLength: 0)
+                .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if isOwned(event) {
+                Button {
+                    editing = EditTarget(event: event, mode: .log)
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                }
+                .tint(.orange)
+            }
+        }
         .deleteDisabled(!isOwned(event))
         .contextMenu {
             if let rid = event.recipeId {
-                Button("Cook Again") { openCookMode(rid) }
-                Button("Plan Again…") {
+                Button("View Recipe", systemImage: "book") { openRecipeId = rid }
+                Button("Cook Again", systemImage: "flame") { openCookMode(rid) }
+                Button("Plan Again…", systemImage: "calendar.badge.plus") {
                     newSheet = NewTarget(mode: .plan, recipeId: rid)
                 }
             }
             if isOwned(event) {
-                Button("Delete", role: .destructive) { delete([event]) }
+                Button("Edit Log…", systemImage: "pencil") { editing = EditTarget(event: event, mode: .log) }
+                Button("Delete", systemImage: "trash", role: .destructive) { delete([event]) }
+            } else {
+                Button("View Log Details…", systemImage: "info.circle") { editing = EditTarget(event: event, mode: .log) }
             }
         }
+    }
+
+    private func cookedRowContent(_ event: CookingEvent, showStatusBadge: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if showStatusBadge {
+                statusBadge(isCooked: true)
+                    .padding(.top, 2)
+            }
+            if let first = event.photoPaths.first {
+                CookingPhotoThumb(path: first, size: 52)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(event.recipeSnapshot?.title ?? title(for: event))
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                HStack(spacing: 8) {
+                    Text(CookingDay.display(event.eventDate)).font(.caption).foregroundStyle(.secondary)
+                    if let slot = event.mealSlot {
+                        Text(slot.label).font(.caption).foregroundStyle(.orange)
+                    }
+                    if !event.adjustments.isEmpty {
+                        Text("\(event.adjustments.count) adjustment\(event.adjustments.count == 1 ? "" : "s")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !isOwned(event) {
+                        Label(attribution.label(for: event.ownerId), systemImage: "person.2")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                if let note = event.occasionNote, !note.isEmpty {
+                    Text(note).font(.callout)
+                }
+                if let notes = event.notes, !notes.isEmpty {
+                    Text(notes).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
     }
 
     // MARK: Actions

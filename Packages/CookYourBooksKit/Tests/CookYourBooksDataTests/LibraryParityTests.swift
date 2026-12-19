@@ -514,5 +514,125 @@ struct LibraryParityTests {
         #expect(try repo.listGalleryRecipes(ownerId: "me", hasContentOnly: false).map(\.id).contains("toc"))
         #expect(try repo.listGalleryRecipes(ownerId: "me", starredOnly: true).map(\.id) == ["full-a"])
     }
+
+    @Test("CollectionGrouping stably partitions empty collections to the bottom")
+    func collectionGroupingEmptyLast() throws {
+        let repo = try makeRepo()
+        let me = "u1"
+        try repo.saveCollection(.cookbook(id: "empty-a", ownerId: me, title: "Alpha Empty"), ownerId: me)
+        try repo.saveCollection(.cookbook(id: "full-b", ownerId: me, title: "Bravo Populated"), ownerId: me)
+        try repo.saveCollection(.cookbook(id: "empty-c", ownerId: me, title: "Charlie Empty"), ownerId: me)
+        try repo.saveCollection(.cookbook(id: "toc-d", ownerId: me, title: "Delta TOC Only"), ownerId: me)
+        try repo.saveRecipe(
+            Recipe(id: "r1", title: "Soup", ingredients: [.vague(name: "salt")]),
+            collectionId: "full-b"
+        )
+        // A TOC-only book still has recipeCount == 1 (not empty).
+        try repo.saveRecipe(Recipe(id: "r2", title: "Placeholder"), collectionId: "toc-d")
+
+        let summaries = try repo.listCollectionSummaries(ownerId: me)
+        // Native SQL order is alphabetical by title.
+        #expect(summaries.map(\.id) == ["empty-a", "full-b", "empty-c", "toc-d"])
+
+        let partitioned = CollectionGrouping.partitionEmptyLast(summaries)
+        #expect(partitioned.nonEmpty.map(\.id) == ["full-b", "toc-d"])
+        #expect(partitioned.empty.map(\.id) == ["empty-a", "empty-c"])
+
+        let combined = CollectionGrouping.emptyLast(summaries)
+        #expect(combined.map(\.id) == ["full-b", "toc-d", "empty-a", "empty-c"])
+    }
+
+    @Test("renameRecipes updates titles safely without clobbering unloaded bodies, content, covers, or tags")
+    func renameRecipesPreservesDataAndUnloadedBodies() throws {
+        let repo = try makeRepo()
+        let me = "u1"
+        try repo.saveCollection(.cookbook(id: "book", ownerId: me, title: "Book"), ownerId: me)
+        try repo.saveCollection(.cookbook(id: "other", ownerId: me, title: "Other"), ownerId: me)
+
+        // 1. Full recipe with ingredients, instructions, cover, starred, and tag.
+        let fullRecipe = Recipe(
+            id: "r-full",
+            title: "ROAST CHICKEN.",
+            ingredients: [.measured(name: "chicken", quantity: try .makeExact(1, unit: "whole"))],
+            instructions: [Instruction(stepNumber: 1, text: "Roast until golden.")],
+            starred: true,
+            coverImagePath: "u1/r-full.jpg"
+        )
+        try repo.saveRecipe(fullRecipe, collectionId: "book")
+        _ = try repo.addTag(recipeId: "r-full", label: "dinner", ownerId: me)
+
+        // 2. Progressive-snapshot card whose body hasn't arrived yet (isBodyLoaded == false, hasContent == true).
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(
+                id: "r-card",
+                collectionId: "book",
+                title: "PAN-SEARED SALMON",
+                starred: true,
+                coverImagePath: "u1/r-card.jpg",
+                hasContent: true,
+                ingredients: nil,
+                instructions: nil,
+                updatedAt: 1000
+            ),
+        ])
+
+        // 3. Recipe in another collection (must be ignored when renaming in "book").
+        try repo.saveRecipe(Recipe(id: "r-other", title: "OTHER SOUP"), collectionId: "other")
+
+        let beforeOutbox = try repo.countPendingOutbox()
+        let count = try repo.renameRecipes(
+            collectionId: "book",
+            renames: [
+                (recipeId: "r-full", title: "Roast Chicken"),
+                (recipeId: "r-card", title: "Pan-Seared Salmon"),
+                (recipeId: "r-other", title: "Should Not Change"),
+                (recipeId: "r-full", title: "   "),
+            ],
+            ownerId: me
+        )
+        #expect(count == 2)
+
+        // Full recipe kept its ingredients, instructions, cover, starred, and tags.
+        let loadedFull = try #require(try repo.fetchRecipe(id: "r-full")?.recipe)
+        #expect(loadedFull.title == "Roast Chicken")
+        #expect(loadedFull.ingredients.count == 1)
+        #expect(loadedFull.instructions.count == 1)
+        #expect(loadedFull.coverImagePath == "u1/r-full.jpg")
+        #expect(loadedFull.starred == true)
+        #expect(try repo.listTags(forRecipeId: "r-full").map(\.label) == ["dinner"])
+
+        // Progressive card kept isBodyLoaded == false and hasContent == true (never clobbered to []).
+        let cardRec = try #require(try repo.fetchRecipeRecord(id: "r-card"))
+        #expect(cardRec.title == "Pan-Seared Salmon")
+        #expect(cardRec.isBodyLoaded == false)
+        #expect(cardRec.hasContent == true)
+        #expect(cardRec.coverImagePath == "u1/r-card.jpg")
+        #expect(cardRec.starred == true)
+
+        // Other collection's recipe was not touched.
+        #expect(try repo.fetchRecipe(id: "r-other")?.recipe.title == "OTHER SOUP")
+
+        // Outbox enqueued recipe_save for the two renamed rows.
+        let outbox = try repo.listPendingOutbox()
+        #expect(outbox.count == beforeOutbox + 2)
+        let newEntries = outbox.suffix(2)
+        #expect(newEntries.map(\.entityId) == ["r-full", "r-card"])
+        #expect(newEntries.allSatisfy { $0.typedKind == .recipeSave && $0.collectionId == "book" })
+
+        // FTS5 search indexes the updated title.
+        let hits = try repo.searchRecipesFTS(ownerId: me, query: "Pan-Seared")
+        #expect(hits.map(\.recipeId).contains("r-card"))
+
+        // Refuses household-shared / non-owned collections.
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "hc", ownerId: "partner", title: "Partner", sourceType: "PERSONAL", sharedWithHouseholdId: "hh", updatedAt: 1000),
+        ])
+        #expect(throws: LibraryRepositoryError.readOnlyHouseholdContent) {
+            try repo.renameRecipes(collectionId: "hc", renames: [(recipeId: "r-full", title: "Nope")], ownerId: me)
+        }
+        #expect(throws: LibraryParityError.collectionNotWritable) {
+            try repo.renameRecipes(collectionId: "book", renames: [(recipeId: "r-full", title: "Nope")], ownerId: "stranger")
+        }
+    }
 }
 

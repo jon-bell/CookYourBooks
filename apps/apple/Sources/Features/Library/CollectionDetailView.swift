@@ -87,6 +87,12 @@ enum CollectionRecipeFilter: String, CaseIterable, Identifiable {
         case .favorites: card.starred
         }
     }
+
+    /// Defaults to `.full` when the collection has at least one full recipe
+    /// (hiding TOC-only placeholders), and `.all` when it only contains TOC entries.
+    static func defaultFilter(for cards: [RecipeCard]) -> CollectionRecipeFilter {
+        cards.contains(where: \.hasContent) ? .full : .all
+    }
 }
 
 /// Read-only household-sharing status for an owned collection (web
@@ -120,12 +126,15 @@ struct CollectionDetailView: View {
     /// Ids matching `filterText` by title OR ingredient name; nil = no active query.
     @State private var matchingIds: Set<String>?
     @State private var filter: CollectionRecipeFilter = .all
+    @State private var initializedFilterCollectionId: String?
+    @State private var userSelectedFilter = false
     @AppStorage("cookyourbooks.sort.collection.v1") private var sortRaw = CollectionRecipeSort.manual.rawValue
     @State private var viewMode: CollectionViewMode = .covers
     @State private var openRecipeId: String?
     @State private var showingRecipeEditor = false
     @State private var showingScanPages = false
     @State private var showingEditCollection = false
+    @State private var showingCleanTitles = false
     @State private var confirmingDelete = false
     @State private var editingNote: CollectionNote?
     @State private var addingNote = false
@@ -164,7 +173,8 @@ struct CollectionDetailView: View {
 
     /// Drag-to-reorder only makes sense on the unfiltered manual order in List view.
     private var canReorder: Bool {
-        !isReadOnly && viewMode == .list && sort == .manual && filter == .all && trimmedQuery.isEmpty
+        let unfiltered = filter == .all || (filter == .full && cards.allSatisfy(\.hasContent))
+        return !isReadOnly && viewMode == .list && sort == .manual && unfiltered && trimmedQuery.isEmpty
     }
 
     private var moveTargets: [CollectionSummary] {
@@ -247,6 +257,17 @@ struct CollectionDetailView: View {
         .sheet(isPresented: $showingEditCollection, onDismiss: load) {
             if let collection {
                 EditCollectionSheet(collection: collection)
+            }
+        }
+        .sheet(isPresented: $showingCleanTitles, onDismiss: load) {
+            CleanRecipeTitlesSheet(
+                collectionId: collectionId,
+                collectionTitle: collection?.title ?? "Collection",
+                cards: cards
+            ) { renamedCount in
+                if renamedCount > 0 {
+                    statusMessage = "Updated \(renamedCount) recipe \(renamedCount == 1 ? "title" : "titles")."
+                }
             }
         }
         .sheet(isPresented: $addingNote, onDismiss: load) {
@@ -555,6 +576,8 @@ struct CollectionDetailView: View {
                 ForEach(CollectionRecipeFilter.allCases) { option in
                     let count = cards.filter(option.includes).count
                     Button {
+                        userSelectedFilter = true
+                        initializedFilterCollectionId = collectionId
                         filter = option
                     } label: {
                         Text("\(option.label) \(count)")
@@ -606,6 +629,8 @@ struct CollectionDetailView: View {
                 Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
                 Divider()
                 Button("Edit Collection", systemImage: "pencil") { showingEditCollection = true }
+                Button("Clean Up Recipe Titles…", systemImage: "textformat.abc") { showingCleanTitles = true }
+                    .disabled(cards.isEmpty)
                 if let publicURL {
                     Button("Copy Public Link", systemImage: "link") { copyPublicLink(publicURL) }
                     ShareLink(item: publicURL) {
@@ -655,6 +680,10 @@ struct CollectionDetailView: View {
                 }
             } ?? []
             lastMade = try repo.lastMadeByRecipe(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
+            if !cards.isEmpty, !userSelectedFilter, initializedFilterCollectionId != collectionId {
+                filter = CollectionRecipeFilter.defaultFilter(for: cards)
+                initializedFilterCollectionId = collectionId
+            }
             refreshSearch()
             didLoad = true
         } catch {

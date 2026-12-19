@@ -8,13 +8,12 @@ import { usePersistedState } from '../components/usePersistedState.js';
 import { useLibrarySummaries } from '../data/queries.js';
 import type { LibraryCollectionSummary } from '../local/repositories.js';
 import { useSync } from '../local/SyncProvider.js';
-
-/** `recent` is the query's native order (filled first, then updated_at). */
-type LibrarySortMode = 'recent' | 'name' | 'made';
-
-function isLibrarySortMode(v: string): v is LibrarySortMode {
-  return v === 'recent' || v === 'name' || v === 'made';
-}
+import {
+  isLibrarySortMode,
+  type LibrarySortMode,
+  partitionEmptyCollections,
+  sortLibraryCollections,
+} from './librarySort.js';
 
 export function LibraryPage() {
   const { localReady, hydrated, status } = useSync();
@@ -43,22 +42,9 @@ export function LibraryPage() {
   }, [collections, q, isFiltering]);
 
   // 'recent' keeps the query's native order; the other modes re-sort in JS.
-  const sorted = useMemo(() => {
-    if (sortMode === 'name') {
-      return [...filtered].sort((a, b) =>
-        a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }),
-      );
-    }
-    if (sortMode === 'made') {
-      return [...filtered].sort((a, b) => {
-        const da = a.lastMadeAt ?? '';
-        const db = b.lastMadeAt ?? '';
-        if (da !== db) return da < db ? 1 : -1;
-        return a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
-      });
-    }
-    return filtered;
-  }, [filtered, sortMode]);
+  // Empty collections (recipeCount === 0) are always grouped at the bottom.
+  const sorted = useMemo(() => sortLibraryCollections(filtered, sortMode), [filtered, sortMode]);
+  const grouped = useMemo(() => partitionEmptyCollections(sorted), [sorted]);
 
   const nothingMade = collections.every((c) => c.lastMadeAt == null);
 
@@ -130,48 +116,62 @@ export function LibraryPage() {
             <p className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-4 py-6 text-center text-sm text-stone-500 dark:text-stone-400">
               No collections match “{filterQuery.trim()}”.
             </p>
+          ) : grouped.nonEmpty.length > 0 && grouped.empty.length > 0 ? (
+            <div className="space-y-6">
+              <CollectionCardGrid collections={grouped.nonEmpty} />
+              <section className="space-y-3" aria-label="Empty collections">
+                <h2 className="text-sm font-medium text-stone-500 dark:text-stone-400">
+                  No recipes yet ({grouped.empty.length})
+                </h2>
+                <CollectionCardGrid collections={grouped.empty} />
+              </section>
+            </div>
           ) : (
-            <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {sorted.map((c) => {
-                const isPlaceholder = c.filledRecipeCount === 0 && c.recipeCount > 0;
-                return (
-                  <li
-                    key={c.id}
-                    className={`overflow-hidden rounded-lg border bg-white dark:bg-stone-900 hover:border-stone-400 ${
-                      isPlaceholder
-                        ? 'border-stone-200 dark:border-stone-800 opacity-60 hover:opacity-100'
-                        : 'border-stone-200 dark:border-stone-700'
-                    }`}
-                  >
-                    <Link to={`/collections/${c.id}`} className="block">
-                      <CoverImage
-                        path={c.coverImagePath ?? undefined}
-                        className="aspect-[3/2] w-full"
-                        variant="thumb"
-                      />
-                      <div className="p-4">
-                        <div className="text-xs uppercase tracking-wide text-stone-500 dark:text-stone-400">
-                          {collectionSubtitle(c)}
-                        </div>
-                        <div className="mt-1 text-lg font-medium">{c.title}</div>
-                        <div className="mt-2 text-sm text-stone-600 dark:text-stone-400">
-                          {recipeCountLabel(c)}
-                          {c.isPublic && (
-                            <span className="ml-2 text-emerald-700 dark:text-emerald-300">
-                              · Public
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
+            <CollectionCardGrid collections={sorted} />
           )}
         </>
       )}
     </div>
+  );
+}
+
+function CollectionCardGrid({ collections }: { collections: readonly LibraryCollectionSummary[] }) {
+  return (
+    <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {collections.map((c) => {
+        const isPlaceholder = c.filledRecipeCount === 0 && c.recipeCount > 0;
+        return (
+          <li
+            key={c.id}
+            className={`overflow-hidden rounded-lg border bg-white dark:bg-stone-900 hover:border-stone-400 ${
+              isPlaceholder
+                ? 'border-stone-200 dark:border-stone-800 opacity-60 hover:opacity-100'
+                : 'border-stone-200 dark:border-stone-700'
+            }`}
+          >
+            <Link to={`/collections/${c.id}`} className="block">
+              <CoverImage
+                path={c.coverImagePath ?? undefined}
+                className="aspect-[3/2] w-full"
+                variant="thumb"
+              />
+              <div className="p-4">
+                <div className="text-xs uppercase tracking-wide text-stone-500 dark:text-stone-400">
+                  {collectionSubtitle(c)}
+                </div>
+                <div className="mt-1 text-lg font-medium">{c.title}</div>
+                <div className="mt-2 text-sm text-stone-600 dark:text-stone-400">
+                  {recipeCountLabel(c)}
+                  {c.isPublic && (
+                    <span className="ml-2 text-emerald-700 dark:text-emerald-300">· Public</span>
+                  )}
+                </div>
+              </div>
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

@@ -1455,6 +1455,42 @@ export class LocalRecipeCollectionRepository implements RecipeCollectionReposito
       await enqueue({ kind: 'recipe_reorder', entity_id: id, collection_id: collectionId });
     }
   }
+
+  /**
+   * Bulk-rename recipes within a single collection in one transaction,
+   * updating only `title` and `updated_at` so ingredients, instructions,
+   * covers, and tags are untouched, then enqueue `recipe_save` for sync.
+   */
+  async renameRecipes(
+    collectionId: string,
+    renames: ReadonlyArray<{ id: string; title: string }>,
+  ): Promise<number> {
+    if (renames.length === 0) return 0;
+    const db = await getLocalDb();
+    const stamp = now();
+    const appliedIds: string[] = [];
+    await db.tx(async (tx) => {
+      for (const entry of renames) {
+        const trimmed = entry.title.trim();
+        if (!trimmed) continue;
+        const rows = (await tx.execO<{ title: string }>(
+          `select title from recipes where id = ? and collection_id = ? and deleted = 0`,
+          [entry.id, collectionId],
+        )) as Array<{ title: string }>;
+        const existing = rows[0];
+        if (!existing || existing.title === trimmed) continue;
+        await tx.exec(
+          `update recipes set title = ?, updated_at = ? where id = ? and collection_id = ? and deleted = 0`,
+          [trimmed, stamp, entry.id, collectionId],
+        );
+        appliedIds.push(entry.id);
+      }
+    });
+    for (const id of appliedIds) {
+      await enqueue({ kind: 'recipe_save', entity_id: id, collection_id: collectionId });
+    }
+    return appliedIds.length;
+  }
 }
 
 export class LocalRecipeRepository implements RecipeRepository {

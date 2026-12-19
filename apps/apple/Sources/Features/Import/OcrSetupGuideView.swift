@@ -2,7 +2,7 @@ import CookYourBooksSync
 import SwiftUI
 
 /// First-run OCR onboarding — native twin of web `OcrSetupGuide` (the banner)
-/// folded together with `OcrOnboardingWizard` (get a free Gemini key → paste →
+/// folded together with `OcrOnboardingWizard` (get a Gemini API key → paste →
 /// live-validate with `ocr-key-test` → store in Vault via `ocr_key_set`).
 /// Everything technical (OpenAI-compatible endpoints, model, prompt) stays
 /// behind the "Advanced setup" link to `LlmSettingsView`.
@@ -30,8 +30,11 @@ struct OcrSetupGuideRows: View {
                 Label("Set up importing first", systemImage: "key.fill")
                     .font(.headline)
                     .foregroundStyle(Color.orange)
-                Text("To import recipes from photos and PDFs, connect a free key from Google — it takes about a minute. Or, if you're in a household, ask the owner to share theirs.")
+                Text("To import recipes from photos and PDFs, connect a Gemini API key from Google AI Studio — it takes about a minute. Or, if you're in a household, ask the owner to share theirs.")
                     .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text("When you use AI import, rewrite/remix, or cover generation, uploaded page photos, PDFs, or recipe text are sent to the third-party AI provider you configure (Google Gemini or your chosen OpenAI-compatible endpoint).")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .padding(.vertical, 2)
@@ -40,7 +43,7 @@ struct OcrSetupGuideRows: View {
                 Label("You're all set! Importing is ready to go.", systemImage: "checkmark.seal.fill")
                     .foregroundStyle(Color.green)
             } else {
-                DisclosureGroup("How to get a free key", isExpanded: $showSteps) {
+                DisclosureGroup("How to get a Gemini API key", isExpanded: $showSteps) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("1. Open Google AI Studio (button below).")
                         Text("2. Sign in with your Google account if asked.")
