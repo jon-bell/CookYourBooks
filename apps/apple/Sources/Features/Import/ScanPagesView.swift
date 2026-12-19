@@ -441,8 +441,7 @@ struct ScanPagesView: View {
             return
         }
         let client = model.supabaseClient
-        let fallback = FallbackModelPrefs.load().resolved
-        async let cfg = try? client.getEffectiveOcrConfig(fallback: fallback)
+        async let cfg = try? client.effectiveOcrConfigWithDeviceFallback()
         async let models = try? client.listSavedOcrModels()
         let (config, choices) = await (cfg, models)
         guard !Task.isCancelled else { return }
