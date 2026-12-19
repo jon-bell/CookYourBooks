@@ -20,6 +20,44 @@ public struct TagSummary: Sendable, Identifiable, Hashable {
     }
 }
 
+/// One card in the library-wide cover gallery (web `GalleryRecipeSummary`):
+/// the recipe card plus the owning book's author (for "search by book") and
+/// this device's local view stats (for the default "Most viewed" order).
+public struct GalleryRecipeCard: Sendable, Hashable, Identifiable {
+    public let card: RecipeCard
+    public let collectionAuthor: String?
+    public let viewCount: Int
+    /// Latest local `recipe_views.viewed_at` (ms), nil when never opened here.
+    public let lastViewedAt: Int64?
+
+    public var id: String { card.id }
+
+    public init(card: RecipeCard, collectionAuthor: String?, viewCount: Int, lastViewedAt: Int64?) {
+        self.card = card
+        self.collectionAuthor = collectionAuthor
+        self.viewCount = viewCount
+        self.lastViewedAt = lastViewedAt
+    }
+}
+
+/// "Recently made" ordering shared by every list surface (web `sortByLastMade`):
+/// newest `YYYY-MM-DD` first, never-made last, ties by title.
+public enum RecentlyMadeOrder {
+    public static func sorted<T>(
+        _ items: [T],
+        lastMade: [String: String],
+        id: (T) -> String,
+        title: (T) -> String
+    ) -> [T] {
+        items.sorted { a, b in
+            let da = lastMade[id(a)] ?? ""
+            let db = lastMade[id(b)] ?? ""
+            if da != db { return da > db }
+            return title(a).localizedStandardCompare(title(b)) == .orderedAscending
+        }
+    }
+}
+
 public enum LibraryParityError: Error, Sendable, Equatable, LocalizedError {
     case recipeNotFound
     case collectionNotFound
@@ -56,7 +94,7 @@ extension LibraryRepository {
     public func observeLibraryChanges() -> AsyncThrowingStream<Void, Error> {
         let observation = DatabaseRegionObservation(tracking:
             CollectionRecord.all(), RecipeRecord.all(), RecipeTagRecord.all(),
-            CollectionNoteRecord.all(), Table<Row>("recipe_views")
+            CollectionNoteRecord.all(), CookingEventRecord.all(), Table<Row>("recipe_views")
         )
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let token = observation.start(in: writer, onError: { continuation.finish(throwing: $0) }) { _ in
@@ -365,5 +403,140 @@ extension LibraryRepository {
             written += 1
         }
         return written
+    }
+}
+
+// MARK: - Browse parity: recently made, gallery, in-collection search
+
+extension LibraryRepository {
+    /// recipe_id → latest COOKED `event_date` (`YYYY-MM-DD`) across own +
+    /// household-shared events. Port of web `lastMadeByRecipe`; one map serves
+    /// every "Recently made" sort.
+    public func lastMadeByRecipe(ownerId: String, householdId: String? = nil) throws -> [String: String] {
+        try writer.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT recipe_id, MAX(event_date) AS last_made
+                    FROM cooking_events
+                    WHERE deleted = 0 AND status = 'COOKED' AND recipe_id IS NOT NULL
+                      AND event_date <> ''
+                      AND (owner_id = ? OR shared_with_household_id = ?)
+                    GROUP BY recipe_id
+                    """,
+                arguments: [ownerId, householdId]
+            )
+            var out: [String: String] = [:]
+            for row in rows {
+                let id: String = row["recipe_id"]
+                let date: String = row["last_made"]
+                out[id] = date
+            }
+            return out
+        }
+    }
+
+    /// collection_id → newest COOKED `event_date` across the collection's live
+    /// recipes (web `LibraryCollectionSummary.lastMadeAt`).
+    public func lastMadeByCollection(ownerId: String, householdId: String? = nil) throws -> [String: String] {
+        try writer.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT r.collection_id, MAX(ce.event_date) AS last_made
+                    FROM cooking_events ce
+                    JOIN recipes r ON r.id = ce.recipe_id AND r.deleted = 0
+                    WHERE ce.deleted = 0 AND ce.status = 'COOKED' AND ce.event_date <> ''
+                      AND (ce.owner_id = ? OR ce.shared_with_household_id = ?)
+                    GROUP BY r.collection_id
+                    """,
+                arguments: [ownerId, householdId]
+            )
+            var out: [String: String] = [:]
+            for row in rows {
+                let id: String = row["collection_id"]
+                let date: String = row["last_made"]
+                out[id] = date
+            }
+            return out
+        }
+    }
+
+    /// Ids of a collection's live recipes whose title OR any ingredient name
+    /// contains `query` (case-insensitive, literal — `%`/`_` are not wildcards).
+    /// Port of `CollectionRecipeBrowser.recipeMatches`; `ingredients_text` is
+    /// the lowercased newline-joined ingredient-name column. A blank query
+    /// matches every recipe.
+    public func searchCollectionRecipeIds(collectionId: String, query: String) throws -> Set<String> {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return try writer.read { db in
+            if q.isEmpty {
+                return try Set(String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM recipes WHERE collection_id = ? AND deleted = 0",
+                    arguments: [collectionId]
+                ))
+            }
+            let pattern = "%\(Self.escapeLike(q))%"
+            return try Set(String.fetchAll(
+                db,
+                sql: """
+                    SELECT id FROM recipes
+                    WHERE collection_id = ? AND deleted = 0
+                      AND (swiftLowercaseString(title) LIKE ? ESCAPE '\\'
+                           OR ingredients_text LIKE ? ESCAPE '\\')
+                    """,
+                arguments: [collectionId, pattern, pattern]
+            ))
+        }
+    }
+
+    /// Library-wide gallery (web `listGalleryRecipes`): visible recipes (own +
+    /// the current household's shared ones), ordered by this device's view
+    /// count, then most-recent view, then title. `hasContentOnly` drops TOC
+    /// placeholders like the web Recipes page; `starredOnly` narrows to favorites.
+    public func listGalleryRecipes(
+        ownerId: String,
+        householdId: String? = nil,
+        starredOnly: Bool = false,
+        hasContentOnly: Bool = true
+    ) throws -> [GalleryRecipeCard] {
+        try writer.read { db in
+            var filters = [
+                "r.deleted = 0",
+                "(c.owner_id = ? OR c.shared_with_household_id = ?)",
+            ]
+            if starredOnly { filters.append("r.starred = 1") }
+            if hasContentOnly { filters.append("r.has_content = 1") }
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT
+                        r.id, r.collection_id, c.title AS collection_title, r.title,
+                        r.description, r.time_estimate, r.book_title, r.page_numbers,
+                        r.starred, r.cover_image_path, r.has_content, r.sort_order, r.updated_at,
+                        c.author AS collection_author,
+                        COALESCE(v.cnt, 0) AS view_count, v.last_viewed AS last_viewed
+                    FROM recipes r
+                    JOIN recipe_collections c ON c.id = r.collection_id AND c.deleted = 0
+                    LEFT JOIN (
+                        SELECT recipe_id, COUNT(*) AS cnt, MAX(viewed_at) AS last_viewed
+                        FROM recipe_views GROUP BY recipe_id
+                    ) v ON v.recipe_id = r.id
+                    WHERE \(filters.joined(separator: " AND "))
+                    ORDER BY (COALESCE(v.cnt, 0) > 0) DESC, COALESCE(v.cnt, 0) DESC,
+                             v.last_viewed DESC, r.title COLLATE NOCASE ASC, r.id
+                    """,
+                arguments: [ownerId, householdId]
+            )
+            return try rows.map { row in
+                GalleryRecipeCard(
+                    card: try RecipeCard(row: row),
+                    collectionAuthor: row["collection_author"],
+                    viewCount: row["view_count"],
+                    lastViewedAt: row["last_viewed"]
+                )
+            }
+        }
     }
 }
