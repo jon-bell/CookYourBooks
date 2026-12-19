@@ -14,6 +14,29 @@ export interface MulticookRecipeEntry {
   readonly unitSystem?: UnitSystem;
   readonly colorIndex: number;
   readonly cookingEventId?: string;
+  readonly cookingEventIds?: readonly string[];
+  readonly alreadyCooked?: boolean;
+  readonly loggedCooked?: boolean;
+}
+
+export function effectiveCookingEventIds(entry: MulticookRecipeEntry): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of entry.cookingEventIds ?? []) {
+    const trimmed = id.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  if (entry.cookingEventId) {
+    const trimmed = entry.cookingEventId.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 export interface MulticookProgressState {
@@ -103,14 +126,21 @@ export function createMulticookSession(params: {
   aiPlanFingerprint?: string;
 }): MulticookSession {
   const entries: MulticookRecipeEntry[] = params.recipes
-    ? params.recipes.map((r, i) => ({
-        recipeId: r.recipeId,
-        scaleFactor: Number.isFinite(r.scaleFactor) && r.scaleFactor > 0 ? r.scaleFactor : 1,
-        ...(r.unitSystem ? { unitSystem: r.unitSystem } : {}),
-        colorIndex:
-          ((r.colorIndex % MULTICOOK_COLOR_COUNT) + MULTICOOK_COLOR_COUNT) % MULTICOOK_COLOR_COUNT,
-        ...(r.cookingEventId ? { cookingEventId: r.cookingEventId } : {}),
-      }))
+    ? params.recipes.map((r) => {
+        const eventIds = effectiveCookingEventIds(r);
+        return {
+          recipeId: r.recipeId,
+          scaleFactor: Number.isFinite(r.scaleFactor) && r.scaleFactor > 0 ? r.scaleFactor : 1,
+          ...(r.unitSystem ? { unitSystem: r.unitSystem } : {}),
+          colorIndex:
+            ((r.colorIndex % MULTICOOK_COLOR_COUNT) + MULTICOOK_COLOR_COUNT) %
+            MULTICOOK_COLOR_COUNT,
+          ...(eventIds[0] ? { cookingEventId: eventIds[0] } : {}),
+          ...(eventIds.length > 0 ? { cookingEventIds: eventIds } : {}),
+          ...(r.alreadyCooked ? { alreadyCooked: true } : {}),
+          ...(r.loggedCooked ? { loggedCooked: true } : {}),
+        };
+      })
     : [...new Set(params.recipeIds ?? [])].map((recipeId, i) => ({
         recipeId,
         scaleFactor: 1,
@@ -143,7 +173,13 @@ export function nextMulticookColorIndex(entries: readonly MulticookRecipeEntry[]
 export function withMulticookRecipeAdded(
   session: MulticookSession,
   recipeId: string,
-  options?: { scaleFactor?: number; unitSystem?: UnitSystem; cookingEventId?: string },
+  options?: {
+    scaleFactor?: number;
+    unitSystem?: UnitSystem;
+    cookingEventId?: string;
+    cookingEventIds?: readonly string[];
+    alreadyCooked?: boolean;
+  },
 ): MulticookSession {
   if (session.recipes.some((r) => r.recipeId === recipeId)) {
     return session;
@@ -152,17 +188,89 @@ export function withMulticookRecipeAdded(
     options?.scaleFactor && Number.isFinite(options.scaleFactor) && options.scaleFactor > 0
       ? options.scaleFactor
       : 1;
+  const eventIds = effectiveCookingEventIds({
+    recipeId,
+    scaleFactor,
+    colorIndex: 0,
+    ...(options?.cookingEventId ? { cookingEventId: options.cookingEventId } : {}),
+    ...(options?.cookingEventIds ? { cookingEventIds: options.cookingEventIds } : {}),
+  });
   const entry: MulticookRecipeEntry = {
     recipeId,
     scaleFactor,
     ...(options?.unitSystem ? { unitSystem: options.unitSystem } : {}),
     colorIndex: nextMulticookColorIndex(session.recipes),
-    ...(options?.cookingEventId ? { cookingEventId: options.cookingEventId } : {}),
+    ...(eventIds[0] ? { cookingEventId: eventIds[0] } : {}),
+    ...(eventIds.length > 0 ? { cookingEventIds: eventIds } : {}),
+    ...(options?.alreadyCooked ? { alreadyCooked: true } : {}),
   };
   return {
     ...session,
     recipes: [...session.recipes, entry],
   };
+}
+
+export interface MulticookCalendarRecipeLink {
+  readonly recipeId: string;
+  readonly cookingEventIds: readonly string[];
+  readonly alreadyCooked: boolean;
+}
+
+export function withMulticookCalendarReconciled(
+  session: MulticookSession,
+  links: readonly MulticookCalendarRecipeLink[],
+): MulticookSession {
+  const linkByRecipe = new Map<string, MulticookCalendarRecipeLink>();
+  for (const link of links) {
+    linkByRecipe.set(link.recipeId, link);
+  }
+
+  let changed = false;
+  const nextRecipes: MulticookRecipeEntry[] = session.recipes.map((entry) => {
+    const link = linkByRecipe.get(entry.recipeId);
+    if (!link) return entry;
+    const prevIds = effectiveCookingEventIds(entry);
+    const nextIds = [...new Set(link.cookingEventIds.filter((id) => id.trim().length > 0))];
+    const nextAlreadyCooked = entry.loggedCooked
+      ? false
+      : link.alreadyCooked && nextIds.length === 0;
+    const prevAlreadyCooked = Boolean(entry.alreadyCooked);
+    const idsSame =
+      prevIds.length === nextIds.length && prevIds.every((id, idx) => id === nextIds[idx]);
+    if (idsSame && prevAlreadyCooked === nextAlreadyCooked) {
+      return entry;
+    }
+    changed = true;
+    return {
+      recipeId: entry.recipeId,
+      scaleFactor: entry.scaleFactor,
+      ...(entry.unitSystem ? { unitSystem: entry.unitSystem } : {}),
+      colorIndex: entry.colorIndex,
+      ...(nextIds[0] ? { cookingEventId: nextIds[0] } : {}),
+      ...(nextIds.length > 0 ? { cookingEventIds: nextIds } : {}),
+      ...(nextAlreadyCooked ? { alreadyCooked: true } : {}),
+      ...(entry.loggedCooked ? { loggedCooked: true } : {}),
+    };
+  });
+
+  const existingIds = new Set(nextRecipes.map((r) => r.recipeId));
+  for (const link of links) {
+    if (existingIds.has(link.recipeId)) continue;
+    existingIds.add(link.recipeId);
+    const nextIds = [...new Set(link.cookingEventIds.filter((id) => id.trim().length > 0))];
+    const nextAlreadyCooked = link.alreadyCooked && nextIds.length === 0;
+    changed = true;
+    nextRecipes.push({
+      recipeId: link.recipeId,
+      scaleFactor: 1,
+      colorIndex: nextMulticookColorIndex(nextRecipes),
+      ...(nextIds[0] ? { cookingEventId: nextIds[0] } : {}),
+      ...(nextIds.length > 0 ? { cookingEventIds: nextIds } : {}),
+      ...(nextAlreadyCooked ? { alreadyCooked: true } : {}),
+    });
+  }
+
+  return changed ? { ...session, recipes: nextRecipes } : session;
 }
 
 export function withMulticookRecipeRemoved(
@@ -202,12 +310,16 @@ export function withMulticookRecipeUpdated(
           ? patch.scaleFactor
           : r.scaleFactor;
       const nextUnit = patch.unitSystem === null ? undefined : (patch.unitSystem ?? r.unitSystem);
+      const eventIds = effectiveCookingEventIds(r);
       return {
         recipeId: r.recipeId,
         scaleFactor: nextScale,
         ...(nextUnit ? { unitSystem: nextUnit } : {}),
         colorIndex: r.colorIndex,
-        ...(r.cookingEventId ? { cookingEventId: r.cookingEventId } : {}),
+        ...(eventIds[0] ? { cookingEventId: eventIds[0] } : {}),
+        ...(eventIds.length > 0 ? { cookingEventIds: eventIds } : {}),
+        ...(r.alreadyCooked ? { alreadyCooked: true } : {}),
+        ...(r.loggedCooked ? { loggedCooked: true } : {}),
       };
     }),
   };

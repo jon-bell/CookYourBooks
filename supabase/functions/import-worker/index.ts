@@ -2148,11 +2148,31 @@ async function processMulticookPlanJob(
 
   if (result.errorKind === 'RATE_LIMIT' || result.errorKind === 'NETWORK' || result.errorKind === 'TIMEOUT') {
     const nextState = job.attempts < MAX_TRANSIENT_RETRIES ? 'PENDING' : 'FAILED';
-    await failMulticookPlan(job, claimToken, result.errorKind, result.errorMessage ?? result.errorKind, result.latencyMs, nextState, log);
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+    await failMulticookPlan(
+      job,
+      claimToken,
+      result.errorKind,
+      result.errorMessage ?? result.errorKind,
+      result.latencyMs,
+      nextState,
+      log,
+      { promptTokens: result.promptTokens, completionTokens: result.completionTokens, costUsdMicros: cost },
+    );
     return 'FAILED';
   }
   if (result.errorKind !== 'OK') {
-    await failMulticookPlan(job, claimToken, result.errorKind, result.errorMessage ?? result.errorKind, result.latencyMs, 'FAILED', log);
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+    await failMulticookPlan(
+      job,
+      claimToken,
+      result.errorKind,
+      result.errorMessage ?? result.errorKind,
+      result.latencyMs,
+      'FAILED',
+      log,
+      { promptTokens: result.promptTokens, completionTokens: result.completionTokens, costUsdMicros: cost },
+    );
     return 'FAILED';
   }
 
@@ -2162,8 +2182,13 @@ async function processMulticookPlanJob(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const nextState = job.attempts < MAX_PARSE_RETRIES ? 'PENDING' : 'FAILED';
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
     log.warn('multicook plan parse error', { message: msg, next_state: nextState });
-    await failMulticookPlan(job, claimToken, 'PARSE', msg, result.latencyMs, nextState, log);
+    await failMulticookPlan(job, claimToken, 'PARSE', msg, result.latencyMs, nextState, log, {
+      promptTokens: result.promptTokens,
+      completionTokens: result.completionTokens,
+      costUsdMicros: cost,
+    });
     return 'FAILED';
   }
 
@@ -2198,6 +2223,7 @@ async function failMulticookPlan(
   latencyMs: number,
   nextState: 'PENDING' | 'FAILED',
   log: ReturnType<typeof makeLog>,
+  usage?: { promptTokens: number; completionTokens: number; costUsdMicros: number },
 ): Promise<void> {
   const { error } = await supabase.rpc('multicook_plan_fail', {
     p_job_id: job.id,
@@ -2208,6 +2234,9 @@ async function failMulticookPlan(
       error_kind: errorKind,
       error_message: errorMessage,
       latency_ms: latencyMs,
+      prompt_tokens: usage?.promptTokens ?? 0,
+      completion_tokens: usage?.completionTokens ?? 0,
+      cost_usd_micros: usage?.costUsdMicros ?? 0,
     },
     p_next_state: nextState,
   });

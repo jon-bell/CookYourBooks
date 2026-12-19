@@ -1013,7 +1013,8 @@ extension SupabaseClient {
             "p_session_id": sessionId,
             "p_provider": prefs.provider.rawValue,
             "p_model": prefs.effectiveModel,
-            "p_prompt": prefs.prompt,
+            // Always use the server's Multicook prompt rather than any saved rewrite prompt.
+            "p_prompt": "",
             "p_user_note": userNote,
             "p_fingerprint": fingerprint,
             "p_input_payload_json": payloadObj,

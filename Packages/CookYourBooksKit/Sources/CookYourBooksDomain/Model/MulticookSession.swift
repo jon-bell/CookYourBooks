@@ -38,23 +38,64 @@ public struct MulticookRecipeEntry: Sendable, Codable, Hashable, Identifiable {
     public let unitSystem: UnitSystem?
     public let colorIndex: Int
     public let cookingEventId: String?
+    public let cookingEventIds: [String]?
+    public let alreadyCooked: Bool?
+    public let loggedCooked: Bool?
+
+    public var effectiveCookingEventIds: [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        for raw in cookingEventIds ?? [] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                out.append(trimmed)
+            }
+        }
+        if let legacy = cookingEventId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty,
+           seen.insert(legacy).inserted
+        {
+            out.append(legacy)
+        }
+        return out
+    }
 
     public init(
         recipeId: String,
         scaleFactor: Double = 1.0,
         unitSystem: UnitSystem? = nil,
         colorIndex: Int = 0,
-        cookingEventId: String? = nil
+        cookingEventId: String? = nil,
+        cookingEventIds: [String]? = nil,
+        alreadyCooked: Bool? = nil,
+        loggedCooked: Bool? = nil
     ) {
         self.recipeId = recipeId
         self.scaleFactor = scaleFactor.isFinite && scaleFactor > 0 ? scaleFactor : 1.0
         self.unitSystem = unitSystem
         self.colorIndex = ((colorIndex % 6) + 6) % 6
-        self.cookingEventId = cookingEventId
+        var normalized: [String] = []
+        var seen: Set<String> = []
+        for raw in cookingEventIds ?? [] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                normalized.append(trimmed)
+            }
+        }
+        if let legacy = cookingEventId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty,
+           seen.insert(legacy).inserted
+        {
+            normalized.append(legacy)
+        }
+        self.cookingEventId = normalized.first
+        self.cookingEventIds = normalized.isEmpty ? nil : normalized
+        self.alreadyCooked = (alreadyCooked == true) ? true : nil
+        self.loggedCooked = (loggedCooked == true) ? true : nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case recipeId, scaleFactor, unitSystem, colorIndex, cookingEventId
+        case recipeId, scaleFactor, unitSystem, colorIndex, cookingEventId, cookingEventIds, alreadyCooked, loggedCooked
     }
 
     public init(from decoder: Decoder) throws {
@@ -64,13 +105,31 @@ public struct MulticookRecipeEntry: Sendable, Codable, Hashable, Identifiable {
         let unitSystem = try? c.decodeIfPresent(UnitSystem.self, forKey: .unitSystem)
         let colorIndex = (try? c.decodeIfPresent(Int.self, forKey: .colorIndex)) ?? 0
         let cookingEventId = try? c.decodeIfPresent(String.self, forKey: .cookingEventId)
+        let cookingEventIds = try? c.decodeIfPresent([String].self, forKey: .cookingEventIds)
+        let alreadyCooked = try? c.decodeIfPresent(Bool.self, forKey: .alreadyCooked)
+        let loggedCooked = try? c.decodeIfPresent(Bool.self, forKey: .loggedCooked)
         self.init(
             recipeId: recipeId,
             scaleFactor: scale,
             unitSystem: unitSystem,
             colorIndex: colorIndex,
-            cookingEventId: cookingEventId
+            cookingEventId: cookingEventId,
+            cookingEventIds: cookingEventIds,
+            alreadyCooked: alreadyCooked,
+            loggedCooked: loggedCooked
         )
+    }
+}
+
+public struct MulticookCalendarRecipeLink: Sendable, Hashable {
+    public let recipeId: String
+    public let cookingEventIds: [String]
+    public let alreadyCooked: Bool
+
+    public init(recipeId: String, cookingEventIds: [String], alreadyCooked: Bool) {
+        self.recipeId = recipeId
+        self.cookingEventIds = cookingEventIds
+        self.alreadyCooked = alreadyCooked
     }
 }
 
@@ -302,7 +361,9 @@ public struct MulticookSession: Sendable, Codable, Hashable, Identifiable {
         _ recipeId: String,
         scaleFactor: Double = 1.0,
         unitSystem: UnitSystem? = nil,
-        cookingEventId: String? = nil
+        cookingEventId: String? = nil,
+        cookingEventIds: [String]? = nil,
+        alreadyCooked: Bool? = nil
     ) -> MulticookSession {
         guard !recipes.contains(where: { $0.recipeId == recipeId }) else { return self }
         let entry = MulticookRecipeEntry(
@@ -310,9 +371,65 @@ public struct MulticookSession: Sendable, Codable, Hashable, Identifiable {
             scaleFactor: scaleFactor,
             unitSystem: unitSystem,
             colorIndex: nextColorIndex(),
-            cookingEventId: cookingEventId
+            cookingEventId: cookingEventId,
+            cookingEventIds: cookingEventIds,
+            alreadyCooked: alreadyCooked
         )
         return updating(recipes: recipes + [entry])
+    }
+
+    public func reconcilingCalendarLinks(_ links: [MulticookCalendarRecipeLink]) -> MulticookSession {
+        var linkByRecipe: [String: MulticookCalendarRecipeLink] = [:]
+        for link in links {
+            linkByRecipe[link.recipeId] = link
+        }
+
+        var changed = false
+        var nextRecipes: [MulticookRecipeEntry] = recipes.map { entry in
+            guard let link = linkByRecipe[entry.recipeId] else { return entry }
+            let prevIds = entry.effectiveCookingEventIds
+            var seen: Set<String> = []
+            let nextIds = link.cookingEventIds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            let nextAlreadyCooked = (entry.loggedCooked == true) ? false : (link.alreadyCooked && nextIds.isEmpty)
+            let prevAlreadyCooked = entry.alreadyCooked == true
+            if prevIds == nextIds && prevAlreadyCooked == nextAlreadyCooked {
+                return entry
+            }
+            changed = true
+            return MulticookRecipeEntry(
+                recipeId: entry.recipeId,
+                scaleFactor: entry.scaleFactor,
+                unitSystem: entry.unitSystem,
+                colorIndex: entry.colorIndex,
+                cookingEventIds: nextIds.isEmpty ? nil : nextIds,
+                alreadyCooked: nextAlreadyCooked ? true : nil,
+                loggedCooked: entry.loggedCooked
+            )
+        }
+
+        var existingIds = Set(nextRecipes.map(\.recipeId))
+        for link in links where !existingIds.contains(link.recipeId) {
+            existingIds.insert(link.recipeId)
+            var seen: Set<String> = []
+            let nextIds = link.cookingEventIds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            let nextAlreadyCooked = link.alreadyCooked && nextIds.isEmpty
+            let used = Set(nextRecipes.map { $0.colorIndex % 6 })
+            let color = (0..<6).first(where: { !used.contains($0) }) ?? (nextRecipes.count % 6)
+            changed = true
+            nextRecipes.append(MulticookRecipeEntry(
+                recipeId: link.recipeId,
+                scaleFactor: 1.0,
+                colorIndex: color,
+                cookingEventIds: nextIds.isEmpty ? nil : nextIds,
+                alreadyCooked: nextAlreadyCooked ? true : nil
+            ))
+        }
+
+        return changed ? updating(recipes: nextRecipes) : self
     }
 
     public func removingRecipe(_ recipeId: String) -> MulticookSession {
@@ -340,7 +457,10 @@ public struct MulticookSession: Sendable, Codable, Hashable, Identifiable {
                 scaleFactor: scaleFactor ?? entry.scaleFactor,
                 unitSystem: unitSystem ?? entry.unitSystem,
                 colorIndex: entry.colorIndex,
-                cookingEventId: entry.cookingEventId
+                cookingEventId: entry.cookingEventId,
+                cookingEventIds: entry.cookingEventIds,
+                alreadyCooked: entry.alreadyCooked,
+                loggedCooked: entry.loggedCooked
             )
         }
         return updating(recipes: next)

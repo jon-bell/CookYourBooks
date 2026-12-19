@@ -100,8 +100,15 @@ test.describe('Multicook', () => {
     // Switch to Overlaid Steps Timeline tab
     await page.getByRole('tab', { name: /Overlaid Steps/i }).click();
     const timeline = page.getByTestId('multicook-timeline');
-    await expect(timeline.getByText(/1\. Preheat & Prep/)).toBeVisible();
-    await expect(timeline.getByText(/2\. Start Early/)).toBeVisible();
+    await expect(timeline.getByText(/Preheat & Prep/).first()).toBeVisible();
+    await expect(timeline.getByText(/Start Early/).first()).toBeVisible();
+
+    // Intra-recipe dependencies must be preserved: Apple Crisp step 2 (bowl prep) precedes step 3 (45m bake)
+    const timelineText = (await timeline.textContent()) ?? '';
+    expect(timelineText.indexOf('toss the sliced apples')).toBeGreaterThan(-1);
+    expect(timelineText.indexOf('Bake for 40 to 45 minutes')).toBeGreaterThan(
+      timelineText.indexOf('toss the sliced apples'),
+    );
 
     // Start a shared timer from a timeline step chip and verify the bottom timer bar renders it
     await timeline.getByRole('button', { name: /⏱ 45m/ }).click();

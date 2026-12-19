@@ -54,9 +54,8 @@ export function useSaveMulticookSession() {
       await multicookSessionRepo(user!.id).save(session);
       return session;
     },
-    onMutate: async (nextSession) => {
+    onMutate: (nextSession) => {
       const key = ['multicook', 'session', user?.id, nextSession.id] as const;
-      await qc.cancelQueries({ queryKey: key });
       const prev = qc.getQueryData<MulticookSessionRecord | undefined>(key);
       qc.setQueryData<MulticookSessionRecord | undefined>(key, (old) =>
         old
@@ -70,6 +69,7 @@ export function useSaveMulticookSession() {
               }
             : old,
       );
+      void qc.cancelQueries({ queryKey: key });
       return { prev, key };
     },
     onError: (_err, _next, ctx) => {

@@ -44,39 +44,48 @@ struct CookSessionView: View {
         }
         .cookingSheetSize(width: 720, height: 640)
         .task(id: dateISO) { hydrate() }
+        .onChange(of: model.lastSyncReport) { _, _ in hydrate() }
     }
 
     private func hydrate() {
         guard let repo = model.repository else { return }
         let ownerId = model.currentOwnerId
-        let dayEvents = ((try? repo.listCookingEvents(ownerId: ownerId, status: .planned)) ?? [])
+        let dayEvents = ((try? repo.listCookingEvents(ownerId: ownerId)) ?? [])
             .filter { $0.eventDate == dateISO }
 
-        var seen: Set<String> = []
-        let plannedEntries: [MulticookRecipeEntry] = dayEvents.compactMap { ev in
-            guard let rid = ev.recipeId, seen.insert(rid).inserted else { return nil }
-            let linkedEventId = (ev.ownerId == ownerId && ev.sharedWithHouseholdId == nil) ? ev.id : nil
-            return MulticookRecipeEntry(
+        var order: [String] = []
+        var plannedByRecipe: [String: [String]] = [:]
+        var hasOwnedCooked: Set<String> = []
+
+        for ev in dayEvents {
+            guard let rid = ev.recipeId else { continue }
+            if plannedByRecipe[rid] == nil {
+                plannedByRecipe[rid] = []
+                order.append(rid)
+            }
+            let isOwned = ev.ownerId == ownerId && ev.sharedWithHouseholdId == nil
+            if isOwned {
+                if ev.status == .planned {
+                    plannedByRecipe[rid, default: []].append(ev.id)
+                } else if ev.status == .cooked {
+                    hasOwnedCooked.insert(rid)
+                }
+            }
+        }
+
+        let links: [MulticookCalendarRecipeLink] = order.map { rid in
+            let plannedIds = plannedByRecipe[rid] ?? []
+            return MulticookCalendarRecipeLink(
                 recipeId: rid,
-                scaleFactor: 1.0,
-                colorIndex: (seen.count - 1) % 6,
-                cookingEventId: linkedEventId
+                cookingEventIds: plannedIds,
+                alreadyCooked: plannedIds.isEmpty && hasOwnedCooked.contains(rid)
             )
         }
 
         if let existing = try? repo.findMulticookSession(ownerId: ownerId, plannedDate: dateISO) {
-            var updated = existing
-            var changed = false
-            for entry in plannedEntries where !updated.recipes.contains(where: { $0.recipeId == entry.recipeId }) {
-                updated = updated.addingRecipe(
-                    entry.recipeId,
-                    scaleFactor: entry.scaleFactor,
-                    cookingEventId: entry.cookingEventId
-                )
-                changed = true
-            }
-            if changed {
-                try? repo.saveMulticookSession(updated, ownerId: ownerId)
+            let reconciled = existing.reconcilingCalendarLinks(links)
+            if reconciled != existing {
+                try? repo.saveMulticookSession(reconciled, ownerId: ownerId)
                 model.syncCookingChanges()
             }
             sessionId = existing.id
@@ -84,9 +93,19 @@ struct CookSessionView: View {
             return
         }
 
-        guard !plannedEntries.isEmpty else {
+        guard !links.isEmpty else {
             isEmptyDay = true
             return
+        }
+
+        let initialEntries: [MulticookRecipeEntry] = links.enumerated().map { idx, link in
+            MulticookRecipeEntry(
+                recipeId: link.recipeId,
+                scaleFactor: 1.0,
+                colorIndex: idx % 6,
+                cookingEventIds: link.cookingEventIds.isEmpty ? nil : link.cookingEventIds,
+                alreadyCooked: link.alreadyCooked ? true : nil
+            )
         }
 
         let created = MulticookSession(
@@ -94,7 +113,7 @@ struct CookSessionView: View {
             title: "Cook Session · \(CookingDay.display(dateISO))",
             status: .active,
             plannedDate: dateISO,
-            recipes: plannedEntries
+            recipes: initialEntries
         )
         try? repo.saveMulticookSession(created, ownerId: ownerId)
         model.syncCookingChanges()

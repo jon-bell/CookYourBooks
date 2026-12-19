@@ -2,6 +2,7 @@ import {
   buildMulticookAIPayload,
   buildMulticookOverlay,
   createRegistry,
+  effectiveCookingEventIds,
   formatDurationClock,
   formatQuantity,
   isMeasured,
@@ -9,6 +10,7 @@ import {
   type MulticookPhase,
   type MulticookSession,
   type MulticookSessionStatus,
+  type OverlayStep,
   StandardConversions,
   type UnitSystem,
   withMulticookProgressToggled,
@@ -27,6 +29,7 @@ import { mealSlotLabel } from '../cooking/format.js';
 import { useLogCook, useMarkCooked } from '../cooking/queries.js';
 import { useGlobalConversionRules, useHouseConversionRules } from '../data/conversions.js';
 import { useRecipesByIds, useRecipeSummaries } from '../data/queries.js';
+import { cookingEventRepo } from '../data/repos.js';
 import type { MulticookSessionRecord } from '../local/repositories.js';
 import { useSync } from '../local/SyncProvider.js';
 import { cancelMulticookPlan, kickMulticookPlan, startMulticookPlan } from './api.js';
@@ -38,19 +41,19 @@ type WorkspaceTab = 'prep' | 'steps' | 'recipes';
 
 const PHASE_LABELS: Record<MulticookPhase, { title: string; subtitle: string }> = {
   PREHEAT_AND_PREP: {
-    title: '1. Preheat & Prep',
+    title: 'Preheat & Prep',
     subtitle: 'Get heat going and knock out chopping & measuring upfront',
   },
   LONG_COOK: {
-    title: '2. Start Early (Long / Passive)',
+    title: 'Start Early (Long / Passive)',
     subtitle: 'Bakes, roasts, and simmers that run while you cook the rest',
   },
   ACTIVE_COOK: {
-    title: '3. Active Cooking',
+    title: 'Active Cooking',
     subtitle: 'Hands-on stovetop, assembly, and shorter steps',
   },
   FINISH_AND_SERVE: {
-    title: '4. Finish & Serve',
+    title: 'Finish & Serve',
     subtitle: 'Rest, garnish, and land everything warm together',
   },
 };
@@ -71,7 +74,7 @@ interface Props {
 export function MulticookWorkspace({ session, onDelete }: Props) {
   const { user } = useAuth();
   const toast = useToast();
-  const { syncNow } = useSync();
+  const { flushOutbox } = useSync();
   const isReadOnly = session.ownerId !== user?.id;
 
   const [tab, setTab] = useState<WorkspaceTab>('prep');
@@ -83,6 +86,18 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
   const [aiNote, setAiNote] = useState('');
   const [aiStarting, setAiStarting] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [optimisticSession, setOptimisticSession] = useState<{
+    id: string;
+    baseUpdatedAt: number;
+    session: MulticookSession;
+  } | null>(null);
+
+  const liveSession: MulticookSessionRecord =
+    optimisticSession &&
+    optimisticSession.id === session.id &&
+    optimisticSession.baseUpdatedAt === session.updatedAt
+      ? { ...session, ...optimisticSession.session }
+      : session;
 
   // Meta edit fields (seeded when user opens Plan details)
   const [draftTitle, setDraftTitle] = useState(session.title);
@@ -115,7 +130,7 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
   const logCook = useLogCook();
 
   const recipeIds = useMemo(() => session.recipes.map((r) => r.recipeId), [session.recipes]);
-  const { data: loadedRecipes = [] } = useRecipesByIds(recipeIds);
+  const { data: loadedRecipes = [], isLoading: recipesLoading } = useRecipesByIds(recipeIds);
   const { data: recipeSummaryMap } = useRecipeSummaries(recipeIds);
   const { data: houseRules = [] } = useHouseConversionRules();
   const { data: globalRules = [] } = useGlobalConversionRules();
@@ -143,6 +158,13 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
   );
 
   const recipesById = useMemo(() => new Map(loadedRecipes.map((r) => [r.id, r])), [loadedRecipes]);
+  const unavailableRecipeIds = useMemo(
+    () =>
+      recipesLoading
+        ? []
+        : session.recipes.filter((r) => !recipesById.has(r.recipeId)).map((r) => r.recipeId),
+    [recipesLoading, session.recipes, recipesById],
+  );
   const collectionIdByRecipeId = useMemo(() => {
     const map = new Map<string, string>();
     if (recipeSummaryMap) {
@@ -180,24 +202,29 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
   const timers = useMultiTimers(`cyb:multicook:timers:${session.id}`);
 
   const checkedMise = useMemo(
-    () => new Set(session.progressState.checkedMiseKeys),
-    [session.progressState.checkedMiseKeys],
+    () => new Set(liveSession.progressState.checkedMiseKeys),
+    [liveSession.progressState.checkedMiseKeys],
   );
   const checkedIngredients = useMemo(
-    () => new Set(session.progressState.checkedIngredientKeys),
-    [session.progressState.checkedIngredientKeys],
+    () => new Set(liveSession.progressState.checkedIngredientKeys),
+    [liveSession.progressState.checkedIngredientKeys],
   );
   const checkedEquipment = useMemo(
-    () => new Set(session.progressState.checkedEquipmentKeys),
-    [session.progressState.checkedEquipmentKeys],
+    () => new Set(liveSession.progressState.checkedEquipmentKeys),
+    [liveSession.progressState.checkedEquipmentKeys],
   );
   const completedSteps = useMemo(
-    () => new Set(session.progressState.completedStepKeys),
-    [session.progressState.completedStepKeys],
+    () => new Set(liveSession.progressState.completedStepKeys),
+    [liveSession.progressState.completedStepKeys],
   );
 
   function persist(next: MulticookSession) {
     if (isReadOnly) return;
+    setOptimisticSession({
+      id: session.id,
+      baseUpdatedAt: session.updatedAt,
+      session: next,
+    });
     saveSession.mutate(next);
   }
 
@@ -232,9 +259,9 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
     if (isReadOnly || overlay.preparedRecipes.length === 0) return;
     setAiStarting(true);
     try {
-      // Ensure latest session state is pushed before worker runs
+      // Ensure latest session state is flushed directly to Postgres before starting the AI job
       await saveSession.mutateAsync(session);
-      await syncNow();
+      await flushOutbox();
       const payload = buildMulticookAIPayload(session, overlay);
       await startMulticookPlan({
         sessionId: session.id,
@@ -265,33 +292,111 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
   }
 
   async function handleFinishAndLogAll() {
-    if (isReadOnly || finishing) return;
+    if (isReadOnly || finishing || recipesLoading || unavailableRecipeIds.length > 0) return;
+    const ownerId = user?.id;
+    if (!ownerId) return;
     setFinishing(true);
     try {
       const dateISO = session.plannedDate ?? todayISO();
+      const eventRepo = cookingEventRepo(ownerId);
+      const updatedRecipes = [...session.recipes];
+      const failures: string[] = [];
+      let loggedCount = 0;
+
       for (const { entry, recipe } of overlay.preparedRecipes) {
-        if (entry.cookingEventId) {
-          await markCooked.mutateAsync({ id: entry.cookingEventId, recipe });
-        } else {
-          await logCook.mutateAsync({
-            recipe,
-            date: dateISO,
-            mealSlot: session.mealSlot,
-            occasionNote: session.title || undefined,
-          });
+        if (entry.alreadyCooked || entry.loggedCooked) continue;
+        try {
+          const linkedIds = effectiveCookingEventIds(entry);
+          if (linkedIds.length > 0) {
+            const inspected = await eventRepo.inspectLinkedEvents(linkedIds);
+            if (inspected.plannedIds.length > 0) {
+              for (const eventId of inspected.plannedIds) {
+                await markCooked.mutateAsync({ id: eventId, recipe });
+              }
+              loggedCount += 1;
+            } else if (!inspected.hasCooked) {
+              await logCook.mutateAsync({
+                recipe,
+                date: dateISO,
+                mealSlot: session.mealSlot,
+                occasionNote: session.title || undefined,
+              });
+              loggedCount += 1;
+            }
+          } else {
+            await logCook.mutateAsync({
+              recipe,
+              date: dateISO,
+              mealSlot: session.mealSlot,
+              occasionNote: session.title || undefined,
+            });
+            loggedCount += 1;
+          }
+          const idx = updatedRecipes.findIndex((r) => r.recipeId === entry.recipeId);
+          if (idx >= 0) {
+            const cur = updatedRecipes[idx]!;
+            updatedRecipes[idx] = { ...cur, loggedCooked: true };
+          }
+        } catch (err) {
+          failures.push(
+            `${recipe.title}: ${err instanceof Error ? err.message : 'could not log cook'}`,
+          );
         }
       }
-      await saveSession.mutateAsync({ ...session, status: 'COMPLETED' });
-      toast.showToast(
-        `Logged ${overlay.preparedRecipes.length} ${overlay.preparedRecipes.length === 1 ? 'recipe' : 'recipes'} as cooked!`,
-        'success',
-      );
+
+      if (failures.length === 0) {
+        await saveSession.mutateAsync({
+          ...session,
+          recipes: updatedRecipes,
+          status: 'COMPLETED',
+        });
+        toast.showToast(
+          loggedCount > 0
+            ? `Logged ${loggedCount} ${loggedCount === 1 ? 'recipe' : 'recipes'} as cooked!`
+            : 'Marked Multicook session completed.',
+          'success',
+        );
+      } else {
+        await saveSession.mutateAsync({
+          ...session,
+          recipes: updatedRecipes,
+        });
+        toast.showToast(`Some recipes could not be logged: ${failures.join('; ')}`, 'warn');
+      }
     } catch (err) {
       toast.showToast(err instanceof Error ? err.message : 'Could not log cooked recipes', 'warn');
     } finally {
       setFinishing(false);
     }
   }
+
+  function handleRemoveUnavailableRecipes() {
+    if (isReadOnly || unavailableRecipeIds.length === 0) return;
+    let next: MulticookSession = session;
+    for (const id of unavailableRecipeIds) {
+      next = withMulticookRecipeRemoved(next, id);
+    }
+    persist(next);
+  }
+
+  const pendingFinishCount = useMemo(
+    () =>
+      overlay.preparedRecipes.filter((p) => !p.entry.alreadyCooked && !p.entry.loggedCooked).length,
+    [overlay.preparedRecipes],
+  );
+
+  const deterministicPhaseRuns = useMemo(() => {
+    const runs: Array<{ phase: MulticookPhase; steps: OverlayStep[] }> = [];
+    for (const step of overlay.timeline) {
+      const last = runs[runs.length - 1];
+      if (last && last.phase === step.phase) {
+        last.steps.push(step);
+      } else {
+        runs.push({ phase: step.phase, steps: [step] });
+      }
+    }
+    return runs;
+  }, [overlay.timeline]);
 
   const aiPlanStale = Boolean(
     session.aiPlan &&
@@ -424,11 +529,15 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                   <button
                     type="button"
                     onClick={() => void handleFinishAndLogAll()}
-                    disabled={finishing}
+                    disabled={finishing || recipesLoading || unavailableRecipeIds.length > 0}
                     data-testid="mark-all-cooked"
                     className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    {finishing ? 'Logging…' : 'Finish & Log All Cooked'}
+                    {finishing
+                      ? 'Logging…'
+                      : pendingFinishCount > 0
+                        ? 'Finish & Log All Cooked'
+                        : 'Complete Session'}
                   </button>
                 )}
                 {session.status === 'COMPLETED' && (
@@ -438,6 +547,12 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                       persist({
                         ...session,
                         status: 'ACTIVE',
+                        recipes: session.recipes.map((r) => ({
+                          recipeId: r.recipeId,
+                          scaleFactor: r.scaleFactor,
+                          ...(r.unitSystem ? { unitSystem: r.unitSystem } : {}),
+                          colorIndex: r.colorIndex,
+                        })),
                         progressState: {
                           checkedMiseKeys: [],
                           checkedIngredientKeys: [],
@@ -626,6 +741,27 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {/* Unavailable / deleted recipes warning */}
+        {unavailableRecipeIds.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs text-amber-950 dark:text-amber-100">
+            <span>
+              {unavailableRecipeIds.length}{' '}
+              {unavailableRecipeIds.length === 1 ? 'recipe' : 'recipes'} in this session could not
+              be loaded or {unavailableRecipeIds.length === 1 ? 'was' : 'were'} deleted. Remove{' '}
+              {unavailableRecipeIds.length === 1 ? 'it' : 'them'} before finishing.
+            </span>
+            {!isReadOnly && (
+              <button
+                type="button"
+                onClick={handleRemoveUnavailableRecipes}
+                className="rounded-md bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-700"
+              >
+                Remove unavailable
+              </button>
+            )}
           </div>
         )}
 
@@ -853,7 +989,11 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                             disabled={isReadOnly}
                             onChange={() =>
                               persist(
-                                withMulticookProgressToggled(session, 'checkedMiseKeys', group.key),
+                                withMulticookProgressToggled(
+                                  liveSession,
+                                  'checkedMiseKeys',
+                                  group.key,
+                                ),
                               )
                             }
                             aria-label={`Mark ${group.displayName} ready`}
@@ -959,7 +1099,7 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                               onChange={() =>
                                 persist(
                                   withMulticookProgressToggled(
-                                    session,
+                                    liveSession,
                                     'checkedEquipmentKeys',
                                     item.key,
                                   ),
@@ -1090,7 +1230,11 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                             disabled={isReadOnly}
                             onChange={() =>
                               persist(
-                                withMulticookProgressToggled(session, 'completedStepKeys', stepKey),
+                                withMulticookProgressToggled(
+                                  liveSession,
+                                  'completedStepKeys',
+                                  stepKey,
+                                ),
                               )
                             }
                             className="mt-1 h-4 w-4 shrink-0 accent-amber-600"
@@ -1182,16 +1326,12 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                   })}
                 </div>
               ) : (
-                // Deterministic Phase-Grouped Overlaid Timeline
+                // Deterministic Dependency-Preserving Overlaid Timeline (rendered in exact topological order)
                 <div className="space-y-6">
-                  {(
-                    ['PREHEAT_AND_PREP', 'LONG_COOK', 'ACTIVE_COOK', 'FINISH_AND_SERVE'] as const
-                  ).map((phase) => {
-                    const phaseSteps = overlay.timeline.filter((s) => s.phase === phase);
-                    if (phaseSteps.length === 0) return null;
-                    const meta = PHASE_LABELS[phase];
+                  {deterministicPhaseRuns.map((run, runIdx) => {
+                    const meta = PHASE_LABELS[run.phase];
                     return (
-                      <div key={phase} className="space-y-2.5">
+                      <div key={`${run.phase}-${runIdx}`} className="space-y-2.5">
                         <div>
                           <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200">
                             {meta.title}
@@ -1201,7 +1341,7 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                           </p>
                         </div>
                         <div className="space-y-2.5">
-                          {phaseSteps.map((step) => {
+                          {run.steps.map((step) => {
                             const done = completedSteps.has(step.id);
                             const color = getMulticookColor(step.colorIndex);
                             return (
@@ -1219,7 +1359,7 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                                     onChange={() =>
                                       persist(
                                         withMulticookProgressToggled(
-                                          session,
+                                          liveSession,
                                           'completedStepKeys',
                                           step.id,
                                         ),
@@ -1381,7 +1521,7 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                                 onChange={() =>
                                   persist(
                                     withMulticookProgressToggled(
-                                      session,
+                                      liveSession,
                                       'checkedIngredientKeys',
                                       key,
                                     ),
@@ -1426,7 +1566,11 @@ export function MulticookWorkspace({ session, onDelete }: Props) {
                                 disabled={isReadOnly}
                                 onChange={() =>
                                   persist(
-                                    withMulticookProgressToggled(session, 'completedStepKeys', key),
+                                    withMulticookProgressToggled(
+                                      liveSession,
+                                      'completedStepKeys',
+                                      key,
+                                    ),
                                   )
                                 }
                                 className="mt-1 h-3.5 w-3.5 shrink-0 accent-amber-600"

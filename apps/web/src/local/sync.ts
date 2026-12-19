@@ -2221,6 +2221,36 @@ async function applyPulledEmbeddings(rows: RecipeEmbeddingRow[]): Promise<void> 
 
 // ---------- pull: multicook sessions & plan jobs ----------
 
+async function reconcileDeletedMulticookSessions(
+  remoteIds: readonly string[],
+  scopeSql: string,
+  scopeParams: readonly (string | number)[],
+): Promise<number> {
+  const db = await getLocalDb();
+  const localRows = (await db.execO<{ id: string }>(
+    `select id from multicook_sessions where deleted = 0 and ${scopeSql}`,
+    scopeParams as never[],
+  )) as Array<{ id: string }>;
+  if (localRows.length === 0) return 0;
+
+  const remoteSet = new Set(remoteIds);
+  const missingLocal = localRows.map((r) => r.id).filter((id) => !remoteSet.has(id));
+  if (missingLocal.length === 0) return 0;
+
+  const pendingRows = (await db.execO<{ entity_id: string }>(
+    `select entity_id from outbox
+      where kind in ('multicook_session_save', 'multicook_session_delete')`,
+  )) as Array<{ entity_id: string }>;
+  const pendingSet = new Set(pendingRows.map((r) => r.entity_id));
+
+  const toPurge = missingLocal.filter((id) => !pendingSet.has(id));
+  if (toPurge.length === 0) return 0;
+
+  const placeholders = toPurge.map(() => '?').join(',');
+  await db.exec(`delete from multicook_sessions where id in (${placeholders})`, toPurge);
+  return toPurge.length;
+}
+
 async function pullMulticookSessions(client: CookbooksClient, ownerId: string): Promise<number> {
   const topic = `multicook_sessions:${ownerId}`;
   const start = await getRecipeCursor(topic);
@@ -2253,7 +2283,25 @@ async function pullMulticookSessions(client: CookbooksClient, ownerId: string): 
   }
   const next = maxCursor(rows, start);
   if (next.ts !== '') await setRecipeCursor(topic, next);
-  return rows.length;
+
+  // Reconcile hard-deletes missed while offline: fetch remote ID set and drop
+  // local own sessions absent on the server (unless still queued in the outbox).
+  const remoteIdRows = await fetchAllByIdKeyset<{ id: string }>((afterId) => {
+    let q = client
+      .from('multicook_sessions')
+      .select('id')
+      .eq('owner_id', ownerId)
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+    if (afterId) q = q.gt('id', afterId);
+    return q;
+  });
+  const purged = await reconcileDeletedMulticookSessions(
+    remoteIdRows.map((r) => r.id),
+    'owner_id = ? and shared_with_household_id is null',
+    [ownerId],
+  );
+  return rows.length + purged;
 }
 
 async function pullHouseholdMulticookSessions(
@@ -2296,7 +2344,25 @@ async function pullHouseholdMulticookSessions(
   }
   const next = maxCursor(rows, start);
   if (next.ts !== '') await setRecipeCursor(topic, next);
-  return written;
+
+  const remoteIdRows = await fetchAllByIdKeyset<{ id: string }>((afterId) => {
+    let q = client
+      .from('multicook_sessions')
+      .select('id')
+      .eq('household_id', householdId)
+      .in('owner_id', [...coMemberIds])
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+    if (afterId) q = q.gt('id', afterId);
+    return q;
+  });
+  const memberPlaceholders = coMemberIds.map(() => '?').join(',');
+  const purged = await reconcileDeletedMulticookSessions(
+    remoteIdRows.map((r) => r.id),
+    `shared_with_household_id = ? and owner_id in (${memberPlaceholders})`,
+    [householdId, ...coMemberIds],
+  );
+  return written + purged;
 }
 
 async function pullMulticookPlanJobs(client: CookbooksClient, ownerId: string): Promise<number> {

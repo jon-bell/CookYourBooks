@@ -4,6 +4,8 @@ import { measured, vague } from '../model/ingredient.js';
 import { instruction } from '../model/instruction.js';
 import {
   createMulticookSession,
+  effectiveCookingEventIds,
+  withMulticookCalendarReconciled,
   withMulticookProgressToggled,
   withMulticookRecipeAdded,
   withMulticookRecipeRemoved,
@@ -15,6 +17,7 @@ import {
   buildMulticookAIPayload,
   buildMulticookOverlay,
   canonicalIngredientKey,
+  multicookPlanFingerprint,
   parseStepDurations,
 } from './multicookEngine.js';
 
@@ -288,5 +291,133 @@ describe('multicookEngine', () => {
   it('parses step duration ranges using upper bound', () => {
     const durs = parseStepDurations('Simmer for 20 to 25 minutes, then rest 5 min.');
     expect(durs.map((d) => d.seconds)).toEqual([25 * 60, 5 * 60]);
+  });
+
+  it('preserves intra-recipe step dependencies even when an ACTIVE_COOK step precedes a LONG_COOK step', () => {
+    const stew = createRecipe({
+      id: 'r-stew',
+      title: 'Beef Stew',
+      ingredients: [measured({ name: 'beef chuck', quantity: exact(2, 'pound') })],
+      instructions: [
+        instruction({ stepNumber: 1, text: 'Sear and brown the beef in oil for 8 minutes.' }),
+        instruction({
+          stepNumber: 2,
+          text: 'Pour in stock and simmer covered for 45 minutes until tender.',
+        }),
+        instruction({ stepNumber: 3, text: 'Garnish with parsley and serve.' }),
+      ],
+    });
+    const salad = createRecipe({
+      id: 'r-salad',
+      title: 'Green Salad',
+      ingredients: [measured({ name: 'lettuce', quantity: exact(1, 'head') })],
+      instructions: [
+        instruction({ stepNumber: 1, text: 'Wash and tear lettuce in a large bowl.' }),
+        instruction({ stepNumber: 2, text: 'Toss with dressing and serve.' }),
+      ],
+    });
+
+    const session = createMulticookSession({ recipeIds: [stew.id, salad.id] });
+    const overlay = buildMulticookOverlay(
+      session.recipes,
+      new Map([
+        [stew.id, stew],
+        [salad.id, salad],
+      ]),
+    );
+
+    const stewSteps = overlay.timeline
+      .filter((s) => s.recipeId === stew.id)
+      .map((s) => s.stepNumber);
+    expect(stewSteps).toEqual([1, 2, 3]);
+
+    const saladSteps = overlay.timeline
+      .filter((s) => s.recipeId === salad.id)
+      .map((s) => s.stepNumber);
+    expect(saladSteps).toEqual([1, 2]);
+
+    // Step 1 (ACTIVE_COOK) must strictly precede Step 2 (LONG_COOK)
+    const idxBrown = overlay.timeline.findIndex(
+      (s) => s.recipeId === stew.id && s.stepNumber === 1,
+    );
+    const idxSimmer = overlay.timeline.findIndex(
+      (s) => s.recipeId === stew.id && s.stepNumber === 2,
+    );
+    expect(idxBrown).toBeGreaterThanOrEqual(0);
+    expect(idxSimmer).toBeGreaterThan(idxBrown);
+  });
+
+  it('reconciles calendar event links retaining multiple planned events and alreadyCooked state', () => {
+    const initial = createMulticookSession({
+      title: 'Tuesday',
+      plannedDate: '2026-07-20',
+      recipes: [{ recipeId: 'r1', scaleFactor: 1, colorIndex: 0, cookingEventId: 'ev-old' }],
+    });
+    expect(effectiveCookingEventIds(initial.recipes[0]!)).toEqual(['ev-old']);
+
+    const reconciled = withMulticookCalendarReconciled(initial, [
+      { recipeId: 'r1', cookingEventIds: ['ev-breakfast', 'ev-dinner'], alreadyCooked: false },
+      { recipeId: 'r2', cookingEventIds: [], alreadyCooked: true },
+    ]);
+
+    expect(reconciled.recipes).toHaveLength(2);
+    expect(effectiveCookingEventIds(reconciled.recipes[0]!)).toEqual(['ev-breakfast', 'ev-dinner']);
+    expect(reconciled.recipes[0]?.alreadyCooked).toBeUndefined();
+    expect(reconciled.recipes[1]?.alreadyCooked).toBe(true);
+    expect(effectiveCookingEventIds(reconciled.recipes[1]!)).toEqual([]);
+
+    // Reconciling with identical links is a referential no-op
+    expect(
+      withMulticookCalendarReconciled(reconciled, [
+        { recipeId: 'r1', cookingEventIds: ['ev-breakfast', 'ev-dinner'], alreadyCooked: false },
+        { recipeId: 'r2', cookingEventIds: [], alreadyCooked: true },
+      ]),
+    ).toBe(reconciled);
+  });
+
+  it('produces a deterministic canonical v2 fingerprint sensitive to recipe content edits', () => {
+    const recipeA = createRecipe({
+      id: 'fp-r1',
+      title: 'Simple Cake',
+      equipment: ['9-inch pan'],
+      ingredients: [measured({ name: 'sugar', quantity: exact(1, 'cup'), preparation: 'sifted' })],
+      instructions: [
+        instruction({
+          stepNumber: 1,
+          text: 'Bake at 350F for 30 minutes.',
+          temperature: { value: 350, unit: 'FAHRENHEIT' },
+        }),
+      ],
+    });
+    const recipeEditedAmount = createRecipe({
+      ...recipeA,
+      ingredients: [measured({ name: 'sugar', quantity: exact(2, 'cup'), preparation: 'sifted' })],
+    });
+    const recipeEditedTemp = createRecipe({
+      ...recipeA,
+      instructions: [
+        instruction({
+          stepNumber: 1,
+          text: 'Bake at 350F for 30 minutes.',
+          temperature: { value: 375, unit: 'FAHRENHEIT' },
+        }),
+      ],
+    });
+
+    const entries = [{ recipeId: 'fp-r1', scaleFactor: 1, colorIndex: 0 }] as const;
+    const fpBase = multicookPlanFingerprint(entries, new Map([[recipeA.id, recipeA]]));
+    const fpAmt = multicookPlanFingerprint(
+      entries,
+      new Map([[recipeEditedAmount.id, recipeEditedAmount]]),
+    );
+    const fpTemp = multicookPlanFingerprint(
+      entries,
+      new Map([[recipeEditedTemp.id, recipeEditedTemp]]),
+    );
+
+    expect(fpBase).toBe('v2:84b68652a7011248');
+    expect(fpAmt).not.toBe(fpBase);
+    expect(fpTemp).not.toBe(fpBase);
+    expect(fpAmt).not.toBe(fpTemp);
   });
 });

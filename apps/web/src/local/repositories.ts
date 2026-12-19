@@ -1739,13 +1739,42 @@ export class LocalCookingEventRepository implements CookingEventRepository {
     await enqueue({ kind: 'cooking_event_save', entity_id: event.id });
   }
 
+  /** Inspect linked cooking event IDs owned by this user to see which are still PLANNED vs already COOKED. */
+  async inspectLinkedEvents(
+    ids: readonly string[],
+  ): Promise<{ plannedIds: string[]; hasCooked: boolean }> {
+    const unique = [...new Set(ids.filter((id) => id.trim().length > 0))];
+    if (unique.length === 0) return { plannedIds: [], hasCooked: false };
+    const db = await getLocalDb();
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = (await db.execO<{ id: string; status: string }>(
+      `select id, status
+         from cooking_events
+        where deleted = 0
+          and owner_id = ?
+          and id in (${placeholders})`,
+      [this.ownerId, ...unique],
+    )) as Array<{ id: string; status: string }>;
+    const statusById = new Map(rows.map((r) => [r.id, r.status]));
+    const plannedIds = unique.filter((id) => statusById.get(id) === 'PLANNED');
+    const hasCooked = unique.some((id) => statusById.get(id) === 'COOKED');
+    return { plannedIds, hasCooked };
+  }
+
   /** PLANNED -> COOKED, capturing the recipe snapshot at cook time. */
   async markCooked(id: string, snapshot: RecipeSnapshot): Promise<void> {
     const db = await getLocalDb();
+    const existing = (await db.execO<{ id: string }>(
+      `select id from cooking_events
+        where id = ? and owner_id = ? and status = 'PLANNED' and deleted = 0
+        limit 1`,
+      [id, this.ownerId],
+    )) as Array<{ id: string }>;
+    if (existing.length === 0) return;
     await db.exec(
       `update cooking_events
-          set status = 'COOKED', recipe_snapshot = ?, updated_at = ?, deleted = 0
-        where id = ? and owner_id = ?`,
+          set status = 'COOKED', recipe_snapshot = ?, updated_at = ?
+        where id = ? and owner_id = ? and status = 'PLANNED' and deleted = 0`,
       [JSON.stringify(snapshot), now(), id, this.ownerId],
     );
     await enqueue({ kind: 'cooking_event_save', entity_id: id });

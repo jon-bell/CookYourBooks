@@ -1,8 +1,9 @@
 import {
   createMulticookSession,
   type MealSlot,
+  type MulticookCalendarRecipeLink,
   type MulticookRecipeEntry,
-  withMulticookRecipeAdded,
+  withMulticookCalendarReconciled,
 } from '@cookyourbooks/domain';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
@@ -40,26 +41,53 @@ export function CookSessionPage() {
   const { mutateAsync: saveMulticookSession } = useSaveMulticookSession();
   const hydratedKeyRef = useRef<string>('');
 
-  const recipeEntries = useMemo(() => {
-    const seen = new Set<string>();
-    const out: MulticookRecipeEntry[] = [];
+  const { calendarLinks, recipeEntries } = useMemo(() => {
+    const byRecipe = new Map<string, { plannedEventIds: string[]; hasOwnedCooked: boolean }>();
+    const order: string[] = [];
     for (const e of entries) {
-      if (!e.recipeId || seen.has(e.recipeId)) continue;
-      seen.add(e.recipeId);
-      out.push({
-        recipeId: e.recipeId,
-        scaleFactor: 1,
-        colorIndex: out.length % 6,
-        ...(e.status === 'PLANNED' ? { cookingEventId: e.id } : {}),
-      });
+      if (!e.recipeId) continue;
+      let acc = byRecipe.get(e.recipeId);
+      if (!acc) {
+        acc = { plannedEventIds: [], hasOwnedCooked: false };
+        byRecipe.set(e.recipeId, acc);
+        order.push(e.recipeId);
+      }
+      if (e.ownerId === user?.id) {
+        if (e.status === 'PLANNED') {
+          acc.plannedEventIds.push(e.id);
+        } else {
+          acc.hasOwnedCooked = true;
+        }
+      }
     }
-    return out;
-  }, [entries]);
 
-  const hydrationKey = `${user?.id ?? ''}|${day}|${slot ?? ''}|${recipeEntries.map((r) => r.recipeId).join(',')}`;
+    const links: MulticookCalendarRecipeLink[] = order.map((recipeId) => {
+      const acc = byRecipe.get(recipeId)!;
+      return {
+        recipeId,
+        cookingEventIds: acc.plannedEventIds,
+        alreadyCooked: acc.plannedEventIds.length === 0 && acc.hasOwnedCooked,
+      };
+    });
+
+    const initialEntries: MulticookRecipeEntry[] = links.map((link, idx) => ({
+      recipeId: link.recipeId,
+      scaleFactor: 1,
+      colorIndex: idx % 6,
+      ...(link.cookingEventIds[0] ? { cookingEventId: link.cookingEventIds[0] } : {}),
+      ...(link.cookingEventIds.length > 0 ? { cookingEventIds: link.cookingEventIds } : {}),
+      ...(link.alreadyCooked ? { alreadyCooked: true } : {}),
+    }));
+
+    return { calendarLinks: links, recipeEntries: initialEntries };
+  }, [entries, user?.id]);
+
+  const hydrationKey = `${user?.id ?? ''}|${day}|${slot ?? ''}|${entries
+    .map((e) => `${e.id}:${e.recipeId ?? ''}:${e.status}:${e.ownerId}`)
+    .join(',')}`;
 
   useEffect(() => {
-    if (!user || isLoading || recipeEntries.length === 0) return;
+    if (!user || isLoading || calendarLinks.length === 0) return;
     if (hydratedKeyRef.current === hydrationKey) return;
 
     const state = { cancelled: false };
@@ -68,22 +96,16 @@ export function CookSessionPage() {
       const existing = await repo.findByPlannedDate(day, slot);
       if (state.cancelled) return;
       if (existing) {
-        let next: MulticookSessionRecord = existing;
-        let changed = false;
-        for (const r of recipeEntries) {
-          if (!next.recipes.some((er) => er.recipeId === r.recipeId)) {
-            next = {
-              ...withMulticookRecipeAdded(next, r.recipeId, {
-                cookingEventId: r.cookingEventId,
-              }),
-              ownerId: existing.ownerId,
-              sharedWithHouseholdId: existing.sharedWithHouseholdId,
-              updatedAt: existing.updatedAt,
-            };
-            changed = true;
-          }
+        const reconciled = withMulticookCalendarReconciled(existing, calendarLinks);
+        if (reconciled !== existing) {
+          const next: MulticookSessionRecord = {
+            ...reconciled,
+            ownerId: existing.ownerId,
+            sharedWithHouseholdId: existing.sharedWithHouseholdId,
+            updatedAt: existing.updatedAt,
+          };
+          await saveMulticookSession(next);
         }
-        if (changed) await saveMulticookSession(next);
         if (!state.cancelled) {
           hydratedKeyRef.current = hydrationKey;
           setSessionId(existing.id);
@@ -111,7 +133,16 @@ export function CookSessionPage() {
     return () => {
       state.cancelled = true;
     };
-  }, [user, isLoading, hydrationKey, day, slot, recipeEntries, saveMulticookSession]);
+  }, [
+    user,
+    isLoading,
+    hydrationKey,
+    day,
+    slot,
+    calendarLinks,
+    recipeEntries,
+    saveMulticookSession,
+  ]);
 
   const { data: session } = useMulticookSession(sessionId);
 

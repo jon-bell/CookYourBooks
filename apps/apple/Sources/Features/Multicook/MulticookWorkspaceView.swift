@@ -76,6 +76,35 @@ struct MulticookWorkspaceView: View {
         )
     }
 
+    private var unavailableRecipeIds: [String] {
+        guard let session else { return [] }
+        return session.recipes.map(\.recipeId).filter { recipesById[$0] == nil }
+    }
+
+    private var pendingFinishCount: Int {
+        overlay.preparedRecipes.filter { $0.entry.alreadyCooked != true && $0.entry.loggedCooked != true }.count
+    }
+
+    private struct PhaseRun: Identifiable {
+        let id: String
+        let phase: MulticookPhase
+        let steps: [OverlayStep]
+    }
+
+    private var deterministicPhaseRuns: [PhaseRun] {
+        var runs: [(phase: MulticookPhase, steps: [OverlayStep])] = []
+        for step in overlay.timeline {
+            if let last = runs.last, last.phase == step.phase {
+                runs[runs.count - 1].steps.append(step)
+            } else {
+                runs.append((phase: step.phase, steps: [step]))
+            }
+        }
+        return runs.enumerated().map { idx, run in
+            PhaseRun(id: "\(run.phase.rawValue)-\(idx)", phase: run.phase, steps: run.steps)
+        }
+    }
+
     private var aiPlanStale: Bool {
         guard let session, session.aiPlan != nil, let fp = session.aiPlanFingerprint, !fp.isEmpty else {
             return false
@@ -93,19 +122,27 @@ struct MulticookWorkspaceView: View {
         VStack(spacing: 12) {
             if let session {
                 if overlay.preparedRecipes.isEmpty {
-                    ContentUnavailableView(
-                        "No Recipes Selected",
-                        systemImage: "fork.knife.circle",
-                        description: Text("Pick 2 or more recipes to overlay shared ingredients, bowls, and cooking steps.")
-                    )
-                    if !isReadOnly {
-                        Button {
-                            showingRecipePicker = true
-                        } label: {
-                            Label("Pick Recipes", systemImage: "plus.circle.fill")
+                    VStack(spacing: 12) {
+                        unavailableRecipesBanner(session)
+                            .padding(.horizontal)
+                        ContentUnavailableView(
+                            unavailableRecipeIds.isEmpty ? "No Recipes Selected" : "Recipes Unavailable",
+                            systemImage: "fork.knife.circle",
+                            description: Text(
+                                unavailableRecipeIds.isEmpty
+                                    ? "Pick 2 or more recipes to overlay shared ingredients, bowls, and cooking steps."
+                                    : "Selected recipes could not be loaded yet. Remove them or pick other recipes."
+                            )
+                        )
+                        if !isReadOnly {
+                            Button {
+                                showingRecipePicker = true
+                            } label: {
+                                Label("Pick Recipes", systemImage: "plus.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
                     }
                 } else {
                     Picker("View", selection: $tab) {
@@ -119,6 +156,7 @@ struct MulticookWorkspaceView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             sessionHeaderBar(session)
+                            unavailableRecipesBanner(session)
                             linkedSuggestionsBar(session)
                             conflictsSection
                             aiStatusBanner(session)
@@ -175,11 +213,15 @@ struct MulticookWorkspaceView: View {
             CookModeView(recipe: recipe, timerStore: timers, allowsLogging: false)
         }
         .confirmationDialog(
-            "Finish & log \(overlay.preparedRecipes.count) recipe\(overlay.preparedRecipes.count == 1 ? "" : "s") as cooked?",
+            pendingFinishCount > 0
+                ? "Finish & log \(pendingFinishCount) recipe\(pendingFinishCount == 1 ? "" : "s") as cooked?"
+                : "Mark this Multicook session completed?",
             isPresented: $showingMarkAll,
             titleVisibility: .visible
         ) {
-            Button("Finish & Log All Cooked") { finishAndLogAllCooked() }
+            Button(pendingFinishCount > 0 ? "Finish & Log All Cooked" : "Complete Session") {
+                finishAndLogAllCooked()
+            }
             Button("Cancel", role: .cancel) {}
         }
         .alert("Multicook", isPresented: Binding(
@@ -253,13 +295,25 @@ struct MulticookWorkspaceView: View {
                         Button {
                             showingMarkAll = true
                         } label: {
-                            Label("Finish & Log All Cooked", systemImage: "checkmark.seal.fill")
+                            Label(
+                                pendingFinishCount > 0 ? "Finish & Log All Cooked" : "Complete Session",
+                                systemImage: "checkmark.seal.fill"
+                            )
                         }
+                        .disabled(!unavailableRecipeIds.isEmpty)
                     } else if session?.status == .completed {
                         Divider()
                         Button {
                             if let s = session {
-                                persist(s.updating(status: .active, progressState: .empty))
+                                let resetEntries = s.recipes.map {
+                                    MulticookRecipeEntry(
+                                        recipeId: $0.recipeId,
+                                        scaleFactor: $0.scaleFactor,
+                                        unitSystem: $0.unitSystem,
+                                        colorIndex: $0.colorIndex
+                                    )
+                                }
+                                persist(s.updating(status: .active, recipes: resetEntries, progressState: .empty))
                             }
                         } label: {
                             Label("Cook Again", systemImage: "arrow.counterclockwise")
@@ -354,6 +408,34 @@ struct MulticookWorkspaceView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func unavailableRecipesBanner(_ session: MulticookSession) -> some View {
+        if !unavailableRecipeIds.isEmpty {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("\(unavailableRecipeIds.count) selected recipe\(unavailableRecipeIds.count == 1 ? " is" : "s are") unavailable or not downloaded yet.")
+                    .font(.caption)
+                Spacer()
+                if !isReadOnly {
+                    Button("Remove") {
+                        var next = session
+                        for id in unavailableRecipeIds {
+                            next = next.removingRecipe(id)
+                        }
+                        persist(next)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 
@@ -683,16 +765,13 @@ struct MulticookWorkspaceView: View {
             }
 
             if !useAIPlan || session.aiPlan == nil {
-                ForEach(MulticookPhase.allCases, id: \.self) { phase in
-                    let steps = overlay.timeline.filter { $0.phase == phase }
-                    if !steps.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(phase.label)
-                                .font(.headline)
-                                .foregroundStyle(.orange)
-                            ForEach(steps) { step in
-                                deterministicStepCard(step, session: session, done: completed.contains(step.id))
-                            }
+                ForEach(deterministicPhaseRuns) { run in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(run.phase.label)
+                            .font(.headline)
+                            .foregroundStyle(.orange)
+                        ForEach(run.steps) { step in
+                            deterministicStepCard(step, session: session, done: completed.contains(step.id))
                         }
                     }
                 }
@@ -938,7 +1017,14 @@ struct MulticookWorkspaceView: View {
         aiTask = Task {
             defer { isGeneratingAI = false; aiJobId = nil }
             do {
+                if let repo = model.repository {
+                    try repo.saveMulticookSession(session, ownerId: model.currentOwnerId)
+                }
                 await model.syncNow()
+                if let syncErr = model.lastSyncError {
+                    errorMessage = syncErr
+                    return
+                }
                 let prefs = (try? await model.supabaseClient.fetchAIJobPrefs(.rewrite)) ?? AIJobPrefs()
                 let payloadData = try MulticookEngine.buildAIPayloadData(session: session, overlay: currentOverlay)
                 let jobId = try await model.supabaseClient.startMulticookPlan(
@@ -978,18 +1064,31 @@ struct MulticookWorkspaceView: View {
     }
 
     private func finishAndLogAllCooked() {
-        guard let repo = model.repository, let session else { return }
+        guard let repo = model.repository, let session, unavailableRecipeIds.isEmpty else { return }
         let ownerId = model.currentOwnerId
         let dateISO = session.plannedDate ?? CookingDay.todayISO
         var failures: [String] = []
-        let existingPlanned = (try? repo.listCookingEvents(ownerId: ownerId, status: .planned)) ?? []
+        let allOwnedEvents = ((try? repo.listCookingEvents(ownerId: ownerId)) ?? [])
+            .filter { $0.ownerId == ownerId && $0.sharedWithHouseholdId == nil }
+        let plannedById = Dictionary(
+            allOwnedEvents.filter { $0.status == .planned }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let cookedIds = Set(allOwnedEvents.filter { $0.status == .cooked }.map(\.id))
+        var updatedRecipes = session.recipes
 
         for item in overlay.preparedRecipes {
+            if item.entry.alreadyCooked == true || item.entry.loggedCooked == true {
+                continue
+            }
             do {
-                if let eventId = item.entry.cookingEventId,
-                   let ev = existingPlanned.first(where: { $0.id == eventId && $0.ownerId == ownerId }) {
-                    try repo.saveCookingEvent(ev.markedCooked(snapshot: .of(item.recipe)), ownerId: ownerId)
-                } else {
+                let linkedIds = item.entry.effectiveCookingEventIds
+                let matchingPlanned = linkedIds.compactMap { plannedById[$0] }
+                if !matchingPlanned.isEmpty {
+                    for ev in matchingPlanned {
+                        try repo.saveCookingEvent(ev.markedCooked(snapshot: .of(item.recipe)), ownerId: ownerId)
+                    }
+                } else if !linkedIds.contains(where: { cookedIds.contains($0) }) {
                     let logged = CookingEvent.logCooked(
                         ownerId: ownerId,
                         recipe: item.recipe,
@@ -999,12 +1098,28 @@ struct MulticookWorkspaceView: View {
                     )
                     try repo.saveCookingEvent(logged, ownerId: ownerId)
                 }
+                if let idx = updatedRecipes.firstIndex(where: { $0.recipeId == item.entry.recipeId }) {
+                    let cur = updatedRecipes[idx]
+                    updatedRecipes[idx] = MulticookRecipeEntry(
+                        recipeId: cur.recipeId,
+                        scaleFactor: cur.scaleFactor,
+                        unitSystem: cur.unitSystem,
+                        colorIndex: cur.colorIndex,
+                        cookingEventId: cur.cookingEventId,
+                        cookingEventIds: cur.cookingEventIds,
+                        alreadyCooked: cur.alreadyCooked,
+                        loggedCooked: true
+                    )
+                }
             } catch {
-                failures.append(error.localizedDescription)
+                failures.append("\(item.recipe.title): \(error.localizedDescription)")
             }
         }
-        persist(session.updating(status: .completed))
-        if !failures.isEmpty {
+
+        if failures.isEmpty {
+            persist(session.updating(status: .completed, recipes: updatedRecipes))
+        } else {
+            persist(session.updating(recipes: updatedRecipes))
             errorMessage = failures.joined(separator: "\n")
         }
     }

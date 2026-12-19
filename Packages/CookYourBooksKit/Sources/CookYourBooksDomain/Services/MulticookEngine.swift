@@ -548,16 +548,77 @@ public enum MulticookEngine {
 
     // MARK: - Fingerprint
 
+    private static func canonicalNum(_ n: Double) -> String {
+        let rounded = (n * 10000.0).rounded() / 10000.0
+        let normalized = rounded == 0 ? 0.0 : rounded
+        var s = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), normalized)
+        while s.contains("."), s.hasSuffix("0") {
+            s.removeLast()
+        }
+        if s.hasSuffix(".") {
+            s.removeLast()
+        }
+        return (s.isEmpty || s == "-0") ? "0" : s
+    }
+
+    private static func canonicalIngredientQuantity(_ ing: Ingredient) -> String {
+        guard ing.isMeasured, let q = ing.quantity else {
+            return "V:\((ing.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        switch q {
+        case .exact(let amount, let unit):
+            return "E:\(canonicalNum(amount)):\(unit.trimmingCharacters(in: .whitespacesAndNewlines))"
+        case .fractional(let whole, let numerator, let denominator, let unit):
+            return "F:\(whole):\(numerator)/\(denominator):\(unit.trimmingCharacters(in: .whitespacesAndNewlines))"
+        case .range(let min, let max, let unit):
+            return "R:\(canonicalNum(min))-\(canonicalNum(max)):\(unit.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+    }
+
+    private static func fnv1a64Hex(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* prime
+        }
+        return String(format: "%016llx", hash)
+    }
+
     public static func fingerprint(
         entries: [MulticookRecipeEntry],
         recipesById: [String: Recipe]
     ) -> String {
-        entries.map { entry in
-            let r = recipesById[entry.recipeId]
-            let ingCount = r?.ingredients.count ?? 0
-            let stepCount = r?.instructions.count ?? 0
-            return "\(entry.recipeId)@\(entry.scaleFactor):\(entry.unitSystem?.rawValue ?? ""):\(ingCount):\(stepCount)"
-        }.joined(separator: "|")
+        let canonical = entries.map { entry -> String in
+            let header = "\(entry.recipeId)@\(canonicalNum(entry.scaleFactor)):\(entry.unitSystem?.rawValue ?? "")"
+            guard let r = recipesById[entry.recipeId] else {
+                return "\(header):MISSING"
+            }
+            let equip = (r.equipment ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .joined(separator: ",")
+            let ings = r.ingredients.map { ing in
+                let name = ing.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prep = (ing.preparation ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let notes = (ing.notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(name)|\(canonicalIngredientQuantity(ing))|\(prep)|\(notes)"
+            }.joined(separator: ";")
+            let steps = r.instructions.map { s in
+                let temp: String
+                if let t = s.temperature {
+                    temp = "\(canonicalNum(t.value))\(t.unit.rawValue)"
+                } else {
+                    temp = ""
+                }
+                let text = s.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let notes = (s.notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(s.stepNumber)|\(text)|\(temp)|\(notes)"
+            }.joined(separator: ";")
+            let title = r.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let timeEst = (r.timeEstimate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(header)|\(title)|\(timeEst)|\(equip)|I:\(ings)|S:\(steps)"
+        }.joined(separator: "\n---\n")
+        return "v2:\(fnv1a64Hex(canonical))"
     }
 
     // MARK: - Main Overlay Builder
@@ -685,28 +746,20 @@ public enum MulticookEngine {
             }
         }
 
-        // 4. Timeline overlay
-        var recipeTotalDur: [String: Int] = [:]
-        for item in preparedRecipes {
-            let sum = item.recipe.instructions.reduce(0) { acc, step in
-                let maxD = durations(for: step).map(\.seconds).max() ?? 0
-                return acc + (maxD > 0 ? maxD : 180)
-            }
-            recipeTotalDur[item.recipe.id] = sum
-        }
-
-        struct RawStep {
+        // 4. Timeline overlay using dependency-preserving frontier scheduling.
+        struct RecipeStepNode {
             let step: OverlayStep
-            let recipeTotalDurationSec: Int
+            let remainingDurationSec: Int
             let recipeOrder: Int
         }
 
-        var rawTimeline: [RawStep] = []
+        var recipeQueues: [[RecipeStepNode]] = []
         for (recipeOrder, item) in preparedRecipes.enumerated() {
             let entry = item.entry
             let recipe = item.recipe
             let ingById = Dictionary(recipe.ingredients.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let total = recipe.instructions.count
+            var baseSteps: [OverlayStep] = []
             for (idx, step) in recipe.instructions.enumerated() {
                 let durs = durations(for: step)
                 let maxDur = durs.map(\.seconds).max() ?? 0
@@ -738,7 +791,7 @@ public enum MulticookEngine {
                     ))
                 }
 
-                let overlayStep = OverlayStep(
+                baseSteps.append(OverlayStep(
                     id: "\(recipe.id):\(step.id)",
                     recipeId: recipe.id,
                     recipeTitle: recipe.title,
@@ -755,16 +808,27 @@ public enum MulticookEngine {
                     estimatedDurationSec: estDur,
                     ingredientRefs: refs,
                     suggestedStartMinutes: 0
-                )
-                rawTimeline.append(RawStep(
-                    step: overlayStep,
-                    recipeTotalDurationSec: recipeTotalDur[recipe.id] ?? 0,
-                    recipeOrder: recipeOrder
                 ))
             }
+
+            var suffixDurs = Array(repeating: 0, count: baseSteps.count)
+            var running = 0
+            for i in stride(from: baseSteps.count - 1, through: 0, by: -1) {
+                running += baseSteps[i].estimatedDurationSec
+                suffixDurs[i] = running
+            }
+
+            let nodes = baseSteps.enumerated().map { idx, step in
+                RecipeStepNode(
+                    step: step,
+                    remainingDurationSec: suffixDurs[idx],
+                    recipeOrder: recipeOrder
+                )
+            }
+            recipeQueues.append(nodes)
         }
 
-        rawTimeline.sort { a, b in
+        func precedes(_ a: RecipeStepNode, _ b: RecipeStepNode) -> Bool {
             if a.step.phase.sortOrder != b.step.phase.sortOrder {
                 return a.step.phase.sortOrder < b.step.phase.sortOrder
             }
@@ -776,23 +840,41 @@ public enum MulticookEngine {
             if a.step.phase == .longCook, a.step.estimatedDurationSec != b.step.estimatedDurationSec {
                 return a.step.estimatedDurationSec > b.step.estimatedDurationSec
             }
-            if a.step.recipeId == b.step.recipeId {
-                return a.step.stepNumber < b.step.stepNumber
+            if a.remainingDurationSec != b.remainingDurationSec {
+                return a.remainingDurationSec > b.remainingDurationSec
             }
-            if a.recipeTotalDurationSec != b.recipeTotalDurationSec {
-                return a.recipeTotalDurationSec > b.recipeTotalDurationSec
+            return a.recipeOrder < b.recipeOrder
+        }
+
+        var cursors = Array(repeating: 0, count: recipeQueues.count)
+        var scheduledSteps: [OverlayStep] = []
+
+        while true {
+            var bestQueueIdx: Int?
+            var bestNode: RecipeStepNode?
+            for q in recipeQueues.indices {
+                let idx = cursors[q]
+                guard idx < recipeQueues[q].count else { continue }
+                let candidate = recipeQueues[q][idx]
+                if let currentBest = bestNode {
+                    if precedes(candidate, currentBest) {
+                        bestNode = candidate
+                        bestQueueIdx = q
+                    }
+                } else {
+                    bestNode = candidate
+                    bestQueueIdx = q
+                }
             }
-            if a.recipeOrder != b.recipeOrder {
-                return a.recipeOrder < b.recipeOrder
-            }
-            return a.step.stepNumber < b.step.stepNumber
+            guard let chosenIdx = bestQueueIdx, let chosen = bestNode else { break }
+            scheduledSteps.append(chosen.step)
+            cursors[chosenIdx] += 1
         }
 
         var cursorSec = 0
         var longestParallelEndSec = 0
-        let timeline: [OverlayStep] = rawTimeline.map { item in
+        let timeline: [OverlayStep] = scheduledSteps.map { s in
             let startMin = Int((Double(cursorSec) / 60.0).rounded())
-            let s = item.step
             if s.phase == .longCook {
                 longestParallelEndSec = max(longestParallelEndSec, cursorSec + s.estimatedDurationSec)
                 cursorSec += 120

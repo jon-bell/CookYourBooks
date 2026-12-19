@@ -877,18 +877,68 @@ const PHASE_ORDER: Record<MulticookPhase, number> = {
 // 5. Fingerprint & Main Entry Point
 // ============================================================
 
+function canonicalNum(n: number): string {
+  const rounded = Math.round(n * 10000) / 10000;
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  const fixed = normalized.toFixed(4).replace(/\.?0+$/, '');
+  return fixed === '' || fixed === '-0' ? '0' : fixed;
+}
+
+function canonicalIngredientQuantity(ing: Ingredient): string {
+  if (!isMeasured(ing)) {
+    return `V:${(ing.description ?? '').trim()}`;
+  }
+  const q = ing.quantity;
+  switch (q.type) {
+    case 'EXACT':
+      return `E:${canonicalNum(q.amount)}:${q.unit.trim()}`;
+    case 'FRACTIONAL':
+      return `F:${q.whole}:${q.numerator}/${q.denominator}:${q.unit.trim()}`;
+    case 'RANGE':
+      return `R:${canonicalNum(q.min)}-${canonicalNum(q.max)}:${q.unit.trim()}`;
+  }
+}
+
+function fnv1a64Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
 export function multicookPlanFingerprint(
   entries: readonly MulticookRecipeEntry[],
   recipesById: ReadonlyMap<string, Recipe>,
 ): string {
-  return entries
+  const canonical = entries
     .map((e) => {
       const r = recipesById.get(e.recipeId);
-      const stepCount = r?.instructions.length ?? 0;
-      const ingCount = r?.ingredients.length ?? 0;
-      return `${e.recipeId}@${e.scaleFactor}:${e.unitSystem ?? ''}:${ingCount}:${stepCount}`;
+      const header = `${e.recipeId}@${canonicalNum(e.scaleFactor)}:${e.unitSystem ?? ''}`;
+      if (!r) return `${header}:MISSING`;
+      const equip = (r.equipment ?? []).map((s) => s.trim()).join(',');
+      const ings = r.ingredients
+        .map(
+          (ing) =>
+            `${ing.name.trim()}|${canonicalIngredientQuantity(ing)}|${(ing.preparation ?? '').trim()}|${(ing.notes ?? '').trim()}`,
+        )
+        .join(';');
+      const steps = r.instructions
+        .map((s) => {
+          const temp = s.temperature
+            ? `${canonicalNum(s.temperature.value)}${s.temperature.unit}`
+            : '';
+          return `${s.stepNumber}|${s.text.trim()}|${temp}|${(s.notes ?? '').trim()}`;
+        })
+        .join(';');
+      return `${header}|${r.title.trim()}|${(r.timeEstimate ?? '').trim()}|${equip}|I:${ings}|S:${steps}`;
     })
-    .join('|');
+    .join('\n---\n');
+  return `v2:${fnv1a64Hex(canonical)}`;
 }
 
 function convertQuantityToSystem(
@@ -1082,64 +1132,56 @@ export function buildMulticookOverlay(
     }
   }
 
-  // 4. Build overlaid step timeline
-  interface RawStepItem {
+  // 4. Build overlaid step timeline using dependency-preserving frontier scheduling.
+  // Each recipe's steps remain strictly in topological (stepNumber) order while
+  // interleaving across recipes by phase, preheat priority, passive duration, and
+  // remaining recipe duration.
+  interface RecipeStepNode {
     step: Omit<OverlayStep, 'suggestedStartMinutes'>;
-    recipeTotalDurationSec: number;
+    remainingDurationSec: number;
     recipeOrder: number;
   }
-  const recipeTotalDur = new Map<string, number>();
-  for (const { recipe } of preparedRecipes) {
-    const sum = recipe.instructions.reduce((acc, s) => {
-      const durs = durationsForInstruction(s);
-      const stepDur = durs.reduce((m, d) => Math.max(m, d.seconds), 0) || 180;
-      return acc + stepDur;
-    }, 0);
-    recipeTotalDur.set(recipe.id, sum);
-  }
 
-  const rawTimeline: RawStepItem[] = [];
+  const recipeQueues: RecipeStepNode[][] = [];
   preparedRecipes.forEach(({ entry, recipe }, recipeOrder) => {
     const ingById = new Map<string, Ingredient>(recipe.ingredients.map((i) => [i.id, i]));
     const total = recipe.instructions.length;
-    recipe.instructions.forEach((step, idx) => {
-      const durations = durationsForInstruction(step);
-      const maxDur = durations.reduce((m, d) => Math.max(m, d.seconds), 0);
-      const estimatedDurationSec = maxDur > 0 ? maxDur : 180;
-      const phase = classifyStepPhase(step, idx, total, maxDur);
-      const temperature = extractStepTemperature(step);
+    const baseSteps: Omit<OverlayStep, 'suggestedStartMinutes'>[] = recipe.instructions.map(
+      (step, idx) => {
+        const durations = durationsForInstruction(step);
+        const maxDur = durations.reduce((m, d) => Math.max(m, d.seconds), 0);
+        const estimatedDurationSec = maxDur > 0 ? maxDur : 180;
+        const phase = classifyStepPhase(step, idx, total, maxDur);
+        const temperature = extractStepTemperature(step);
 
-      const ingredientRefs: OverlayStepIngredientRef[] = [];
-      for (const ref of step.ingredientRefs) {
-        const ing = ingById.get(ref.ingredientId);
-        if (!ing) continue;
-        const sharedKey =
-          ingredientKeyByPair.get(`${recipe.id}:${ing.id}`) ?? canonicalIngredientKey(ing.name);
-        const group = sharedGroupMap.get(sharedKey);
-        const otherRecipeTitles = (group?.recipeIds ?? [])
-          .filter((id) => id !== recipe.id)
-          .map((id) => titleById.get(id) ?? 'Other recipe');
-        const effectiveQty = ref.quantity
-          ? entry.scaleFactor !== 1
-            ? scaleQuantity(ref.quantity, entry.scaleFactor)
-            : ref.quantity
-          : isMeasured(ing)
-            ? ing.quantity
-            : undefined;
-        ingredientRefs.push({
-          ingredientId: ing.id,
-          name: ing.name,
-          ...(effectiveQty ? { quantityText: formatQuantity(effectiveQty) } : {}),
-          sharedKey,
-          isShared: otherRecipeTitles.length > 0,
-          otherRecipeTitles,
-        });
-      }
+        const ingredientRefs: OverlayStepIngredientRef[] = [];
+        for (const ref of step.ingredientRefs) {
+          const ing = ingById.get(ref.ingredientId);
+          if (!ing) continue;
+          const sharedKey =
+            ingredientKeyByPair.get(`${recipe.id}:${ing.id}`) ?? canonicalIngredientKey(ing.name);
+          const group = sharedGroupMap.get(sharedKey);
+          const otherRecipeTitles = (group?.recipeIds ?? [])
+            .filter((id) => id !== recipe.id)
+            .map((id) => titleById.get(id) ?? 'Other recipe');
+          const effectiveQty = ref.quantity
+            ? entry.scaleFactor !== 1
+              ? scaleQuantity(ref.quantity, entry.scaleFactor)
+              : ref.quantity
+            : isMeasured(ing)
+              ? ing.quantity
+              : undefined;
+          ingredientRefs.push({
+            ingredientId: ing.id,
+            name: ing.name,
+            ...(effectiveQty ? { quantityText: formatQuantity(effectiveQty) } : {}),
+            sharedKey,
+            isShared: otherRecipeTitles.length > 0,
+            otherRecipeTitles,
+          });
+        }
 
-      rawTimeline.push({
-        recipeOrder,
-        recipeTotalDurationSec: recipeTotalDur.get(recipe.id) ?? 0,
-        step: {
+        return {
           id: `${recipe.id}:${step.id}`,
           recipeId: recipe.id,
           recipeTitle: recipe.title,
@@ -1155,17 +1197,28 @@ export function buildMulticookOverlay(
           durations,
           estimatedDurationSec,
           ingredientRefs,
-        },
-      });
-    });
+        };
+      },
+    );
+
+    // Precompute suffix remaining duration from each step through the end of the recipe
+    const suffixDurs = new Array<number>(baseSteps.length).fill(0);
+    let running = 0;
+    for (let i = baseSteps.length - 1; i >= 0; i--) {
+      running += baseSteps[i]!.estimatedDurationSec;
+      suffixDurs[i] = running;
+    }
+
+    recipeQueues.push(
+      baseSteps.map((step, i) => ({
+        step,
+        remainingDurationSec: suffixDurs[i] ?? step.estimatedDurationSec,
+        recipeOrder,
+      })),
+    );
   });
 
-  // Sort deterministically:
-  // 1. Phase order (Preheat & Prep -> Long Cook -> Active Cook -> Finish & Serve)
-  // 2. Within PREHEAT_AND_PREP: explicit preheats first, then longest-duration recipe first
-  // 3. Within LONG_COOK: longest passive step first so it starts earliest
-  // 4. Within ACTIVE_COOK / FINISH: longer recipe earlier, then stepNumber
-  rawTimeline.sort((a, b) => {
+  function compareFrontierNodes(a: RecipeStepNode, b: RecipeStepNode): number {
     const pa = PHASE_ORDER[a.step.phase];
     const pb = PHASE_ORDER[b.step.phase];
     if (pa !== pb) return pa - pb;
@@ -1180,19 +1233,37 @@ export function buildMulticookOverlay(
     ) {
       return b.step.estimatedDurationSec - a.step.estimatedDurationSec;
     }
-    if (a.step.recipeId === b.step.recipeId) {
-      return a.step.stepNumber - b.step.stepNumber;
+    if (b.remainingDurationSec !== a.remainingDurationSec) {
+      return b.remainingDurationSec - a.remainingDurationSec;
     }
-    if (b.recipeTotalDurationSec !== a.recipeTotalDurationSec) {
-      return b.recipeTotalDurationSec - a.recipeTotalDurationSec;
+    return a.recipeOrder - b.recipeOrder;
+  }
+
+  const cursors = new Array<number>(recipeQueues.length).fill(0);
+  const scheduledSteps: Omit<OverlayStep, 'suggestedStartMinutes'>[] = [];
+
+  for (;;) {
+    let bestQueueIdx = -1;
+    let bestNode: RecipeStepNode | undefined;
+    for (let q = 0; q < recipeQueues.length; q++) {
+      const queue = recipeQueues[q]!;
+      const idx = cursors[q]!;
+      if (idx >= queue.length) continue;
+      const candidate = queue[idx]!;
+      if (!bestNode || compareFrontierNodes(candidate, bestNode) < 0) {
+        bestNode = candidate;
+        bestQueueIdx = q;
+      }
     }
-    return a.recipeOrder - b.recipeOrder || a.step.stepNumber - b.step.stepNumber;
-  });
+    if (bestQueueIdx === -1 || !bestNode) break;
+    scheduledSteps.push(bestNode.step);
+    cursors[bestQueueIdx] = (cursors[bestQueueIdx] ?? 0) + 1;
+  }
 
   // Estimate cumulative clock offsets (passive LONG_COOK steps run in parallel once started).
   let cursorSec = 0;
   let longestParallelEndSec = 0;
-  const timeline: OverlayStep[] = rawTimeline.map(({ step }) => {
+  const timeline: OverlayStep[] = scheduledSteps.map((step) => {
     const suggestedStartMinutes = Math.round(cursorSec / 60);
     if (step.phase === 'LONG_COOK') {
       longestParallelEndSec = Math.max(
