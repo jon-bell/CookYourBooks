@@ -33,6 +33,16 @@ on:
         required: false
         default: false
         type: boolean
+      demo_ocr_model:
+        description: "load_demo_library only: OCR model (blank = repo variable CYB_DEMO_OCR_MODEL, else the account's saved model)"
+        required: false
+        default: ''
+        type: string
+      demo_fallback_model:
+        description: 'load_demo_library only: model to retry refused pages on (blank = repo variable CYB_DEMO_FALLBACK_MODEL)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -239,10 +249,15 @@ jobs:
           CYB_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           CYB_EMAIL: ${{ secrets.CYB_SCREENSHOT_EMAIL }}
           CYB_PASSWORD: ${{ secrets.CYB_SCREENSHOT_PASSWORD }}
+          # Model ids move with each model generation: set them per run via the
+          # dispatch inputs, or repo-wide via Settings → Variables, not here.
+          CYB_OCR_MODEL: ${{ inputs.demo_ocr_model || vars.CYB_DEMO_OCR_MODEL }}
+          CYB_FALLBACK_MODEL: ${{ inputs.demo_fallback_model || vars.CYB_DEMO_FALLBACK_MODEL }}
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @cookyourbooks/cli build
-          node apps/cli/dist/index.js demo load scripts/demo-content/out --fallback-model gemini-2.5-flash
+          echo "OCR model: ${CYB_OCR_MODEL:-<account default>} · fallback: ${CYB_FALLBACK_MODEL:-<none>}"
+          node apps/cli/dist/index.js demo load scripts/demo-content/out
 
       - name: Capture native screenshots
         run: |

@@ -241,7 +241,7 @@ demoCommand
     '--provider <provider>',
     "Override the account's OCR provider (gemini | openai-compatible)",
   )
-  .option('--model <model>', "Override the account's OCR model")
+  .option('--model <model>', "Override the account's OCR model (or $CYB_OCR_MODEL)")
   .option('--no-accept', 'Leave OCR results on the batch board for manual review')
   .option('--no-wait', 'Queue the batches and exit without waiting for OCR')
   .option('--timeout <minutes>', 'Per-book wait limit', parsePositiveInt, 20)
@@ -254,7 +254,7 @@ demoCommand
   .option('--label <label>', 'Append to the batch name, so this run gets its own batch')
   .option(
     '--fallback-model <model>',
-    'Retry pages the model refuses (e.g. Gemini "recitation") on this model (same provider); also re-queues refused pages when resuming',
+    'Retry pages the model refuses (e.g. Gemini "recitation") on this model (same provider; or $CYB_FALLBACK_MODEL); also re-queues refused pages when resuming',
   )
   .option('--dry-run', 'List what would be loaded, then exit')
   .action(
@@ -317,11 +317,12 @@ demoCommand
               timeoutMs: opts.timeout * 60_000,
               force: opts.force ?? false,
               provider: opts.provider,
-              model: opts.model,
+              model: opts.model?.trim() || process.env.CYB_OCR_MODEL?.trim() || undefined,
               promptOverride: opts.promptFile ? readFileSync(opts.promptFile, 'utf8') : undefined,
               splitPages: opts.splitPages ?? false,
               label: opts.label,
-              fallbackModel: opts.fallbackModel?.trim() || undefined,
+              fallbackModel:
+                opts.fallbackModel?.trim() || process.env.CYB_FALLBACK_MODEL?.trim() || undefined,
               log: (line) => console.error(line),
             }),
           );
