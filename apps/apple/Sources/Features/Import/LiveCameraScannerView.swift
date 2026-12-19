@@ -21,6 +21,10 @@ import UIKit
 ///   or delete it.
 struct LiveCameraScannerView: View {
     let maxShots: Int
+    /// Remaining prepared-JPEG byte budget of the destination batch; captures
+    /// that would exceed it are refused here, while the pages still exist
+    /// only in scanner memory, instead of being dropped after dismissal.
+    let maxBytes: Int
     let onDone: @MainActor ([ImportPreparedPage]) -> Void
     let onCancel: @MainActor () -> Void
     let onFallbackToDocumentScanner: (@MainActor () -> Void)?
@@ -44,11 +48,13 @@ struct LiveCameraScannerView: View {
 
     init(
         maxShots: Int = 120,
+        maxBytes: Int = .max,
         onDone: @escaping @MainActor ([ImportPreparedPage]) -> Void,
         onCancel: @escaping @MainActor () -> Void,
         onFallbackToDocumentScanner: (@MainActor () -> Void)? = nil
     ) {
         self.maxShots = maxShots
+        self.maxBytes = maxBytes
         self.onDone = onDone
         self.onCancel = onCancel
         self.onFallbackToDocumentScanner = onFallbackToDocumentScanner
@@ -127,8 +133,27 @@ struct LiveCameraScannerView: View {
             isPresented: $confirmingDiscard,
             titleVisibility: .visible
         ) {
-            Button("Discard Pages", role: .destructive) { onCancel() }
+            Button("Discard Pages", role: .destructive) {
+                guard !isCapturing else { return }
+                onCancel()
+            }
+            .disabled(isCapturing)
             Button("Keep Scanning", role: .cancel) {}
+        }
+    }
+
+    private var usedBytes: Int {
+        shots.reduce(0) { $0 + $1.fullJpeg.count + $1.thumbJpeg.count }
+    }
+
+    /// Hand the shots back — never while a capture is still being processed,
+    /// or that last photo would be dropped.
+    private func finish() {
+        guard !isCapturing else { return }
+        if shots.isEmpty {
+            onCancel()
+        } else {
+            onDone(shots)
         }
     }
 
@@ -137,6 +162,7 @@ struct LiveCameraScannerView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             Button {
+                guard !isCapturing else { return }
                 if shots.isEmpty {
                     onCancel()
                 } else {
@@ -149,6 +175,7 @@ struct LiveCameraScannerView: View {
                     .frame(width: 40, height: 40)
                     .background(.white.opacity(0.14), in: Circle())
             }
+            .disabled(isCapturing)
             .accessibilityLabel("Close scanner")
 
             Spacer()
@@ -192,21 +219,15 @@ struct LiveCameraScannerView: View {
                 }
                 .accessibilityLabel("Scanner help")
 
-                Button {
-                    if shots.isEmpty {
-                        onCancel()
-                    } else {
-                        onDone(shots)
-                    }
-                } label: {
+                Button(action: finish) {
                     Text("Done")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(shots.isEmpty ? Color.orange.opacity(0.35) : Color.orange, in: Capsule())
+                        .background(shots.isEmpty || isCapturing ? Color.orange.opacity(0.35) : Color.orange, in: Capsule())
                 }
-                .disabled(shots.isEmpty)
+                .disabled(shots.isEmpty || isCapturing)
             }
         }
         .padding(.horizontal, 16)
@@ -317,6 +338,14 @@ struct LiveCameraScannerView: View {
                     .font(.largeTitle)
                     .foregroundStyle(.secondary)
                 Text("No rear camera was found on this device.")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center)
+            case .interrupted(let msg):
+                Image(systemName: "pause.circle")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text(msg + " Scanning resumes automatically.")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
@@ -570,7 +599,11 @@ struct LiveCameraScannerView: View {
         let now = Date()
         guard now.timeIntervalSince(lastShutterAt) >= Self.shutterDebounceSeconds else { return }
         if shots.count >= maxShots {
-            errorMessage = "Maximum \(maxShots) pages reached."
+            errorMessage = maxShots == 0 ? "This batch is full." : "Maximum \(maxShots) pages reached."
+            return
+        }
+        if usedBytes >= maxBytes {
+            errorMessage = "Scan size limit reached. Tap Done to upload these pages."
             return
         }
         lastShutterAt = now
@@ -598,6 +631,12 @@ struct LiveCameraScannerView: View {
                         errorMessage = "Couldn't process captured photo."
                         return
                     }
+                    // Enforce both limits before accepting the shot.
+                    guard shots.count < maxShots,
+                          usedBytes + page.fullJpeg.count + page.thumbJpeg.count <= maxBytes else {
+                        errorMessage = "Scan size limit reached — that photo wasn't kept. Tap Done to upload these pages."
+                        return
+                    }
                     page.joinsPrevious = effectiveJoins
                     page.kind = effectiveKind
                     shots.append(page)
@@ -622,8 +661,7 @@ struct LiveCameraScannerView: View {
 
     private func removeShot(id: UUID) {
         guard let idx = shots.firstIndex(where: { $0.id == id }) else { return }
-        shots.remove(at: idx)
-        if !shots.isEmpty { shots[0].joinsPrevious = false }
+        shots.removePage(at: idx)
     }
 
     private func showToast(_ text: String) {
@@ -932,6 +970,9 @@ final class LiveCameraController {
         case live
         case denied
         case unavailable
+        /// The system paused the session (another app took the camera,
+        /// Split View, a phone call…). Resumes on `interruptionEnded`.
+        case interrupted(String)
         case failed(String)
     }
 
@@ -942,21 +983,42 @@ final class LiveCameraController {
     let session = AVCaptureSession()
     private let bridge: CameraSessionBridge
 
+    /// Whether the scanner is presented and wants the camera running. Every
+    /// asynchronous completion (permission prompt, bridge start, session
+    /// notifications) re-checks this plus `generation`, so dismissing the
+    /// scanner before permission resolves can never restart a dismissed camera.
+    private var wantsRunning = false
+    /// Bumped on every `start()` / `stop()`; stale completions compare against it.
+    private var generation = 0
+    private var authorizationTask: Task<Void, Never>?
+    private var sessionObservers: [NSObjectProtocol] = []
+    /// One automatic restart per runtime error burst, so a persistently
+    /// failing device doesn't spin.
+    private var recoveryAttempted = false
+
     init() {
         self.bridge = CameraSessionBridge(session: session)
     }
 
     func start() {
+        wantsRunning = true
+        generation += 1
+        recoveryAttempted = false
+        let gen = generation
+        observeSession()
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureAndRun()
+            configureAndRun(generation: gen)
         case .notDetermined:
-            Task {
+            authorizationTask?.cancel()
+            authorizationTask = Task { [weak self] in
                 let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self, !Task.isCancelled, self.isCurrent(gen) else { return }
+                self.authorizationTask = nil
                 if granted {
-                    configureAndRun()
+                    self.configureAndRun(generation: gen)
                 } else {
-                    status = .denied
+                    self.status = .denied
                 }
             }
         case .denied, .restricted:
@@ -967,8 +1029,72 @@ final class LiveCameraController {
     }
 
     func stop() {
+        wantsRunning = false
+        generation += 1
+        authorizationTask?.cancel()
+        authorizationTask = nil
+        for token in sessionObservers { NotificationCenter.default.removeObserver(token) }
+        sessionObservers = []
         bridge.stop()
         isTorchOn = false
+    }
+
+    private func isCurrent(_ gen: Int) -> Bool { wantsRunning && generation == gen }
+
+    /// Runtime errors and interruptions for *this* session.
+    private func observeSession() {
+        guard sessionObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        sessionObservers.append(center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main
+        ) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError
+            let message = error?.localizedDescription ?? "The camera stopped unexpectedly."
+            let resettable = error?.code == .mediaServicesWereReset
+            Task { @MainActor [weak self] in self?.handleRuntimeError(message: message, resettable: resettable) }
+        })
+        sessionObservers.append(center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main
+        ) { [weak self] note in
+            let raw = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue
+            let reason = raw.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+            Task { @MainActor [weak self] in self?.handleInterruption(reason) }
+        })
+        sessionObservers.append(center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleInterruptionEnded() }
+        })
+    }
+
+    private func handleRuntimeError(message: String, resettable: Bool) {
+        guard wantsRunning else { return }
+        isTorchOn = false
+        if resettable || !recoveryAttempted {
+            // Restart through the bridge's serial queue; a second failure
+            // without a media-services reset is surfaced instead of retried.
+            recoveryAttempted = true
+            configureAndRun(generation: generation, failureMessage: message)
+        } else {
+            status = .failed(message)
+        }
+    }
+
+    private func handleInterruption(_ reason: AVCaptureSession.InterruptionReason?) {
+        guard wantsRunning else { return }
+        isTorchOn = false
+        let text: String = switch reason {
+        case .videoDeviceInUseByAnotherClient: "Another app is using the camera."
+        case .videoDeviceNotAvailableWithMultipleForegroundApps: "The camera isn't available in Split View or Slide Over."
+        case .videoDeviceNotAvailableDueToSystemPressure: "The camera paused because the device is too warm."
+        default: "The camera was paused by the system."
+        }
+        status = .interrupted(text)
+    }
+
+    private func handleInterruptionEnded() {
+        guard wantsRunning else { return }
+        configureAndRun(generation: generation)
     }
 
     func toggleTorch() {
@@ -991,11 +1117,13 @@ final class LiveCameraController {
         }
     }
 
-    private func configureAndRun() {
+    private func configureAndRun(generation gen: Int, failureMessage: String? = nil) {
+        guard isCurrent(gen) else { return }
         status = .starting
         bridge.configureAndStart { [weak self] outcome in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                // Reject completions from a dismissed / restarted scanner.
+                guard let self, self.isCurrent(gen) else { return }
                 switch outcome {
                 case .live(let hasTorch):
                     self.isTorchAvailable = hasTorch
@@ -1003,7 +1131,7 @@ final class LiveCameraController {
                 case .unavailable:
                     self.status = .unavailable
                 case .failed(let message):
-                    self.status = .failed(message)
+                    self.status = .failed(failureMessage ?? message)
                 }
             }
         }
@@ -1071,6 +1199,12 @@ private final class CameraSessionBridge: NSObject, AVCapturePhotoCaptureDelegate
             if !session.isRunning {
                 session.startRunning()
             }
+            // `startRunning()` can fail (reported via runtimeErrorNotification);
+            // never report a black preview as live.
+            guard session.isRunning else {
+                completion(.failed("The camera couldn't start. Close the scanner and try again."))
+                return
+            }
             let hasTorch = videoDevice?.hasTorch ?? false
             completion(.live(hasTorch: hasTorch))
         }
@@ -1078,10 +1212,15 @@ private final class CameraSessionBridge: NSObject, AVCapturePhotoCaptureDelegate
 
     func stop() {
         queue.async { [self] in
-            if let device = videoDevice, device.hasTorch, device.torchMode != .off {
-                try? device.lockForConfiguration()
-                device.torchMode = .off
-                device.unlockForConfiguration()
+            // Torch failure must not block session shutdown.
+            if let device = videoDevice, device.hasTorch, device.torchMode != .off, device.isTorchModeSupported(.off) {
+                do {
+                    try device.lockForConfiguration()
+                    defer { device.unlockForConfiguration() }
+                    device.torchMode = .off
+                } catch {
+                    // Couldn't lock the device; the torch turns off with the session.
+                }
             }
             if session.isRunning {
                 session.stopRunning()
@@ -1091,18 +1230,19 @@ private final class CameraSessionBridge: NSObject, AVCapturePhotoCaptureDelegate
 
     func setTorch(_ on: Bool, completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
-            guard let device = videoDevice, device.hasTorch else {
+            let mode: AVCaptureDevice.TorchMode = on ? .on : .off
+            guard let device = videoDevice, device.hasTorch, device.isTorchModeSupported(mode) else {
                 completion(false)
                 return
             }
             do {
                 try device.lockForConfiguration()
-                device.torchMode = on ? .on : .off
-                device.unlockForConfiguration()
-                completion(device.torchMode == .on)
+                defer { device.unlockForConfiguration() }
+                device.torchMode = mode
             } catch {
-                completion(device.torchMode == .on)
+                // Lock failed: leave the torch as it is.
             }
+            completion(device.torchMode == .on)
         }
     }
 

@@ -1438,16 +1438,21 @@ extension SupabaseClient {
     }
 
     /// Overwrite a page's stored full + thumb JPEGs in place (used after rotating a page).
+    /// The thumbnail goes first: it is derived from the full image, so if the
+    /// full upload then fails the stored full is still the original and a
+    /// retry (re-download → rotate → replace) converges. Uploading the full
+    /// first would leave a rotated full behind a stale thumb, and a retry
+    /// would rotate it twice.
     public func replaceImportItemImage(
         storagePath: String,
         thumbPath: String?,
         fullJpeg: Data,
         thumbJpeg: Data
     ) async throws {
-        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
         if let thumbPath, !thumbPath.isEmpty {
             try await storageUpload(bucket: Self.importsBucket, path: thumbPath, data: thumbJpeg, contentType: "image/jpeg", upsert: true)
         }
+        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
     }
 
     // MARK: Grouping & Reorganize
