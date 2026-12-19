@@ -215,10 +215,15 @@ jobs:
         run: |
           : "${CYB_SCREENSHOT_EMAIL:?Missing CYB_SCREENSHOT_EMAIL repo secret}" "${CYB_SCREENSHOT_PASSWORD:?Missing CYB_SCREENSHOT_PASSWORD repo secret}"
 
-      - name: Ensure XcodeGen and Deno are installed
+      # Prebuilt binary: Homebrew treats this Intel Mac as Tier 3 and builds
+      # deno (and python, z3, …) from source, which blows the job timeout.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Ensure XcodeGen is installed
         run: |
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-          command -v deno >/dev/null 2>&1 || brew install deno
           xcodegen --version
           deno --version
 
