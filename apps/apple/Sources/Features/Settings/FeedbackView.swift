@@ -239,7 +239,7 @@ struct FeedbackView: View {
         let route = "settings/feedback"
         let body = reportBody
         // Snapshot once so Sentry and the durable row carry identical evidence.
-        let payload = includeDiagnostics ? diagnostics : nil
+        let payload: JSONValue? = includeDiagnostics ? diagnostics : nil
         AppDiagnostics.shared.track("feedback.submit", data: ["kind": kind.rawValue])
         // Two sinks, like the web client: Sentry first (never throws; nil when it's off),
         // then the durable `feedback_submit` row linked by the returned event id.
