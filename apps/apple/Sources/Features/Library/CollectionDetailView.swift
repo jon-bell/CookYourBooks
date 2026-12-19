@@ -1,9 +1,32 @@
 import CookYourBooksData
 import CookYourBooksDomain
+import CookYourBooksSync
 import SwiftUI
 
+/// Cover / List / Index browse modes (web `CollectionRecipeBrowser`).
+enum CollectionViewMode: String, CaseIterable, Identifiable {
+    case covers, list, index
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .covers: "Covers"
+        case .list: "List"
+        case .index: "Index"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .covers: "square.grid.2x2"
+        case .list: "list.bullet"
+        case .index: "list.number"
+        }
+    }
+}
+
 enum CollectionRecipeSort: String, CaseIterable, Identifiable {
-    case manual, title, pageNumber, starredFirst
+    case manual, title, pageNumber, recentlyMade, starredFirst
     var id: String { rawValue }
 
     var label: String {
@@ -11,11 +34,13 @@ enum CollectionRecipeSort: String, CaseIterable, Identifiable {
         case .manual: "Manual Order"
         case .title: "Title A–Z"
         case .pageNumber: "Page Number"
+        case .recentlyMade: "Recently Made"
         case .starredFirst: "Starred First"
         }
     }
 
-    func sorted(_ cards: [RecipeCard]) -> [RecipeCard] {
+    /// `lastMade` is recipe id → latest COOKED `YYYY-MM-DD` (only `.recentlyMade` reads it).
+    func sorted(_ cards: [RecipeCard], lastMade: [String: String] = [:]) -> [RecipeCard] {
         let byTitle: (RecipeCard, RecipeCard) -> Bool = { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         switch self {
         case .manual:
@@ -24,13 +49,15 @@ enum CollectionRecipeSort: String, CaseIterable, Identifiable {
             return cards.sorted(by: byTitle)
         case .pageNumber:
             return cards.sorted { a, b in
-                switch (a.parsedPageNumbers.first, b.parsedPageNumbers.first) {
+                switch (a.parsedPageNumbers.min(), b.parsedPageNumbers.min()) {
                 case let (pa?, pb?): return pa != pb ? pa < pb : byTitle(a, b)
                 case (.some, .none): return true
                 case (.none, .some): return false
-                case (.none, .none): return a.sortOrder < b.sortOrder
+                case (.none, .none): return byTitle(a, b)
                 }
             }
+        case .recentlyMade:
+            return RecentlyMadeOrder.sorted(cards, lastMade: lastMade, id: \.id, title: \.title)
         case .starredFirst:
             return cards.sorted { a, b in
                 a.starred != b.starred ? a.starred : a.sortOrder < b.sortOrder
@@ -62,17 +89,40 @@ enum CollectionRecipeFilter: String, CaseIterable, Identifiable {
     }
 }
 
+/// Read-only household-sharing status for an owned collection (web
+/// `CollectionShareSection`): sharing is library-wide, so this only reflects
+/// the membership flag.
+enum HouseholdShareStatus: Equatable {
+    case shared(householdName: String)
+    case notSharing
+    case noHousehold
+}
+
+/// "p. 12, 14" (web `formatPages`).
+func formattedPages(_ card: RecipeCard) -> String? {
+    let pages = card.parsedPageNumbers
+    return pages.isEmpty ? nil : "p. \(pages.map(String.init).joined(separator: ", "))"
+}
+
 struct CollectionDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     let collectionId: String
 
     @State private var collection: RecipeCollection?
     @State private var cards: [RecipeCard] = []
     @State private var notes: [CollectionNote] = []
+    @State private var lastMade: [String: String] = [:]
     @State private var filterText = ""
+    /// Ids matching `filterText` by title OR ingredient name; nil = no active query.
+    @State private var matchingIds: Set<String>?
     @State private var filter: CollectionRecipeFilter = .all
-    @State private var sort: CollectionRecipeSort = .manual
+    @AppStorage("cookyourbooks.sort.collection.v1") private var sortRaw = CollectionRecipeSort.manual.rawValue
+    @State private var viewMode: CollectionViewMode = .covers
+    @State private var openRecipeId: String?
     @State private var showingRecipeEditor = false
     @State private var showingScanPages = false
     @State private var showingEditCollection = false
@@ -82,35 +132,91 @@ struct CollectionDetailView: View {
     @State private var recipePendingDelete: RecipeCard?
     @State private var movingRecipe: RecipeCard?
     @State private var errorMessage: String?
+    @State private var statusMessage: String?
+    @State private var householdStatus: HouseholdShareStatus?
+    @State private var isQueuingCovers = false
+    @State private var coverFollowTask: Task<Void, Never>?
     @State private var didLoad = false
+
+    private var sort: CollectionRecipeSort { CollectionRecipeSort(rawValue: sortRaw) ?? .manual }
 
     /// A co-member's household-shared collection is read-only.
     private var isReadOnly: Bool {
         collection?.ownerId != model.currentOwnerId || collection?.sharedWithHouseholdId != nil
     }
 
+    private var trimmedQuery: String { filterText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var visibleCards: [RecipeCard] {
+        let query = trimmedQuery
         let matched = cards.filter { card in
             guard filter.includes(card) else { return false }
-            if filterText.isEmpty { return true }
-            return card.title.localizedCaseInsensitiveContains(filterText)
+            if query.isEmpty { return true }
+            return matchingIds?.contains(card.id) ?? card.title.localizedCaseInsensitiveContains(query)
         }
-        return sort.sorted(matched)
+        let sorted = sort.sorted(matched, lastMade: lastMade)
+        guard viewMode == .covers else { return sorted }
+        // Covers lead (stable partition over the chosen sort), like the web gallery.
+        return sorted.filter { !($0.coverImagePath ?? "").isEmpty } + sorted.filter { ($0.coverImagePath ?? "").isEmpty }
     }
 
-    /// Drag-to-reorder only makes sense on the unfiltered manual order.
+    /// Drag-to-reorder only makes sense on the unfiltered manual order in List view.
     private var canReorder: Bool {
-        !isReadOnly && sort == .manual && filter == .all && filterText.isEmpty
+        !isReadOnly && viewMode == .list && sort == .manual && filter == .all && trimmedQuery.isEmpty
     }
 
     private var moveTargets: [CollectionSummary] {
         model.collectionSummaries.filter { $0.id != collectionId && $0.ownerId == model.currentOwnerId && !$0.isHouseholdShared }
     }
 
+    private var isOnline: Bool { model.isOnlineSession }
+
+    private var publicURL: URL? {
+        guard let collection, collection.isPublic, collection.moderationState != .takenDown else { return nil }
+        return RecipeShareLinks.canonicalOrigin.appending(path: "collections/\(collection.id)")
+    }
+
+    private var coverColumns: Int {
+        #if os(iOS)
+        horizontalSizeClass == .regular ? 4 : 2
+        #else
+        3
+        #endif
+    }
+
+    private var indexColumns: Int {
+        #if os(iOS)
+        horizontalSizeClass == .regular ? 2 : 1
+        #else
+        2
+        #endif
+    }
+
     var body: some View {
         List {
             if let collection {
-                CollectionHeader(collection: collection, cards: cards)
+                CollectionHeader(
+                    collection: collection,
+                    cards: cards,
+                    householdStatus: isReadOnly ? nil : householdStatus
+                )
+            }
+
+            if let statusMessage {
+                Section {
+                    HStack(alignment: .top) {
+                        Label(statusMessage, systemImage: "sparkles")
+                            .font(.callout)
+                        Spacer()
+                        Button {
+                            self.statusMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss")
+                    }
+                }
             }
 
             notesSection
@@ -118,12 +224,15 @@ struct CollectionDetailView: View {
             recipesSection
         }
         .navigationTitle(collection?.title ?? "Collection")
-        .searchable(text: $filterText, prompt: "Filter recipes")
+        .searchable(text: $filterText, prompt: "Filter by recipe or ingredient")
         .refreshable {
             await model.syncNow()
             load()
         }
         .toolbar { toolbarContent }
+        .navigationDestination(item: $openRecipeId) { id in
+            RecipeDetailView(recipeId: id)
+        }
         .sheet(isPresented: $showingRecipeEditor, onDismiss: load) {
             RecipeEditorView(collectionId: collectionId, existing: nil)
         }
@@ -181,7 +290,12 @@ struct CollectionDetailView: View {
                 ContentUnavailableView("Collection Not Found", systemImage: "questionmark.folder", description: Text("It may have been deleted on another device."))
             }
         }
+        .onChange(of: filterText) { _, _ in refreshSearch() }
         .onLibraryChanges(model, onError: { errorMessage = $0 }) { _ in load() }
+        .task(id: HouseholdStatusKey(online: isOnline, householdId: model.session?.householdId, owned: !isReadOnly && collection != nil)) {
+            await loadHouseholdStatus()
+        }
+        .onDisappear { coverFollowTask?.cancel() }
         .id(collectionId)
     }
 
@@ -240,27 +354,87 @@ struct CollectionDetailView: View {
     }
 
     private var recipesSection: some View {
-        Section {
-            filterChips
+        let visible = visibleCards
+        return Section {
+            browseControls
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 .listRowBackground(Color.clear)
 
-            if visibleCards.isEmpty {
-                Text(cards.isEmpty ? "No recipes in this collection yet." : "No recipes match this filter.")
+            if sort == .recentlyMade && !cards.contains(where: { lastMade[$0.id] != nil }) {
+                Text("Nothing made yet — log a cook with “I Made This” from a recipe page to see your most recent dishes first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if visible.isEmpty {
+                Text(emptyMessage)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
-            ForEach(visibleCards) { card in
-                recipeRow(card)
-                    .moveDisabled(!canReorder)
-            }
-            .onMove { source, destination in
-                guard canReorder else { return }
-                move(from: source, to: destination)
+            switch viewMode {
+            case .list:
+                ForEach(visible) { card in
+                    recipeRow(card)
+                        .moveDisabled(!canReorder)
+                }
+                .onMove { source, destination in
+                    guard canReorder else { return }
+                    move(from: source, to: destination)
+                }
+            case .covers:
+                ForEach(CardRow.chunk(visible, size: coverColumns)) { row in
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(row.cards) { card in coverCell(card) }
+                        ForEach(0..<(coverColumns - row.cards.count), id: \.self) { _ in
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
+                    }
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                }
+            case .index:
+                ForEach(CardRow.chunk(visible, size: indexColumns)) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 24) {
+                        ForEach(row.cards) { card in indexCell(card) }
+                        ForEach(0..<(indexColumns - row.cards.count), id: \.self) { _ in
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 3, leading: 16, bottom: 3, trailing: 16))
+                }
             }
         } header: {
-            Text("Recipes (\(visibleCards.count))")
+            Text(visible.count == cards.count
+                 ? "Recipes (\(cards.count))"
+                 : "Recipes (\(visible.count) of \(cards.count))")
+        } footer: {
+            if viewMode == .list && !isReadOnly && cards.count > 1 && !canReorder {
+                Text("Drag-to-reorder is available in Manual Order with no active filter.")
+            }
+        }
+    }
+
+    private var emptyMessage: String {
+        if cards.isEmpty { return "No recipes in this collection yet." }
+        if filter == .favorites && trimmedQuery.isEmpty { return "No favorites yet — tap the ♡ on a recipe to add one." }
+        if !trimmedQuery.isEmpty { return "No recipes match “\(trimmedQuery)”." }
+        return "No recipes match this filter."
+    }
+
+    private var browseControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("View", selection: $viewMode) {
+                ForEach(CollectionViewMode.allCases) { mode in
+                    Label(mode.label, systemImage: mode.systemImage).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal)
+            .accessibilityLabel("View")
+
+            filterChips
         }
     }
 
@@ -298,6 +472,71 @@ struct CollectionDetailView: View {
                 }
             }
         }
+        .contextMenu { recipeContextMenu(card) }
+    }
+
+    /// One 3:2 cover card (web `RecipeGalleryGrid` cell): cover art, title,
+    /// page badge, and a heart toggle on the cover corner.
+    private func coverCell(_ card: RecipeCard) -> some View {
+        Button {
+            openRecipeId = card.id
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Color.clear
+                    .aspectRatio(3 / 2, contentMode: .fit)
+                    .overlay { RecipeCoverArt(card: card, width: 480) }
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                Text(card.title)
+                    .font(.subheadline.weight(card.isPlaceholder ? .regular : .medium))
+                    .foregroundStyle(card.isPlaceholder ? Color.secondary : Color.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let pages = formattedPages(card) {
+                    Text(pages).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            FavoriteHeart(starred: card.starred, title: card.title, editable: !isReadOnly) {
+                toggleStar(card)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .contextMenu { recipeContextMenu(card) }
+        .accessibilityElement(children: .contain)
+    }
+
+    /// Dense title + page entry (web `RecipeIndex`).
+    private func indexCell(_ card: RecipeCard) -> some View {
+        Button {
+            openRecipeId = card.id
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if card.starred {
+                    Image(systemName: "heart.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.pink)
+                        .accessibilityLabel("Favorite")
+                }
+                Text(card.title)
+                    .font(card.isPlaceholder ? Font.callout : Font.callout.weight(.medium))
+                    .foregroundStyle(card.isPlaceholder ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let pages = formattedPages(card) {
+                    Text(pages)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         .contextMenu { recipeContextMenu(card) }
     }
 
@@ -339,8 +578,12 @@ struct CollectionDetailView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .automatic) {
             Menu {
-                Picker("Sort", selection: $sort) {
-                    ForEach(CollectionRecipeSort.allCases) { Text($0.label).tag($0) }
+                Picker("Sort", selection: $sortRaw) {
+                    ForEach(CollectionRecipeSort.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.inline)
+                Picker("View", selection: $viewMode) {
+                    ForEach(CollectionViewMode.allCases) { Label($0.label, systemImage: $0.systemImage).tag($0) }
                 }
                 .pickerStyle(.inline)
             } label: {
@@ -354,6 +597,20 @@ struct CollectionDetailView: View {
                 Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
                 Divider()
                 Button("Edit Collection", systemImage: "pencil") { showingEditCollection = true }
+                if let publicURL {
+                    Button("Copy Public Link", systemImage: "link") { copyPublicLink(publicURL) }
+                    ShareLink(item: publicURL) {
+                        Label("Share Public Link", systemImage: "square.and.arrow.up")
+                    }
+                }
+                Divider()
+                Section("AI Covers") {
+                    Button("Generate AI Collection Cover", systemImage: "sparkles") { generateCollectionCover() }
+                        .disabled(!isOnline || isQueuingCovers)
+                    Button("Generate Missing Recipe Covers", systemImage: "photo.stack") { generateRecipeCovers() }
+                        .disabled(!isOnline || isQueuingCovers || !cards.contains(where: \.hasContent))
+                }
+                Divider()
                 Button("Delete Collection", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     .disabled(model.isSyncing)
             } label: {
@@ -368,7 +625,7 @@ struct CollectionDetailView: View {
         #endif
     }
 
-    // MARK: Actions
+    // MARK: Loading
 
     private func load() {
         guard let repo = model.repository else { return }
@@ -388,11 +645,51 @@ struct CollectionDetailView: View {
                         && note.sharedWithHouseholdId == model.session?.householdId)
                 }
             } ?? []
+            lastMade = try repo.lastMadeByRecipe(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
+            refreshSearch()
             didLoad = true
         } catch {
             errorMessage = error.localizedDescription
         }
     }
+
+    /// Title OR ingredient-name match, resolved by SQLite over the
+    /// lowercased `ingredients_text` column (web `recipeMatches`).
+    private func refreshSearch() {
+        let query = trimmedQuery
+        guard !query.isEmpty, let repo = model.repository else {
+            matchingIds = nil
+            return
+        }
+        matchingIds = try? repo.searchCollectionRecipeIds(collectionId: collectionId, query: query)
+    }
+
+    private struct HouseholdStatusKey: Hashable {
+        let online: Bool
+        let householdId: String?
+        let owned: Bool
+    }
+
+    private func loadHouseholdStatus() async {
+        guard isOnline, !isReadOnly, collection != nil else {
+            householdStatus = nil
+            return
+        }
+        do {
+            let mine = try await model.supabaseClient.fetchMyHousehold()
+            guard !Task.isCancelled else { return }
+            if let mine {
+                householdStatus = mine.libraryShared ? .shared(householdName: mine.household.name) : .notSharing
+            } else {
+                householdStatus = .noHousehold
+            }
+        } catch {
+            // Status is decorative; leave it unknown rather than alerting.
+            if !Task.isCancelled { householdStatus = nil }
+        }
+    }
+
+    // MARK: Actions
 
     private func canEdit(_ note: CollectionNote) -> Bool {
         !isReadOnly && note.ownerId == model.currentOwnerId && note.sharedWithHouseholdId == nil
@@ -402,7 +699,7 @@ struct CollectionDetailView: View {
         guard !isReadOnly else { return }
         do {
             try action()
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -440,13 +737,142 @@ struct CollectionDetailView: View {
         }
         do {
             try repo.deleteCollection(id: collectionId, ownerId: model.currentOwnerId)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             if model.selectedSidebarItem == .collection(collectionId) {
                 model.selectedSidebarItem = .library
             }
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func copyPublicLink(_ url: URL) {
+        SettingsPasteboard.copy(url.absoluteString)
+        statusMessage = "Public link copied: \(url.absoluteString)"
+    }
+
+    private func generateCollectionCover() {
+        runCoverJob(follow: .collectionCover) {
+            try await model.generateCollectionCover(collectionId: collectionId)
+        }
+    }
+
+    private func generateRecipeCovers() {
+        runCoverJob(follow: .recipeCovers) {
+            try await model.generateMissingRecipeCovers(collectionId: collectionId)
+        }
+    }
+
+    private enum CoverFollow { case collectionCover, recipeCovers }
+
+    private func runCoverJob(follow: CoverFollow, _ work: @escaping @MainActor () async throws -> CoverGenerationOutcome) {
+        guard isOnline, !isReadOnly, !isQueuingCovers else { return }
+        isQueuingCovers = true
+        statusMessage = nil
+        Task {
+            defer { isQueuingCovers = false }
+            do {
+                let outcome = try await work()
+                statusMessage = outcome.message
+                coverFollowTask?.cancel()
+                switch (follow, outcome) {
+                case (.recipeCovers, .recipeCoversQueued(let n)) where n > 0:
+                    coverFollowTask = Task { await model.followCoverJobs() }
+                case (.collectionCover, _):
+                    coverFollowTask = Task { await model.followCollectionCoverJob() }
+                default:
+                    break
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Shared cover pieces
+
+/// A recipe's cover, or a warm placeholder for cover-less recipes.
+struct RecipeCoverArt: View {
+    let card: RecipeCard
+    let width: Int
+
+    var body: some View {
+        if let path = card.coverImagePath, !path.isEmpty {
+            RemoteCoverImage(path: path, width: width) { placeholder }
+        } else {
+            placeholder
+        }
+    }
+
+    private var placeholder: some View {
+        LinearGradient(
+            colors: [Color.orange.opacity(0.22), Color.orange.opacity(0.08)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .overlay {
+            Image(systemName: card.isPlaceholder ? "book.pages" : "fork.knife")
+                .font(.title2)
+                .foregroundStyle(Color.orange.opacity(0.55))
+        }
+    }
+}
+
+/// Heart toggle overlaid on a cover corner (read-only cards only show a filled heart).
+struct FavoriteHeart: View {
+    let starred: Bool
+    let title: String
+    let editable: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        if editable {
+            Button(action: toggle) {
+                heart
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(starred ? "Remove \(title) from favorites" : "Favorite \(title)")
+        } else if starred {
+            heart.accessibilityLabel("Favorite")
+        }
+    }
+
+    private var heart: some View {
+        Image(systemName: starred ? "heart.fill" : "heart")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(starred ? Color.pink : Color.white)
+            .padding(7)
+            .background(Color.black.opacity(0.3), in: Circle())
+            .padding(6)
+    }
+}
+
+/// A row of grid cells for the List-backed cover / index grids (each row is
+/// its own lazily-built List row).
+struct CardRow: Identifiable {
+    let id: String
+    let cards: [RecipeCard]
+
+    static func chunk(_ cards: [RecipeCard], size: Int) -> [CardRow] {
+        let size = max(1, size)
+        return stride(from: 0, to: cards.count, by: size).map { start in
+            let slice = Array(cards[start..<min(start + size, cards.count)])
+            return CardRow(id: slice.map(\.id).joined(separator: "|"), cards: slice)
+        }
+    }
+}
+
+extension AppModel {
+    /// Collection covers land via the normal collection pull; there is no
+    /// client-readable progress table, so pull a few times while the worker runs.
+    func followCollectionCoverJob() async {
+        for delay in [20, 30, 45, 60] {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, isOnlineSession else { return }
+            try? await waitForCurrentSync()
+            await syncNow()
         }
     }
 }
@@ -456,6 +882,7 @@ struct CollectionDetailView: View {
 private struct CollectionHeader: View {
     let collection: RecipeCollection
     let cards: [RecipeCard]
+    let householdStatus: HouseholdShareStatus?
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
@@ -486,6 +913,29 @@ private struct CollectionHeader: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+                if collection.moderationState == .takenDown {
+                    Label("Taken down by a moderator\(collection.moderationReason.map { ": \($0)" } ?? "")", systemImage: "exclamationmark.shield")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                switch householdStatus {
+                case .shared(let name):
+                    Label("Shared with \(name)", systemImage: "person.2.fill")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.green)
+                        .accessibilityHint("Your whole library is shared with your household. Manage it in Household settings.")
+                case .notSharing:
+                    Label("Library sharing is off", systemImage: "person.2.slash")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .noHousehold, .none:
+                    EmptyView()
+                }
             }
         }
         .padding(.vertical, 4)
@@ -542,7 +992,7 @@ private struct MoveRecipeSheet: View {
         guard !model.isSyncing, let repo = model.repository else { return }
         do {
             try repo.moveRecipe(recipeId: card.id, toCollectionId: target.id, ownerId: model.currentOwnerId)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
