@@ -26,7 +26,14 @@ import {
   type TocEntry,
   type ParsedNote,
 } from './parser.ts';
-import { NOTES_PROMPT, RECIPE_PROMPT, REMIX_PROMPT, REWRITE_PROMPT, TOC_PROMPT } from './prompts.ts';
+import {
+  MULTICOOK_PLAN_PROMPT,
+  NOTES_PROMPT,
+  RECIPE_PROMPT,
+  REMIX_PROMPT,
+  REWRITE_PROMPT,
+  TOC_PROMPT,
+} from './prompts.ts';
 import {
   buildRecipeEmbedText,
   embedBatch,
@@ -160,6 +167,19 @@ interface RemixJob {
   // Client-supplied working recipe to transform (source recipe on turn 1,
   // prior draft on chat follow-ups). jsonb → already an object here.
   input_recipe_json: unknown;
+  attempts: number;
+}
+
+interface MulticookPlanJob {
+  id: string;
+  session_id: string;
+  owner_id: string;
+  provider: Provider;
+  model: string;
+  prompt: string;
+  user_note: string;
+  fingerprint: string;
+  input_payload_json: unknown;
   attempts: number;
 }
 
@@ -358,6 +378,8 @@ Deno.serve(async (req) => {
     // Drain pending recipe-remix jobs. Same one-claim-per-invocation
     // discipline; the remix_kick + cron tick pick up any tail.
     const remixSummary = await runRemixLoop(workerId, wLog, onlyOwner);
+    // Drain pending Multicook AI plan jobs.
+    const multicookSummary = await runMulticookPlanLoop(workerId, wLog, onlyOwner);
     const importVariantSummary = await runImportVariantLoop(workerId, wLog, onlyOwner);
     // Drain pending recipe embedding jobs. Same shape as rewrite — a
     // single claim per invocation; the cron tick + save-side kicks
@@ -376,6 +398,8 @@ Deno.serve(async (req) => {
       rewrite_failed: rewriteSummary.failed,
       remix_processed: remixSummary.processed,
       remix_failed: remixSummary.failed,
+      multicook_processed: multicookSummary.processed,
+      multicook_failed: multicookSummary.failed,
       import_variant_processed: importVariantSummary.processed,
       import_variant_failed: importVariantSummary.failed,
       embed_processed: embedSummary.processed,
@@ -1913,6 +1937,378 @@ async function runOrMockRemix(p: {
       promptTokens: 0,
       completionTokens: 0,
       errorMessage: `REMIX_MOCK_MODE: forced ${row.error_kind}`,
+      latencyMs,
+    };
+  }
+  const responseText = JSON.stringify(row.response_json ?? {});
+  return {
+    errorKind: 'OK',
+    rawResponse: responseText,
+    text: responseText,
+    promptTokens: 0,
+    completionTokens: 0,
+    latencyMs,
+  };
+}
+
+// ---------- multicook AI plan pipeline ----------
+
+const VALID_MULTICOOK_PHASES = new Set([
+  'PREHEAT_AND_PREP',
+  'LONG_COOK',
+  'ACTIVE_COOK',
+  'FINISH_AND_SERVE',
+]);
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+function parseMulticookPlanJson(raw: string): Record<string, unknown> {
+  const cleaned = stripJsonCodeFences(raw);
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Multicook plan JSON must be an object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+  if (rawSteps.length === 0) {
+    throw new Error('Multicook plan contained no steps');
+  }
+
+  const vesselPlan = (Array.isArray(obj.vesselPlan) ? obj.vesselPlan : [])
+    .filter((v): v is Record<string, unknown> => !!v && typeof v === 'object')
+    .map((v) => ({
+      name: String(v.name ?? '').trim(),
+      size: typeof v.size === 'string' && v.size.trim() ? v.size.trim() : null,
+      count: Math.max(1, Math.round(Number(v.count) || 1)),
+      recipeIds: Array.isArray(v.recipeIds) ? v.recipeIds.map((x) => String(x)).filter(Boolean) : [],
+      reuseNote: typeof v.reuseNote === 'string' && v.reuseNote.trim() ? v.reuseNote.trim() : null,
+    }))
+    .filter((v) => v.name.length > 0);
+
+  const sharedPrepCallouts = (Array.isArray(obj.sharedPrepCallouts) ? obj.sharedPrepCallouts : [])
+    .filter((c): c is Record<string, unknown> => !!c && typeof c === 'object')
+    .map((c) => ({
+      ingredient: String(c.ingredient ?? '').trim(),
+      totalText: String(c.totalText ?? '').trim(),
+      recipeIds: Array.isArray(c.recipeIds) ? c.recipeIds.map((x) => String(x)).filter(Boolean) : [],
+      tip: String(c.tip ?? '').trim(),
+    }))
+    .filter((c) => c.ingredient.length > 0 || c.tip.length > 0);
+
+  const steps = rawSteps
+    .filter((s): s is Record<string, unknown> => !!s && typeof s === 'object')
+    .map((s, idx) => {
+      const phaseRaw = String(s.phase ?? 'ACTIVE_COOK').toUpperCase();
+      const phase = VALID_MULTICOOK_PHASES.has(phaseRaw) ? phaseRaw : 'ACTIVE_COOK';
+      const dur = Number(s.durationSec);
+      const tempObj = s.temperature && typeof s.temperature === 'object'
+        ? (s.temperature as Record<string, unknown>)
+        : null;
+      const tempVal = tempObj ? Number(tempObj.value) : NaN;
+      const tempUnit = tempObj ? String(tempObj.unit ?? '').toUpperCase() : '';
+      const temperature =
+        Number.isFinite(tempVal) && (tempUnit === 'FAHRENHEIT' || tempUnit === 'CELSIUS')
+          ? { value: tempVal, unit: tempUnit }
+          : null;
+      return {
+        id: typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `ai-step-${idx + 1}`,
+        phase,
+        offsetMinutes: Number.isFinite(Number(s.offsetMinutes)) ? Math.max(0, Math.round(Number(s.offsetMinutes))) : null,
+        recipeIds: Array.isArray(s.recipeIds) ? s.recipeIds.map((x) => String(x)).filter(Boolean) : [],
+        title: String(s.title ?? `Step ${idx + 1}`).trim(),
+        instruction: String(s.instruction ?? '').trim(),
+        ingredientsUsed: Array.isArray(s.ingredientsUsed)
+          ? s.ingredientsUsed.map((x) => String(x).trim()).filter(Boolean)
+          : [],
+        equipmentUsed: Array.isArray(s.equipmentUsed)
+          ? s.equipmentUsed.map((x) => String(x).trim()).filter(Boolean)
+          : [],
+        durationSec: Number.isFinite(dur) && dur > 0 ? Math.round(dur) : null,
+        temperature,
+        parallelizable: Boolean(s.parallelizable),
+        whyNow: typeof s.whyNow === 'string' && s.whyNow.trim() ? s.whyNow.trim() : null,
+      };
+    })
+    .filter((s) => s.instruction.length > 0);
+
+  if (steps.length === 0) {
+    throw new Error('Multicook plan contained no usable steps');
+  }
+
+  const totalEst = Number(obj.totalEstimatedMinutes);
+  return {
+    summary: String(obj.summary ?? '').trim(),
+    totalEstimatedMinutes: Number.isFinite(totalEst) && totalEst > 0 ? Math.round(totalEst) : null,
+    vesselPlan,
+    sharedPrepCallouts,
+    ovenStrategy: typeof obj.ovenStrategy === 'string' && obj.ovenStrategy.trim() ? obj.ovenStrategy.trim() : null,
+    steps,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+async function runMulticookPlanLoop(
+  workerId: string,
+  log: ReturnType<typeof makeLog>,
+  onlyOwner: string | null,
+): Promise<{ processed: number; failed: number }> {
+  let processed = 0;
+  let failed = 0;
+  const jobs = await claimMulticookPlanBatch(workerId, log, onlyOwner);
+  if (jobs.length === 0) return { processed, failed };
+  log.info('claimed multicook plan jobs', { count: jobs.length });
+
+  for (let i = 0; i < jobs.length; i += PARALLEL) {
+    const chunk = jobs.slice(i, i + PARALLEL);
+    const results = await Promise.all(
+      chunk.map((j) => processMulticookPlanJob(j, workerId, log.child({ item: shortId(j.id) }))),
+    );
+    for (const r of results) {
+      if (r === 'DONE') processed++;
+      else failed++;
+    }
+  }
+  return { processed, failed };
+}
+
+async function claimMulticookPlanBatch(
+  workerId: string,
+  log: ReturnType<typeof makeLog>,
+  onlyOwner: string | null,
+): Promise<MulticookPlanJob[]> {
+  const { data, error } = await supabase.rpc('multicook_plan_claim_next', {
+    p_worker_id: workerId,
+    p_lease_seconds: LEASE_SECONDS,
+    p_limit: CLAIM_BATCH,
+    p_only_owner: onlyOwner,
+  });
+  if (error) {
+    log.error('multicook_plan_claim_next failed', { code: error.code, message: error.message });
+    return [];
+  }
+  return (data ?? []) as MulticookPlanJob[];
+}
+
+async function processMulticookPlanJob(
+  job: MulticookPlanJob,
+  workerId: string,
+  log: ReturnType<typeof makeLog>,
+): Promise<'DONE' | 'FAILED'> {
+  const claimToken = workerId;
+  const started = Date.now();
+  log.info('multicook plan start', {
+    provider: job.provider,
+    model: job.model,
+    attempts: job.attempts,
+    session: shortId(job.session_id),
+  });
+
+  const payload = job.input_payload_json;
+  if (!payload || typeof payload !== 'object') {
+    await failMulticookPlan(job, claimToken, 'OTHER', 'No Multicook payload supplied.', Date.now() - started, 'FAILED', log);
+    return 'FAILED';
+  }
+
+  let key: UserKey | null = null;
+  try {
+    key = await loadUserKey(job.owner_id, job.provider, null, log);
+  } catch (err) {
+    log.error('loadUserKey threw', { error: err instanceof Error ? err.message : String(err) });
+  }
+  if (!key && !MOCK_MODE) {
+    await failMulticookPlan(
+      job,
+      claimToken,
+      'AUTH',
+      `No API key configured for ${job.provider}. Add it in Settings.`,
+      Date.now() - started,
+      'FAILED',
+      log,
+    );
+    return 'FAILED';
+  }
+
+  const basePrompt = job.prompt?.trim() ? job.prompt : MULTICOOK_PLAN_PROMPT;
+  const noteBlock = job.user_note?.trim() ? `\n\nKitchen constraints / note from user: ${job.user_note.trim()}` : '';
+  const prompt = `${basePrompt}${noteBlock}\n\nMulticook session payload:\n${JSON.stringify(payload, null, 2)}`;
+
+  const result = await runOrMockMulticookPlan({
+    sessionId: job.session_id,
+    provider: job.provider,
+    model: job.model,
+    apiKey: key?.apiKey ?? '',
+    baseUrl: key?.baseUrl ?? undefined,
+    prompt,
+    log,
+  });
+
+  if (result.errorKind === 'RATE_LIMIT' || result.errorKind === 'NETWORK' || result.errorKind === 'TIMEOUT') {
+    const nextState = job.attempts < MAX_TRANSIENT_RETRIES ? 'PENDING' : 'FAILED';
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+    await failMulticookPlan(
+      job,
+      claimToken,
+      result.errorKind,
+      result.errorMessage ?? result.errorKind,
+      result.latencyMs,
+      nextState,
+      log,
+      { promptTokens: result.promptTokens, completionTokens: result.completionTokens, costUsdMicros: cost },
+    );
+    return 'FAILED';
+  }
+  if (result.errorKind !== 'OK') {
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+    await failMulticookPlan(
+      job,
+      claimToken,
+      result.errorKind,
+      result.errorMessage ?? result.errorKind,
+      result.latencyMs,
+      'FAILED',
+      log,
+      { promptTokens: result.promptTokens, completionTokens: result.completionTokens, costUsdMicros: cost },
+    );
+    return 'FAILED';
+  }
+
+  let plan: Record<string, unknown>;
+  try {
+    plan = parseMulticookPlanJson(result.text ?? '');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const nextState = job.attempts < MAX_PARSE_RETRIES ? 'PENDING' : 'FAILED';
+    const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+    log.warn('multicook plan parse error', { message: msg, next_state: nextState });
+    await failMulticookPlan(job, claimToken, 'PARSE', msg, result.latencyMs, nextState, log, {
+      promptTokens: result.promptTokens,
+      completionTokens: result.completionTokens,
+      costUsdMicros: cost,
+    });
+    return 'FAILED';
+  }
+
+  const cost = costUsdMicros(job.provider, job.model, result.promptTokens, result.completionTokens);
+  const { data: ok, error } = await supabase.rpc('multicook_plan_complete', {
+    p_job_id: job.id,
+    p_claim_token: claimToken,
+    p_attempt: {
+      provider: job.provider,
+      model: job.model,
+      error_kind: 'OK',
+      prompt_tokens: result.promptTokens,
+      completion_tokens: result.completionTokens,
+      cost_usd_micros: cost,
+      latency_ms: result.latencyMs,
+    },
+    p_result: plan,
+  });
+  if (error) {
+    log.error('multicook_plan_complete error', { code: error.code, message: error.message });
+    return 'FAILED';
+  }
+  if (!ok) log.warn('multicook_plan_complete returned false (lease lost)');
+  return 'DONE';
+}
+
+async function failMulticookPlan(
+  job: MulticookPlanJob,
+  claimToken: string,
+  errorKind: ErrorKind,
+  errorMessage: string,
+  latencyMs: number,
+  nextState: 'PENDING' | 'FAILED',
+  log: ReturnType<typeof makeLog>,
+  usage?: { promptTokens: number; completionTokens: number; costUsdMicros: number },
+): Promise<void> {
+  const { error } = await supabase.rpc('multicook_plan_fail', {
+    p_job_id: job.id,
+    p_claim_token: claimToken,
+    p_attempt: {
+      provider: job.provider,
+      model: job.model,
+      error_kind: errorKind,
+      error_message: errorMessage,
+      latency_ms: latencyMs,
+      prompt_tokens: usage?.promptTokens ?? 0,
+      completion_tokens: usage?.completionTokens ?? 0,
+      cost_usd_micros: usage?.costUsdMicros ?? 0,
+    },
+    p_next_state: nextState,
+  });
+  if (error) {
+    log.error('multicook_plan_fail rpc error', { code: error.code, message: error.message });
+  }
+}
+
+async function runOrMockMulticookPlan(p: {
+  sessionId: string;
+  provider: Provider;
+  model: string;
+  apiKey: string;
+  baseUrl?: string;
+  prompt: string;
+  log?: ReturnType<typeof makeLog>;
+}): Promise<OcrCallLike> {
+  if (!MOCK_MODE) {
+    return await runOcr({
+      provider: p.provider,
+      model: p.model,
+      apiKey: p.apiKey,
+      baseUrl: p.baseUrl,
+      prompt: p.prompt,
+      images: [],
+      log: p.log
+        ? (m: string, extra?: Record<string, unknown>) => p.log!.info(m, extra)
+        : undefined,
+    });
+  }
+  const probes: Array<{ session_id: string; provider: string; model: string }> = [
+    { session_id: p.sessionId, provider: p.provider, model: p.model },
+    { session_id: p.sessionId, provider: p.provider, model: '' },
+    { session_id: '*', provider: p.provider, model: p.model },
+    { session_id: '*', provider: p.provider, model: '' },
+  ];
+  let row: { response_json: unknown; error_kind: ErrorKind | null; latency_ms: number | null } | null = null;
+  for (const probe of probes) {
+    const { data, error } = await supabase
+      .from('multicook_plan_test_fixtures')
+      .select('response_json, error_kind, latency_ms')
+      .eq('session_id', probe.session_id)
+      .eq('provider', probe.provider)
+      .eq('model', probe.model)
+      .maybeSingle();
+    if (error) {
+      logLine('error', 'multicook_plan_test_fixtures lookup', {}, { code: error.code, message: error.message, ...probe });
+      continue;
+    }
+    if (data) {
+      row = data as { response_json: unknown; error_kind: ErrorKind | null; latency_ms: number | null };
+      break;
+    }
+  }
+  if (!row) {
+    return {
+      errorKind: 'OTHER',
+      rawResponse: 'no fixture',
+      promptTokens: 0,
+      completionTokens: 0,
+      errorMessage: `MULTICOOK_MOCK_MODE: no fixture for session ${p.sessionId}`,
+      latencyMs: 0,
+    };
+  }
+  const latencyMs = row.latency_ms ?? 0;
+  if (row.error_kind && row.error_kind !== 'OK') {
+    return {
+      errorKind: row.error_kind,
+      rawResponse: JSON.stringify(row.response_json ?? {}),
+      promptTokens: 0,
+      completionTokens: 0,
+      errorMessage: `MULTICOOK_MOCK_MODE: forced ${row.error_kind}`,
       latencyMs,
     };
   }

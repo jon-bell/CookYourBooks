@@ -14,6 +14,7 @@ export const PRIMARY_NAV: readonly NavItem[] = [
   { label: 'Discover', to: '/discover' },
   { label: 'Search', to: '/search' },
   { label: 'Shopping', to: '/shopping' },
+  { label: 'Multicook', to: '/multicook' },
   { label: 'Cooking', to: '/cooking' },
   { label: 'Add', to: '/import' },
 ];

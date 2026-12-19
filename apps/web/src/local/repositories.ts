@@ -13,6 +13,10 @@ import type {
   CollectionNoteRepository,
   CookingEvent,
   CookingEventRepository,
+  MulticookAIPlan,
+  MulticookProgressState,
+  MulticookRecipeEntry,
+  MulticookSession,
   Recipe,
   RecipeCollection,
   RecipeCollectionRepository,
@@ -24,6 +28,7 @@ import type {
 import {
   createWebCollection,
   EMBEDDING_DIM,
+  EMPTY_MULTICOOK_PROGRESS,
   newTagId,
   normalizeLabel,
 } from '@cookyourbooks/domain';
@@ -865,6 +870,7 @@ const HOUSEHOLD_MARKED_TABLES = [
   'cooking_events',
   'recipe_tags',
   'collection_notes',
+  'multicook_sessions',
 ] as const;
 
 /**
@@ -1733,13 +1739,42 @@ export class LocalCookingEventRepository implements CookingEventRepository {
     await enqueue({ kind: 'cooking_event_save', entity_id: event.id });
   }
 
+  /** Inspect linked cooking event IDs owned by this user to see which are still PLANNED vs already COOKED. */
+  async inspectLinkedEvents(
+    ids: readonly string[],
+  ): Promise<{ plannedIds: string[]; hasCooked: boolean }> {
+    const unique = [...new Set(ids.filter((id) => id.trim().length > 0))];
+    if (unique.length === 0) return { plannedIds: [], hasCooked: false };
+    const db = await getLocalDb();
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = (await db.execO<{ id: string; status: string }>(
+      `select id, status
+         from cooking_events
+        where deleted = 0
+          and owner_id = ?
+          and id in (${placeholders})`,
+      [this.ownerId, ...unique],
+    )) as Array<{ id: string; status: string }>;
+    const statusById = new Map(rows.map((r) => [r.id, r.status]));
+    const plannedIds = unique.filter((id) => statusById.get(id) === 'PLANNED');
+    const hasCooked = unique.some((id) => statusById.get(id) === 'COOKED');
+    return { plannedIds, hasCooked };
+  }
+
   /** PLANNED -> COOKED, capturing the recipe snapshot at cook time. */
   async markCooked(id: string, snapshot: RecipeSnapshot): Promise<void> {
     const db = await getLocalDb();
+    const existing = (await db.execO<{ id: string }>(
+      `select id from cooking_events
+        where id = ? and owner_id = ? and status = 'PLANNED' and deleted = 0
+        limit 1`,
+      [id, this.ownerId],
+    )) as Array<{ id: string }>;
+    if (existing.length === 0) return;
     await db.exec(
       `update cooking_events
-          set status = 'COOKED', recipe_snapshot = ?, updated_at = ?, deleted = 0
-        where id = ? and owner_id = ?`,
+          set status = 'COOKED', recipe_snapshot = ?, updated_at = ?
+        where id = ? and owner_id = ? and status = 'PLANNED' and deleted = 0`,
       [JSON.stringify(snapshot), now(), id, this.ownerId],
     );
     await enqueue({ kind: 'cooking_event_save', entity_id: id });
@@ -2543,3 +2578,349 @@ export async function countSearchableEmbeddings(ownerId: string): Promise<number
 // (`searchRecipes`), which also covers household-shared recipes and "not
 // imported" placeholders. The semantic path falls back to it via
 // collectionRepo(ownerId).searchRecipes() in apps/web/src/search.
+
+// ---------- Multicook sessions (2026-07-18) ----------
+
+interface MulticookSessionLocalRow {
+  id: string;
+  owner_id: string;
+  title: string;
+  status: string;
+  planned_date: string | null;
+  meal_slot: string | null;
+  target_serve_time: string | null;
+  notes: string | null;
+  recipes: string;
+  progress_state: string;
+  ai_plan: string | null;
+  ai_plan_fingerprint: string | null;
+  shared_with_household_id: string | null;
+  updated_at: number;
+  deleted: number;
+}
+
+export interface MulticookSessionRecord extends MulticookSession {
+  readonly ownerId: string;
+  readonly sharedWithHouseholdId: string | null;
+  readonly updatedAt: number;
+}
+
+export interface MulticookSessionUpsertInput {
+  id: string;
+  owner_id: string;
+  title: string;
+  status: string;
+  planned_date?: string | null;
+  meal_slot?: string | null;
+  target_serve_time?: string | null;
+  notes?: string | null;
+  recipes?: unknown;
+  progress_state?: unknown;
+  ai_plan?: unknown;
+  ai_plan_fingerprint?: string | null;
+  updated_at?: string | number;
+}
+
+function toJsonString(v: unknown, fallback: string): string {
+  if (v === null || v === undefined) return fallback;
+  return typeof v === 'string' ? v : JSON.stringify(v);
+}
+
+function toNullableJsonString(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  return typeof v === 'string' ? v : JSON.stringify(v);
+}
+
+function parseMulticookRecipes(text: string | null): MulticookRecipeEntry[] {
+  if (!text) return [];
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) ? (parsed as MulticookRecipeEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseMulticookProgress(text: string | null): MulticookProgressState {
+  if (!text) return EMPTY_MULTICOOK_PROGRESS;
+  try {
+    const parsed = JSON.parse(text) as Partial<MulticookProgressState>;
+    return {
+      checkedMiseKeys: Array.isArray(parsed.checkedMiseKeys) ? parsed.checkedMiseKeys : [],
+      checkedIngredientKeys: Array.isArray(parsed.checkedIngredientKeys)
+        ? parsed.checkedIngredientKeys
+        : [],
+      checkedEquipmentKeys: Array.isArray(parsed.checkedEquipmentKeys)
+        ? parsed.checkedEquipmentKeys
+        : [],
+      completedStepKeys: Array.isArray(parsed.completedStepKeys) ? parsed.completedStepKeys : [],
+    };
+  } catch {
+    return EMPTY_MULTICOOK_PROGRESS;
+  }
+}
+
+function parseMulticookAIPlan(text: string | null): MulticookAIPlan | undefined {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as MulticookAIPlan | null;
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rowToMulticookSessionRecord(row: MulticookSessionLocalRow): MulticookSessionRecord {
+  const status = row.status === 'PLANNED' || row.status === 'COMPLETED' ? row.status : 'ACTIVE';
+  return {
+    id: row.id,
+    title: row.title,
+    status,
+    ...(row.planned_date ? { plannedDate: row.planned_date } : {}),
+    ...(row.meal_slot ? { mealSlot: row.meal_slot as MulticookSession['mealSlot'] } : {}),
+    ...(row.target_serve_time ? { targetServeTime: row.target_serve_time } : {}),
+    ...(row.notes ? { notes: row.notes } : {}),
+    recipes: parseMulticookRecipes(row.recipes),
+    progressState: parseMulticookProgress(row.progress_state),
+    ...(row.ai_plan ? { aiPlan: parseMulticookAIPlan(row.ai_plan) } : {}),
+    ...(row.ai_plan_fingerprint ? { aiPlanFingerprint: row.ai_plan_fingerprint } : {}),
+    ownerId: row.owner_id,
+    sharedWithHouseholdId: row.shared_with_household_id,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function upsertMulticookSessionRow(
+  row: MulticookSessionUpsertInput,
+  householdId: string | null = null,
+): Promise<void> {
+  const db = await getLocalDb();
+  const ts =
+    typeof row.updated_at === 'number'
+      ? row.updated_at
+      : row.updated_at
+        ? Date.parse(row.updated_at) || now()
+        : now();
+  await db.exec(
+    `insert into multicook_sessions
+       (id, owner_id, title, status, planned_date, meal_slot, target_serve_time,
+        notes, recipes, progress_state, ai_plan, ai_plan_fingerprint,
+        shared_with_household_id, updated_at, deleted)
+     values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+     on conflict(id) do update set
+       title=excluded.title,
+       status=excluded.status,
+       planned_date=excluded.planned_date,
+       meal_slot=excluded.meal_slot,
+       target_serve_time=excluded.target_serve_time,
+       notes=excluded.notes,
+       recipes=excluded.recipes,
+       progress_state=excluded.progress_state,
+       ai_plan=excluded.ai_plan,
+       ai_plan_fingerprint=excluded.ai_plan_fingerprint,
+       shared_with_household_id=coalesce(excluded.shared_with_household_id, multicook_sessions.shared_with_household_id),
+       updated_at=excluded.updated_at,
+       deleted=0
+     where excluded.updated_at >= multicook_sessions.updated_at`,
+    [
+      row.id,
+      row.owner_id,
+      row.title,
+      row.status,
+      row.planned_date ?? null,
+      row.meal_slot ?? null,
+      row.target_serve_time ?? null,
+      row.notes ?? null,
+      toJsonString(row.recipes, '[]'),
+      toJsonString(row.progress_state, '{}'),
+      toNullableJsonString(row.ai_plan),
+      row.ai_plan_fingerprint ?? null,
+      householdId,
+      ts,
+    ],
+  );
+}
+
+export interface MulticookPlanJobSummary {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly status: 'PENDING' | 'CLAIMED' | 'DONE' | 'FAILED';
+  readonly attempts: number;
+  readonly lastError: string | null;
+  readonly updatedAt: number;
+}
+
+export async function upsertMulticookPlanJobRow(row: {
+  id: string;
+  owner_id: string;
+  session_id: string;
+  status: string;
+  provider: string;
+  model: string;
+  user_note?: string | null;
+  fingerprint?: string | null;
+  attempts?: number;
+  last_error?: string | null;
+  result_json?: unknown;
+  updated_at?: string | number;
+}): Promise<void> {
+  const db = await getLocalDb();
+  const ts =
+    typeof row.updated_at === 'number'
+      ? row.updated_at
+      : row.updated_at
+        ? Date.parse(row.updated_at) || now()
+        : now();
+  await db.exec(
+    `insert into multicook_plan_jobs
+       (id, owner_id, session_id, status, provider, model, user_note,
+        fingerprint, attempts, last_error, result_json, updated_at, deleted)
+     values (?,?,?,?,?,?,?,?,?,?,?,?,0)
+     on conflict(id) do update set
+       status=excluded.status,
+       provider=excluded.provider,
+       model=excluded.model,
+       user_note=excluded.user_note,
+       fingerprint=excluded.fingerprint,
+       attempts=excluded.attempts,
+       last_error=excluded.last_error,
+       result_json=excluded.result_json,
+       updated_at=excluded.updated_at,
+       deleted=0
+     where excluded.updated_at >= multicook_plan_jobs.updated_at`,
+    [
+      row.id,
+      row.owner_id,
+      row.session_id,
+      row.status,
+      row.provider,
+      row.model,
+      row.user_note ?? '',
+      row.fingerprint ?? '',
+      row.attempts ?? 0,
+      row.last_error ?? null,
+      toNullableJsonString(row.result_json),
+      ts,
+    ],
+  );
+}
+
+export class LocalMulticookSessionRepository {
+  constructor(private readonly ownerId: string) {}
+
+  async listAll(): Promise<MulticookSessionRecord[]> {
+    const db = await getLocalDb();
+    const rows = await db.execO<MulticookSessionLocalRow>(
+      `select * from multicook_sessions
+        where deleted = 0
+          and (owner_id = ? or shared_with_household_id is not null)
+        order by
+          case status when 'ACTIVE' then 0 when 'PLANNED' then 1 else 2 end asc,
+          updated_at desc`,
+      [this.ownerId],
+    );
+    return rows.map(rowToMulticookSessionRecord);
+  }
+
+  async findById(id: string): Promise<MulticookSessionRecord | undefined> {
+    const db = await getLocalDb();
+    const rows = await db.execO<MulticookSessionLocalRow>(
+      `select * from multicook_sessions
+        where id = ? and deleted = 0
+          and (owner_id = ? or shared_with_household_id is not null)
+        limit 1`,
+      [id, this.ownerId],
+    );
+    return rows[0] ? rowToMulticookSessionRecord(rows[0]) : undefined;
+  }
+
+  async findByPlannedDate(
+    plannedDate: string,
+    mealSlot?: string | null,
+  ): Promise<MulticookSessionRecord | undefined> {
+    const db = await getLocalDb();
+    const rows = await db.execO<MulticookSessionLocalRow>(
+      mealSlot
+        ? `select * from multicook_sessions
+            where deleted = 0 and owner_id = ? and planned_date = ? and meal_slot = ?
+            order by updated_at desc limit 1`
+        : `select * from multicook_sessions
+            where deleted = 0 and owner_id = ? and planned_date = ? and meal_slot is null
+            order by updated_at desc limit 1`,
+      mealSlot ? [this.ownerId, plannedDate, mealSlot] : [this.ownerId, plannedDate],
+    );
+    return rows[0] ? rowToMulticookSessionRecord(rows[0]) : undefined;
+  }
+
+  async save(session: MulticookSession): Promise<void> {
+    await upsertMulticookSessionRow({
+      id: session.id,
+      owner_id: this.ownerId,
+      title: session.title,
+      status: session.status,
+      planned_date: session.plannedDate ?? null,
+      meal_slot: session.mealSlot ?? null,
+      target_serve_time: session.targetServeTime ?? null,
+      notes: session.notes ?? null,
+      recipes: session.recipes,
+      progress_state: session.progressState,
+      ai_plan: session.aiPlan ?? null,
+      ai_plan_fingerprint: session.aiPlanFingerprint ?? null,
+      updated_at: now(),
+    });
+    await enqueue({ kind: 'multicook_session_save', entity_id: session.id });
+  }
+
+  async delete(id: string): Promise<void> {
+    const db = await getLocalDb();
+    await db.exec(
+      `update multicook_sessions set deleted = 1, updated_at = ?
+        where id = ? and owner_id = ?`,
+      [now(), id, this.ownerId],
+    );
+    await enqueue({ kind: 'multicook_session_delete', entity_id: id });
+  }
+
+  async latestPlanJob(sessionId: string): Promise<MulticookPlanJobSummary | null> {
+    const db = await getLocalDb();
+    const rows = (await db.execO<{
+      id: string;
+      session_id: string;
+      status: string;
+      attempts: number;
+      last_error: string | null;
+      updated_at: number;
+    }>(
+      `select id, session_id, status, attempts, last_error, updated_at
+         from multicook_plan_jobs
+        where deleted = 0 and session_id = ? and owner_id = ?
+        order by updated_at desc
+        limit 1`,
+      [sessionId, this.ownerId],
+    )) as Array<{
+      id: string;
+      session_id: string;
+      status: string;
+      attempts: number;
+      last_error: string | null;
+      updated_at: number;
+    }>;
+    const r = rows[0];
+    if (!r) return null;
+    const status =
+      r.status === 'PENDING' ||
+      r.status === 'CLAIMED' ||
+      r.status === 'DONE' ||
+      r.status === 'FAILED'
+        ? r.status
+        : 'FAILED';
+    return {
+      id: r.id,
+      sessionId: r.session_id,
+      status,
+      attempts: r.attempts,
+      lastError: r.last_error,
+      updatedAt: r.updated_at,
+    };
+  }
+}

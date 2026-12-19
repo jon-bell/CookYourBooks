@@ -20,6 +20,7 @@ import { CookingHistoryPanel } from '../cooking/CookingHistoryPanel.js';
 import { CookingPanel } from '../cooking/CookingPanel.js';
 import { useRecordRecipeView } from '../cooking/queries.js';
 import { TagEditor } from '../cooking/TagEditor.js';
+import { useQuickAddToMulticook } from '../multicook/queries.js';
 import {
   toDomainRule,
   useGlobalConversionRules,
@@ -82,6 +83,7 @@ export function RecipePage() {
   const deleteRecipe = useDeleteRecipe(collectionId ?? '');
   const saveRecipe = useSaveRecipe(collectionId ?? '');
   const toggleFavoriteMutation = useToggleRecipeFavorite();
+  const quickAddToMulticook = useQuickAddToMulticook();
   const { data: parent } = useRecipeSummary(recipe?.parentRecipeId);
   const { data: adaptations = [] } = useAdaptations(recipe?.id);
   // Resolve ingredient → recipe cross-reference links (keyed by stable
@@ -378,6 +380,24 @@ export function RecipePage() {
           >
             Cook mode
           </Link>
+          <button
+            type="button"
+            disabled={quickAddToMulticook.isPending}
+            onClick={() => {
+              quickAddToMulticook.mutate(
+                { recipeId: recipe.id, recipeTitle: recipe.title, scaleFactor: scale },
+                {
+                  onSuccess: (session) => {
+                    void navigate(`/multicook/${session.id}`);
+                  },
+                },
+              );
+            }}
+            data-testid="add-to-multicook"
+            className="rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-3 py-1.5 text-sm font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60"
+          >
+            + Multicook
+          </button>
           <Link
             to={`/collections/${collection.id}/recipes/${recipe.id}/edit`}
             className="rounded-md px-3 py-1.5 text-sm text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800"

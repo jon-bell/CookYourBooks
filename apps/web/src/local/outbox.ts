@@ -31,7 +31,10 @@ export type OutboxKind =
   // Collection "general notes" (OCR'd intro pages or hand-written). Plain
   // PostgREST upsert/delete on collection_notes — no RPC.
   | 'collection_note_save'
-  | 'collection_note_delete';
+  | 'collection_note_delete'
+  // Multicook sessions (2026-07-18). Plain PostgREST upsert/delete.
+  | 'multicook_session_save'
+  | 'multicook_session_delete';
 
 export interface OutboxEntry {
   id: number;
@@ -53,6 +56,7 @@ const HARD_DELETE_KINDS: ReadonlySet<OutboxKind> = new Set([
   'cooking_event_delete',
   'recipe_tag_delete',
   'collection_note_delete',
+  'multicook_session_delete',
 ]);
 
 export async function enqueue(entry: {

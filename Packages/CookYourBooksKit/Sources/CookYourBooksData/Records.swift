@@ -996,14 +996,135 @@ public enum OutboxKind: String, Sendable, Codable, Hashable {
     case recipeTagDelete = "recipe_tag_delete"
     case collectionNoteSave = "collection_note_save"
     case collectionNoteDelete = "collection_note_delete"
+    case multicookSessionSave = "multicook_session_save"
+    case multicookSessionDelete = "multicook_session_delete"
 
     public var isHardDelete: Bool {
         switch self {
-        case .conversionRuleDelete, .cookingEventDelete, .recipeTagDelete, .collectionNoteDelete:
+        case .conversionRuleDelete, .cookingEventDelete, .recipeTagDelete, .collectionNoteDelete, .multicookSessionDelete:
             return true
         default:
             return false
         }
+    }
+}
+
+public struct MulticookSessionRecord: Codable, FetchableRecord, PersistableRecord, Sendable, Hashable {
+    public static let databaseTableName = "multicook_sessions"
+
+    public var id: String
+    public var ownerId: String
+    public var title: String
+    public var status: String
+    public var plannedDate: String?
+    public var mealSlot: String?
+    public var targetServeTime: String?
+    public var notes: String?
+    public var recipes: String
+    public var progressState: String
+    public var aiPlan: String?
+    public var aiPlanFingerprint: String?
+    public var sharedWithHouseholdId: String?
+    public var updatedAt: Int64
+    public var deleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case ownerId = "owner_id"
+        case title, status
+        case plannedDate = "planned_date"
+        case mealSlot = "meal_slot"
+        case targetServeTime = "target_serve_time"
+        case notes, recipes
+        case progressState = "progress_state"
+        case aiPlan = "ai_plan"
+        case aiPlanFingerprint = "ai_plan_fingerprint"
+        case sharedWithHouseholdId = "shared_with_household_id"
+        case updatedAt = "updated_at"
+        case deleted
+    }
+
+    public init(
+        id: String,
+        ownerId: String,
+        title: String,
+        status: String,
+        plannedDate: String? = nil,
+        mealSlot: String? = nil,
+        targetServeTime: String? = nil,
+        notes: String? = nil,
+        recipes: String = "[]",
+        progressState: String = "{}",
+        aiPlan: String? = nil,
+        aiPlanFingerprint: String? = nil,
+        sharedWithHouseholdId: String? = nil,
+        updatedAt: Int64,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.ownerId = ownerId
+        self.title = title
+        self.status = status
+        self.plannedDate = plannedDate
+        self.mealSlot = mealSlot
+        self.targetServeTime = targetServeTime
+        self.notes = notes
+        self.recipes = recipes
+        self.progressState = progressState
+        self.aiPlan = aiPlan
+        self.aiPlanFingerprint = aiPlanFingerprint
+        self.sharedWithHouseholdId = sharedWithHouseholdId
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    public init(domain: MulticookSession, ownerId: String, updatedAt: Int64) {
+        let enc = JSONEncoder()
+        let recipesStr = (try? enc.encode(domain.recipes)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let progressStr = (try? enc.encode(domain.progressState)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let aiStr = domain.aiPlan.flatMap { try? enc.encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
+        self.init(
+            id: domain.id,
+            ownerId: ownerId,
+            title: domain.title,
+            status: domain.status.rawValue,
+            plannedDate: domain.plannedDate,
+            mealSlot: domain.mealSlot?.rawValue,
+            targetServeTime: domain.targetServeTime,
+            notes: domain.notes,
+            recipes: recipesStr,
+            progressState: progressStr,
+            aiPlan: aiStr,
+            aiPlanFingerprint: domain.aiPlanFingerprint,
+            sharedWithHouseholdId: domain.sharedWithHouseholdId,
+            updatedAt: updatedAt,
+            deleted: false
+        )
+    }
+
+    public func toDomain() -> MulticookSession {
+        let dec = JSONDecoder()
+        let decodedRecipes: [MulticookRecipeEntry] = recipes.data(using: .utf8)
+            .flatMap { try? dec.decode([MulticookRecipeEntry].self, from: $0) } ?? []
+        let decodedProgress: MulticookProgressState = progressState.data(using: .utf8)
+            .flatMap { try? dec.decode(MulticookProgressState.self, from: $0) } ?? .empty
+        let decodedAI: MulticookAIPlan? = aiPlan?.data(using: .utf8)
+            .flatMap { try? dec.decode(MulticookAIPlan.self, from: $0) }
+        return MulticookSession(
+            id: id,
+            ownerId: ownerId,
+            title: title,
+            status: MulticookSessionStatus(rawValue: status) ?? .active,
+            plannedDate: plannedDate,
+            mealSlot: mealSlot.flatMap { MealSlot(rawValue: $0) },
+            targetServeTime: targetServeTime,
+            notes: notes,
+            recipes: decodedRecipes,
+            progressState: decodedProgress,
+            aiPlan: decodedAI,
+            aiPlanFingerprint: aiPlanFingerprint,
+            sharedWithHouseholdId: sharedWithHouseholdId
+        )
     }
 }
 

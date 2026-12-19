@@ -51,6 +51,8 @@ public struct RealtimeBinding: Sendable, Hashable {
             RealtimeBinding(event: "DELETE", table: "recipes"),
             RealtimeBinding(table: "collection_notes", filter: own),
             RealtimeBinding(table: "cooking_events", filter: own),
+            RealtimeBinding(table: "multicook_sessions", filter: own),
+            RealtimeBinding(table: "multicook_plan_jobs", filter: own),
             RealtimeBinding(table: "recipe_tags", filter: own),
             RealtimeBinding(table: "conversion_rules", filter: own),
             RealtimeBinding(table: "recipe_embeddings", filter: own),
@@ -66,6 +68,7 @@ public struct RealtimeBinding: Sendable, Hashable {
                 RealtimeBinding(table: "recipe_embeddings", filter: "household_id=eq.\(householdId)"),
                 RealtimeBinding(table: "household_members", filter: "household_id=eq.\(householdId)"),
                 RealtimeBinding(table: "cooking_events", filter: others),
+                RealtimeBinding(table: "multicook_sessions", filter: others),
                 RealtimeBinding(table: "recipe_tags", filter: others),
                 RealtimeBinding(table: "collection_notes", filter: others),
             ]
