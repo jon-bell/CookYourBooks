@@ -894,7 +894,20 @@ struct HouseholdOcrSection: View {
         prompt = cfg.prompt ?? ""
         fallbackProvider = cfg.fallbackProvider
         fallbackModel = cfg.fallbackModel ?? ""
-        keyOwnerId = cfg.keyOwnerId == myUserId ? "" : cfg.keyOwnerId
+        keyOwnerId = normalizedKeyOwner(cfg.keyOwnerId)
+    }
+
+    /// Maps the saved key owner onto a picker tag. Anyone who isn't a
+    /// *current* member other than me — a departed member, or an id we
+    /// can't resolve — collapses to "" (the active household owner):
+    /// the picker can't show them, and `set_household_ocr_config` rejects
+    /// a key owner who isn't an active member.
+    private func normalizedKeyOwner(_ id: String?) -> String {
+        guard let id, !id.isEmpty, id != myUserId,
+              household.members.contains(where: { $0.userId == id && $0.leftAt == nil }) else {
+            return ""
+        }
+        return id
     }
 
     private func save(enabled nextEnabled: Bool) async {
@@ -913,7 +926,10 @@ struct HouseholdOcrSection: View {
                 prompt: prompt,
                 fallbackProvider: fallbackProvider,
                 fallbackModel: fallbackModel,
-                keyOwnerId: keyOwnerId.isEmpty ? nil : keyOwnerId
+                // Turning off never needs a key owner: nil lets the RPC
+                // default to the active owner, so a departed member saved
+                // as key owner can't block disabling.
+                keyOwnerId: nextEnabled ? (normalizedKeyOwner(keyOwnerId).isEmpty ? nil : keyOwnerId) : nil
             )
             guard key == loadKey else { return }
             let cfg = try await model.supabaseClient.fetchHouseholdOcrConfig()

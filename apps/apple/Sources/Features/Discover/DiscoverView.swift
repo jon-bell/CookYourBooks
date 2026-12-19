@@ -344,6 +344,19 @@ struct PublicCollectionDetailView: View {
     /// Set when `fork_collection` answered `TOS_NOT_ACCEPTED:`; accepting
     /// in the inline gate retries the fork for this account automatically.
     @State private var tosGateOwner: String?
+    /// The fork the ToS gate promised to retry, pinned to the account,
+    /// client, and collection that hit `TOS_NOT_ACCEPTED:`. Armed once the
+    /// terms are accepted; `.task(id:)` then waits out any in-flight sync
+    /// (which would make `fork()` bail) and fires the fork exactly once.
+    /// Cleared only when that fork starts, or when the user cancels the gate.
+    @State private var pendingForkRetry: PendingForkRetry?
+
+    private struct PendingForkRetry: Hashable {
+        let ownerId: String
+        let collectionId: String
+        let client: ObjectIdentifier
+        var accepted = false
+    }
 
     private var isSignedIn: Bool { model.session?.accessToken.isEmpty == false }
 
@@ -444,18 +457,33 @@ struct PublicCollectionDetailView: View {
         }
         .sheet(isPresented: Binding(
             get: { tosGateOwner != nil },
-            set: { if !$0 { tosGateOwner = nil } }
+            set: {
+                guard !$0 else { return }
+                tosGateOwner = nil
+                // Dismissed without accepting: the user cancelled the retry.
+                if pendingForkRetry?.accepted != true { pendingForkRetry = nil }
+            }
         )) {
             AcceptTosSheet {
+                let client = model.supabaseClient
                 guard let owner = tosGateOwner, owner == model.currentOwnerId, isSignedIn else {
                     throw SupabaseError.unauthenticated
                 }
-                try await model.supabaseClient.acceptCurrentTos(version: LegalContent.currentTosVersion)
+                try await client.acceptCurrentTos(version: LegalContent.currentTosVersion)
                 tosGateOwner = nil
                 errorMessage = nil
-                guard owner == model.currentOwnerId else { return }
-                fork()
+                guard owner == model.currentOwnerId, client === model.supabaseClient,
+                      var retry = pendingForkRetry, retry.ownerId == owner,
+                      retry.client == ObjectIdentifier(client) else {
+                    pendingForkRetry = nil
+                    return
+                }
+                retry.accepted = true
+                pendingForkRetry = retry
             }
+        }
+        .task(id: pendingForkRetry) {
+            await runPendingForkRetry()
         }
         .confirmationDialog("Block this author?", isPresented: $confirmingBlock, titleVisibility: .visible) {
             Button("Block Author", role: .destructive) { block() }
@@ -479,9 +507,35 @@ struct PublicCollectionDetailView: View {
         }
     }
 
-    private func fork() {
-        guard isSignedIn, !isForking, !isBlocking, !model.isSyncing else { return }
+    /// Executes an accepted ToS-gate fork retry once the view is idle.
+    private func runPendingForkRetry() async {
+        guard let retry = pendingForkRetry, retry.accepted else { return }
+        // A realtime/reachability sync that started while the acceptance
+        // request was in flight would make `fork()` return immediately.
+        while model.isSyncing || isForking || isBlocking {
+            try? await Task.sleep(for: .milliseconds(200))
+            if Task.isCancelled { return }
+        }
+        guard !Task.isCancelled, pendingForkRetry == retry else { return }
+        guard isSignedIn, retry.ownerId == model.currentOwnerId,
+              retry.client == ObjectIdentifier(model.supabaseClient),
+              retry.collectionId == summary.id else {
+            // The session changed underneath us — never fork for another account.
+            pendingForkRetry = nil
+            return
+        }
+        let started = fork()
+        pendingForkRetry = nil
+        if !started {
+            errorMessage = "Terms accepted. Tap Fork to My Library to try again."
+        }
+    }
+
+    @discardableResult
+    private func fork() -> Bool {
+        guard isSignedIn, !isForking, !isBlocking, !model.isSyncing else { return false }
         let owner = model.currentOwnerId
+        let client = model.supabaseClient
         isForking = true
         errorMessage = nil
         Task {
@@ -491,7 +545,7 @@ struct PublicCollectionDetailView: View {
                 if let pendingForkId {
                     id = pendingForkId
                 } else {
-                    id = try await model.supabaseClient.forkCollection(collectionId: summary.id)
+                    id = try await client.forkCollection(collectionId: summary.id)
                     pendingForkId = id
                 }
                 await model.syncNow()
@@ -505,12 +559,16 @@ struct PublicCollectionDetailView: View {
                 if SupabaseClient.isTosNotAcceptedError(error) {
                     // Open the gate inline; accepting retries the fork.
                     errorMessage = "Forking requires accepting the current Terms of Service."
+                    pendingForkRetry = PendingForkRetry(
+                        ownerId: owner, collectionId: summary.id, client: ObjectIdentifier(client)
+                    )
                     tosGateOwner = owner
                 } else {
                     errorMessage = error.localizedDescription
                 }
             }
         }
+        return true
     }
 
     private func block() {

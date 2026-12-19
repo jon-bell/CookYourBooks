@@ -466,8 +466,9 @@ extension SupabaseClient {
     /// the whole graph via `adapted` (child ids are global), records
     /// provenance in `parentRecipeId`, and saves locally so the outbox pushes
     /// it through `save_recipes_graph`. Without a `targetCollectionId` the
-    /// fork lands in the caller's PERSONAL "Saved recipes" collection, which
-    /// is created on first use. Callers should `syncNow()` afterwards.
+    /// fork lands in the caller's PRIVATE personal "Saved recipes" collection,
+    /// which is created on first use (a public collection of that name is
+    /// never reused — a private one is created alongside it). Callers should `syncNow()` afterwards.
     @discardableResult
     public nonisolated static func saveSharedRecipeToLibrary(
         _ shared: SharedRecipeResult,
@@ -485,8 +486,11 @@ extension SupabaseClient {
             targetId = targetCollectionId
         } else if let existing = try repository.listCollectionSummaries(ownerId: ownerId, includeHousehold: false)
             .first(where: {
+                // Never reuse a PUBLIC "Saved recipes": `recipes_read` lets
+                // anyone read recipes in a public collection, so the
+                // promised private copy would silently be published.
                 $0.ownerId == ownerId && $0.sourceType == SourceType.personal.rawValue
-                    && $0.title == savedRecipesCollectionTitle
+                    && $0.title == savedRecipesCollectionTitle && !$0.isPublic
             }) {
             targetId = existing.id
         } else {

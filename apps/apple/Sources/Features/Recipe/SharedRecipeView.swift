@@ -373,18 +373,37 @@ struct SharedRecipeView: View {
 private struct SaveSharedRecipeCollectionPicker: View {
     @Environment(\.dismiss) private var dismiss
     let collections: [CollectionSummary]
+    /// Receives the chosen collection id. Public destinations are only
+    /// reported after the user explicitly confirms publishing the copy.
     let onPick: (String) -> Void
+    /// A public collection awaiting confirmation — anyone can read recipes
+    /// in a public collection, so saving there publishes the copy.
+    @State private var pendingPublicTarget: CollectionSummary?
 
     var body: some View {
         NavigationStack {
             List(collections) { collection in
                 Button {
-                    dismiss()
-                    onPick(collection.id)
+                    if collection.isPublic {
+                        pendingPublicTarget = collection
+                    } else {
+                        dismiss()
+                        onPick(collection.id)
+                    }
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(collection.title).foregroundStyle(Color.primary)
+                            HStack(spacing: 6) {
+                                Text(collection.title).foregroundStyle(Color.primary)
+                                if collection.isPublic {
+                                    Label("Public", systemImage: "globe")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                             Text("\(collection.recipeCount) \(collection.recipeCount == 1 ? "recipe" : "recipes")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -393,8 +412,27 @@ private struct SaveSharedRecipeCollectionPicker: View {
                         Image(systemName: "square.and.arrow.down").foregroundStyle(.orange)
                     }
                 }
+                .accessibilityLabel(collection.isPublic ? "\(collection.title), public collection" : collection.title)
             }
             .navigationTitle("Save to Collection")
+            .confirmationDialog(
+                "Save to a Public Collection?",
+                isPresented: Binding(
+                    get: { pendingPublicTarget != nil },
+                    set: { if !$0 { pendingPublicTarget = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingPublicTarget
+            ) { target in
+                Button("Save and Publish") {
+                    pendingPublicTarget = nil
+                    dismiss()
+                    onPick(target.id)
+                }
+                Button("Cancel", role: .cancel) { pendingPublicTarget = nil }
+            } message: { target in
+                Text("\"\(target.title)\" is public. Anyone will be able to see this recipe once it's saved there.")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }

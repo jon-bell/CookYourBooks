@@ -295,6 +295,31 @@ struct DiscoverParityTests {
         #expect(kinds.filter { $0 == OutboxKind.recipeSave.rawValue }.count == 2)
     }
 
+    @Test func saveSharedRecipeNeverReusesPublicSavedRecipesCollection() async throws {
+        let client = makeClient(ParityMockTransport(route: Self.sharedRoute))
+        let shared = try #require(try await client.fetchSharedRecipe(id: Self.recipeId))
+        let repo = LibraryRepository(database: try CookYourBooksDatabase.inMemory())
+        let published = RecipeCollection.personal(
+            ownerId: "user-1", title: SupabaseClient.savedRecipesCollectionTitle, isPublic: true
+        )
+        try repo.saveCollection(published, ownerId: "user-1")
+
+        let first = try SupabaseClient.saveSharedRecipeToLibrary(shared, ownerId: "user-1", into: repo)
+        #expect(first.createdCollection)
+        #expect(first.collectionId != published.id)
+        let coll = try #require(try repo.fetchCollection(id: first.collectionId))
+        #expect(coll.title == SupabaseClient.savedRecipesCollectionTitle)
+        #expect(!coll.isPublic)
+        #expect(try repo.fetchRecipe(id: first.recipeId)?.collectionId == first.collectionId)
+
+        // The private one is reused from now on; the public one stays untouched.
+        let second = try SupabaseClient.saveSharedRecipeToLibrary(shared, ownerId: "user-1", into: repo)
+        #expect(!second.createdCollection)
+        #expect(second.collectionId == first.collectionId)
+        #expect(try repo.listCollectionSummaries(ownerId: "user-1", includeHousehold: false)
+            .first { $0.id == published.id }?.recipeCount == 0)
+    }
+
     @Test func saveSharedRecipeIntoChosenCollectionRequiresOwnership() async throws {
         let client = makeClient(ParityMockTransport(route: Self.sharedRoute))
         let shared = try #require(try await client.fetchSharedRecipe(id: Self.recipeId))
