@@ -26,6 +26,9 @@ final class ScreenshotDriver {
         case allRecipes
         case library
         case recipe(String)
+        /// Recipe detail for the AI-cover flow; `generate` starts the real
+        /// "Generate AI Cover" action as the view appears.
+        case coverRecipe(id: String, generate: Bool)
         case cookMode(Recipe)
         case search(String)
         case shopping
@@ -41,6 +44,12 @@ final class ScreenshotDriver {
     private let controlURL: URL?
     private var started = false
     private var importState = ImportState()
+    private var coverState = CoverState()
+
+    private struct CoverState {
+        var recipeId: String?
+        var heroId: String?
+    }
 
     private struct ImportState {
         var collectionId: String?
@@ -95,6 +104,7 @@ final class ScreenshotDriver {
             var chosenRecipeId: String?
 
             for step in script.steps {
+                coverState.heroId = chosenRecipeId
                 if let action = step.doAction {
                     let ok = try await runImportAction(action, step: step, model: model, client: client)
                     if !ok {
@@ -268,6 +278,10 @@ final class ScreenshotDriver {
             return try await importItem(model: model, client: client)
         case "import-recipe":
             return try await importRecipe(model: model, client: client)
+        case "cover-generate":
+            return try await coverGenerate(step: step, model: model, client: client)
+        case "cover-wait":
+            return try await coverWait(model: model, client: client)
         default:
             await client.log("unknown import action \(action)")
             return false
@@ -403,6 +417,77 @@ final class ScreenshotDriver {
             return true
         }
         return false
+    }
+
+    // MARK: - AI cover flow
+
+    /// Open a recipe (from the step's book, never the hero recipe) and start
+    /// "Generate AI Cover" on it. `cyb demo covers` gives every demo recipe a
+    /// cover, so the chosen recipe's cover is cleared first to show the flow
+    /// from a cover-less recipe; the worker then paints a fresh one.
+    private func coverGenerate(step: ScreenshotStep, model: AppModel, client: HostClient) async throws -> Bool {
+        guard let repo = model.repository,
+              let cards = try? repo.listAllRecipeCards(
+                  ownerId: model.currentOwnerId,
+                  hasContentOnly: true,
+                  limit: 500
+              ) else { return false }
+
+        var pool = cards.filter { $0.id != coverState.heroId }
+        if let bookId = step.book, let book = try? await client.fetchCorpusBook(id: bookId) {
+            let inBook = pool.filter { $0.collectionTitle == book.title }
+            if !inBook.isEmpty { pool = inBook }
+        }
+        let ranked = pool.sorted { a, b in
+            let aBare = (a.coverImagePath ?? "").isEmpty
+            let bBare = (b.coverImagePath ?? "").isEmpty
+            if aBare != bBare { return aBare }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
+        guard let card = ranked.first(where: { card in
+            guard let detail = try? repo.fetchRecipeDetail(id: card.id) else { return false }
+            return detail.isBodyLoaded && !detail.isHouseholdShared
+                && !detail.recipe.ingredients.isEmpty && !detail.recipe.instructions.isEmpty
+        }), let detail = try repo.fetchRecipeDetail(id: card.id) else {
+            await client.log("cover-generate: no editable recipe")
+            return false
+        }
+
+        if let path = detail.recipe.coverImagePath, !path.isEmpty {
+            var fields = RecipeFields(detail.recipe)
+            fields.coverImagePath = nil
+            try repo.saveRecipe(fields.recipe, collectionId: detail.collectionId)
+            model.refreshOutboxCount()
+            // Push the cleared cover before the job is queued, so the worker's
+            // stamp is the last write.
+            await model.syncNow()
+        }
+
+        coverState.recipeId = card.id
+        await client.log("cover-generate: \(card.title)")
+        selectedTab = .library
+        screen = .coverRecipe(id: card.id, generate: true)
+        return true
+    }
+
+    /// Wait for the worker to stamp the new cover, then show the recipe with it.
+    private func coverWait(model: AppModel, client: HostClient) async throws -> Bool {
+        guard let id = coverState.recipeId, let repo = model.repository else { return false }
+        let deadline = Date().addingTimeInterval(6 * 60)
+        var cover: String?
+        while Date() < deadline {
+            try await Task.sleep(for: .seconds(10))
+            await model.syncNow()
+            cover = try repo.fetchRecipeDetail(id: id)?.recipe.coverImagePath
+            if let cover, !cover.isEmpty { break }
+        }
+        guard let cover, !cover.isEmpty else {
+            await client.log("cover-wait: no cover after 6 minutes")
+            return false
+        }
+        await client.log("cover-wait: cover ready")
+        screen = .coverRecipe(id: id, generate: false)
+        return true
     }
 
     private func ensureCollection(book: CorpusBook, model: AppModel) throws -> String {
@@ -600,6 +685,9 @@ struct ScreenshotStageView: View {
         case .recipe(let id):
             RecipeDetailView(recipeId: id)
                 .id("recipe-\(id)")
+        case .coverRecipe(let id, let generate):
+            RecipeDetailView(recipeId: id, autoGenerateCover: generate)
+                .id("cover-\(id)-\(generate)")
         case .cookMode(let recipe):
             CookModeView(recipe: recipe)
                 .id("cook-\(recipe.id)")

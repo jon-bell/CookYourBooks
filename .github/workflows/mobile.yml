@@ -263,6 +263,9 @@ jobs:
           pnpm --filter @cookyourbooks/cli build
           echo "OCR model: ${CYB_OCR_MODEL:-<account default>} · fallback: ${CYB_FALLBACK_MODEL:-<none>}"
           node apps/cli/dist/index.js demo load scripts/demo-content/out
+          # AI covers for every recipe and cookbook still without one (the
+          # account's Gemini key pays; a re-run only covers what's new).
+          node apps/cli/dist/index.js demo covers
 
       - name: Capture native screenshots
         run: |

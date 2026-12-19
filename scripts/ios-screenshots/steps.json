@@ -18,5 +18,7 @@
   { "shot": "03-cook-mode", "path": "{recipe}/cook" },
   { "shot": "08-library", "path": "/library" },
   { "shot": "09-search", "path": "/search?q=chicken", "settleMs": 2500 },
-  { "shot": "10-shopping", "path": "/shopping" }
+  { "shot": "10-shopping", "path": "/shopping" },
+  { "do": "cover-generate", "book": "italian-cook-book", "shot": "11-cover-generating", "settleMs": 3000 },
+  { "do": "cover-wait", "shot": "12-cover-done", "settleMs": 5000 }
 ]
