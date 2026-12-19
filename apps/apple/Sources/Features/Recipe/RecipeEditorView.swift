@@ -481,7 +481,11 @@ struct RecipeEditorView: View {
                     replacingRefs(in: $0, with: $0.ingredientRefs.filter { !removed.contains($0.ingredientId) })
                 }
             }
-            let recipe = draft.recipe
+            // Save-time forward-linking (web `applyLinksToRecipe`): resolve
+            // auto-managed ingredient → same-collection recipe links before the
+            // write so the link rides this recipe's first push. Manual and
+            // dismissed links are preserved.
+            let recipe = try repo.applyIngredientLinks(to: draft.recipe, collectionId: targetCollectionId)
             if recipe != storedRecipe {
                 try repo.saveRecipe(recipe, collectionId: targetCollectionId)
                 model.syncCookingChanges()
