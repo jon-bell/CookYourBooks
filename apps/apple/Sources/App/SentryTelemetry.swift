@@ -1,3 +1,4 @@
+import CookYourBooksSync
 import Foundation
 #if canImport(Sentry)
 import Sentry
@@ -135,7 +136,17 @@ enum SentryTelemetry {
     static func captureError(_ error: any Error, context: String) {
         #if canImport(Sentry)
         guard isEnabled, !(error is CancellationError) else { return }
-        SentrySDK.capture(error: error) { scope in
+        // Never ship the raw error: a `SupabaseError.httpError` carries the full
+        // PostgREST/GoTrue response body. Report the type + a sanitized summary only.
+        let sanitized = NSError(
+            domain: String(describing: type(of: error)),
+            code: (error as? SupabaseError).flatMap { e -> Int? in
+                if case .httpError(let status, _) = e { return status }
+                return nil
+            } ?? (error as NSError).code,
+            userInfo: [NSLocalizedDescriptionKey: AppDiagnostics.sanitizeError(error)]
+        )
+        SentrySDK.capture(error: sanitized) { scope in
             scope.setTag(value: context, key: "context")
         }
         #endif

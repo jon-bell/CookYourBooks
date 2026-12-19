@@ -302,6 +302,46 @@ struct SupabaseQueryEmbedderTests {
         #expect(await embedder.lastFailure == nil)
     }
 
+    @Test("A URLSession cancellation rethrows CancellationError and never starts the cooldown")
+    func cancellationSkipsCooldown() async throws {
+        let up = Box(false)
+        let transport = TelemetryTransport { _ in
+            guard up.get() else { throw URLError(.cancelled) }
+            return json(["embedding": [1.0, 0.0], "model": "gte-small"])
+        }
+        let embedder = SupabaseQueryEmbedder(client: makeClient(transport), failureCooldown: .seconds(60))
+        await #expect(throws: CancellationError.self) { _ = try await embedder.embed("one") }
+        #expect(await embedder.lastFailure == nil)
+        up.mutate { $0 = true }
+        #expect(try await embedder.embed("two") == [1.0, 0.0]) // not cooling down
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test("The timeout is enforced even while a shared token refresh is stalled")
+    func timeoutBeatsStalledRefresh() async throws {
+        let transport = TelemetryTransport { req in
+            if path(req).hasSuffix("auth/v1/token") {
+                // An unstructured refresh task: cancelling the request can't interrupt it.
+                try? await Task.sleep(for: .seconds(3))
+                return json(["access_token": jwt(["sub": "user-42"]), "refresh_token": "r2", "expires_in": 3600,
+                             "user": ["id": "user-42"]])
+            }
+            return json(["embedding": [1.0], "model": "gte-small"])
+        }
+        let client = SupabaseClient(
+            config: testConfig,
+            transport: transport,
+            session: AuthSession(
+                accessToken: jwt(["sub": "user-42"]), refreshToken: "refresh-1",
+                expiresAt: Date().addingTimeInterval(-60), userId: "user-42"
+            )
+        )
+        let embedder = SupabaseQueryEmbedder(client: client, timeout: .milliseconds(100))
+        let start = ContinuousClock.now
+        await #expect(throws: QueryEmbedderError.timedOut) { _ = try await embedder.embed("x") }
+        #expect(start.duration(to: .now) < .seconds(1))
+    }
+
     @Test("HybridSearchEngine falls back to FTS5 when embed-query is unreachable")
     func hybridFallbackEndToEnd() async throws {
         let repo = LibraryRepository(database: try CookYourBooksDatabase.inMemory())
@@ -328,10 +368,14 @@ private final class FakeSocket: RealtimeSocket, @unchecked Sendable {
     /// Auto-reply ok to joins (and optionally heartbeats).
     let autoJoin: Bool
     let ackHeartbeats: Bool
+    /// When false, `close()` doesn't wake a pending `receive()` (a sluggish transport),
+    /// so a retired connection can still observe a late frame.
+    let closeUnblocks: Bool
 
-    init(autoJoin: Bool = true, ackHeartbeats: Bool = true) {
+    init(autoJoin: Bool = true, ackHeartbeats: Bool = true, closeUnblocks: Bool = true) {
         self.autoJoin = autoJoin
         self.ackHeartbeats = ackHeartbeats
+        self.closeUnblocks = closeUnblocks
     }
 
     var isClosed: Bool { lock.withLock { closed } }
@@ -356,7 +400,7 @@ private final class FakeSocket: RealtimeSocket, @unchecked Sendable {
     }
 
     func push(_ frame: String) {
-        let w: CheckedContinuation<String, Error>? = lock.withLock {
+        let w: CheckedContinuation<String, Error>? = lock.withLock { () -> CheckedContinuation<String, Error>? in
             if let waiter {
                 self.waiter = nil
                 return waiter
@@ -383,6 +427,7 @@ private final class FakeSocket: RealtimeSocket, @unchecked Sendable {
     func close() {
         let w: CheckedContinuation<String, Error>? = lock.withLock {
             closed = true
+            guard closeUnblocks else { return nil }
             defer { waiter = nil }
             return waiter
         }
@@ -443,7 +488,11 @@ struct RealtimeTests {
         #expect(changes.contains { $0["table"] as? String == "recipes" && $0["event"] as? String == "DELETE" && $0["filter"] == nil })
         #expect(changes.contains { $0["table"] as? String == "household_members" && $0["filter"] as? String == "household_id=eq.h1" })
 
+        // Co-members' embeddings wake the household pull too.
+        #expect(changes.contains { $0["table"] as? String == "recipe_embeddings" && $0["filter"] as? String == "household_id=eq.h1" })
+
         let solo = RealtimeBinding.syncBindings(ownerId: "u1", householdId: nil)
+        #expect(!solo.contains { $0.table == "recipe_embeddings" && $0.filter?.hasPrefix("household_id") == true })
         #expect(!solo.contains { $0.table == "household_members" })
         #expect(solo.allSatisfy { $0.filter == nil || $0.filter == "owner_id=eq.u1" })
     }
@@ -505,6 +554,68 @@ struct RealtimeTests {
         #expect(joined.contains("\"phx_join\"") && joined.contains("\"tok\""))
         await sub.stop()
         #expect(await sub.state == .stopped)
+    }
+
+    @Test("Overflow keeps the force-reconcile and membership signals")
+    func overflowPreservesSignals() async throws {
+        let factory = SocketFactoryBox()
+        let batches = Box<[RealtimeChangeBatch]>([])
+        let sub = RealtimeSubscriber(
+            config: testConfig, ownerId: "u1", householdId: "h1",
+            heartbeat: .seconds(60), debounce: .milliseconds(500),
+            socketFactory: { _ in factory.next() },
+            backoff: { _ in .milliseconds(20) },
+            tokenProvider: { "tok" },
+            onChanges: { b in batches.mutate { $0.append(b) } }
+        )
+        await sub.start()
+        #expect(await waitUntil { await sub.state == .subscribed })
+        let socket = try #require(factory.all.first)
+        socket.push(changeFrame(table: "household_members", type: "UPDATE", id: "m1"))
+        socket.push(changeFrame(table: "recipes", type: "DELETE", oldId: "gone"))
+        for i in 0..<510 { socket.push(changeFrame(table: "recipes", type: "UPDATE", id: "r\(i)")) }
+        #expect(await waitUntil { !batches.get().isEmpty })
+        let batch = try #require(batches.get().first)
+        #expect(batch.changes.count == 500)
+        #expect(!batch.changes.contains { $0.table == "household_members" })
+        #expect(batch.deletedRecipeIds.isEmpty) // the DELETE event itself was dropped…
+        #expect(batch.forceReconcile) // …but the need to reconcile was not
+        #expect(batch.householdMembershipChanged)
+        await sub.stop()
+    }
+
+    @Test("A retired socket's late frames never reach a restarted subscriber")
+    func staleSocketRejected() async throws {
+        let factory = SocketFactoryBox { FakeSocket(closeUnblocks: false) }
+        let batches = Box<[RealtimeChangeBatch]>([])
+        let sub = RealtimeSubscriber(
+            config: testConfig, ownerId: "u1", householdId: nil,
+            heartbeat: .seconds(60), debounce: .milliseconds(30),
+            socketFactory: { _ in factory.next() },
+            backoff: { _ in .milliseconds(20) },
+            tokenProvider: { "tok" },
+            onChanges: { b in batches.mutate { $0.append(b) } }
+        )
+        await sub.start()
+        #expect(await waitUntil { await sub.state == .subscribed })
+        await sub.stop()
+        await sub.start()
+        #expect(await waitUntil { factory.all.count == 2 })
+        #expect(await waitUntil { await sub.state == .subscribed })
+        // The first connection is still parked in receive(); feed it a late frame.
+        factory.all[0].push(changeFrame(table: "recipes", type: "UPDATE", id: "stale"))
+        factory.all[0].push(#"{"event":"phx_error","payload":{"reason":"stale boom"}}"#)
+        try await Task.sleep(for: .milliseconds(200))
+        // (A restart re-joins, so a catch-up `resubscribed` batch is expected — but nothing stale.)
+        #expect(batches.get().allSatisfy { $0.changes.isEmpty })
+        #expect(await sub.state == .subscribed)
+        #expect(await sub.lastFailure == nil)
+        // The live socket still delivers.
+        factory.all[1].push(changeFrame(table: "recipes", type: "UPDATE", id: "live"))
+        #expect(await waitUntil { batches.get().contains { $0.changes.contains { $0.recordId == "live" } } })
+        #expect(!batches.get().contains { $0.changes.contains { $0.recordId == "stale" } })
+        await sub.stop()
+        #expect(factory.all[1].isClosed)
     }
 
     @Test("A dropped socket reconnects with backoff and reports a resubscribe batch")

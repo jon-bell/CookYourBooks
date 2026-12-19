@@ -72,9 +72,11 @@ public actor SupabaseQueryEmbedder: QueryEmbedder {
             coolingDownUntil = nil
             lastError = nil
             return vector
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            // A cancelled search (the user kept typing, the view went away) is not a
+            // failure: never start the cooldown for it. URLSession reports its own
+            // cancellation as `URLError(.cancelled)` rather than `CancellationError`.
+            if Self.isCancellation(error) { throw CancellationError() }
             let mapped = Self.map(error)
             lastError = mapped
             coolingDownUntil = clock.now.advanced(by: failureCooldown)
@@ -84,23 +86,40 @@ public actor SupabaseQueryEmbedder: QueryEmbedder {
 
     // MARK: - Internals
 
+    /// Races the request against `timeout` and resumes the caller as soon as either
+    /// finishes (or the caller is cancelled). Unlike a task group, this never waits for
+    /// the losing side: a request parked on the client's shared token refresh can't be
+    /// interrupted by cancellation, so it's cancelled and left to finish on its own while
+    /// the shared refresh completes independently.
     private func fetchWithTimeout(_ query: String) async throws -> [Float] {
         let client = self.client
         let timeout = self.timeout
-        return try await withThrowingTaskGroup(of: [Float].self) { group in
-            group.addTask {
-                let body = try JSONSerialization.data(withJSONObject: ["query": query])
-                let data = try await client.invokeFunction(Self.functionName, jsonBody: body)
-                return try Self.decode(data)
+        let race = DeadlineRace<[Float]>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[Float], Error>) in
+                race.install(continuation)
+                let work = Task.detached {
+                    do {
+                        let body = try JSONSerialization.data(withJSONObject: ["query": query])
+                        let data = try await client.invokeFunction(Self.functionName, jsonBody: body)
+                        race.finish(.success(try Self.decode(data)))
+                    } catch {
+                        race.finish(.failure(error))
+                    }
+                }
+                let deadline = Task.detached {
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    race.finish(.failure(QueryEmbedderError.timedOut))
+                }
+                race.attach(work, deadline)
             }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw QueryEmbedderError.timedOut
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else { throw QueryEmbedderError.timedOut }
-            return first
+        } onCancel: {
+            race.finish(.failure(CancellationError()))
         }
+    }
+
+    static func isCancellation(_ error: any Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     static func decode(_ data: Data) throws -> [Float] {
@@ -159,5 +178,47 @@ public actor SupabaseQueryEmbedder: QueryEmbedder {
         while order.count > cacheCapacity {
             cache.removeValue(forKey: order.removeFirst())
         }
+    }
+}
+
+/// One-shot resume box for `fetchWithTimeout`: the first `finish` wins, resumes the
+/// waiting continuation exactly once, and cancels both racing tasks. Tolerates every
+/// ordering (cancellation before `install`, a result before `attach`).
+final class DeadlineRace<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var result: Result<T, Error>?
+    private var tasks: [Task<Void, Never>] = []
+
+    func install(_ c: CheckedContinuation<T, Error>) {
+        let ready: Result<T, Error>? = lock.withLock {
+            if let result { return result }
+            continuation = c
+            return nil
+        }
+        if let ready { c.resume(with: ready) }
+    }
+
+    func attach(_ work: Task<Void, Never>, _ deadline: Task<Void, Never>) {
+        let finished: Bool = lock.withLock {
+            if result != nil { return true }
+            tasks = [work, deadline]
+            return false
+        }
+        if finished {
+            work.cancel()
+            deadline.cancel()
+        }
+    }
+
+    func finish(_ r: Result<T, Error>) {
+        let (c, toCancel): (CheckedContinuation<T, Error>?, [Task<Void, Never>]) = lock.withLock {
+            guard result == nil else { return (nil, []) }
+            result = r
+            defer { continuation = nil; tasks = [] }
+            return (continuation, tasks)
+        }
+        toCancel.forEach { $0.cancel() }
+        c?.resume(with: r)
     }
 }

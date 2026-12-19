@@ -41,6 +41,10 @@ const EMBEDDING_DIM = 384;
 // Queries are short; anything longer is a mistake or abuse. gte-small
 // truncates at 512 tokens anyway.
 const MAX_QUERY_CHARS = 2000;
+// Hard cap on the raw request body, enforced *before* JSON parsing so an
+// oversized (or never-ending) body can't be buffered. Room for a max-length
+// query of multi-byte text plus JSON escaping.
+const MAX_BODY_BYTES = 8 * 1024;
 
 type AiSession = {
   run(
@@ -72,6 +76,42 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
   });
+}
+
+class BodyTooLargeError extends Error {}
+
+/**
+ * Read the body as text, never buffering more than `limit` bytes: rejects on a
+ * declared `Content-Length` over the limit up front, then streams with a running
+ * count (chunked / lying `Content-Length`) and cancels the stream once exceeded.
+ */
+async function readBodyBounded(req: Request, limit: number): Promise<string> {
+  const declared = req.headers.get('Content-Length');
+  if (declared !== null) {
+    const n = Number(declared);
+    if (Number.isFinite(n) && n > limit) throw new BodyTooLargeError();
+  }
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new BodyTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 /** Validate the bearer JWT; return { userId } or null. */
@@ -109,8 +149,26 @@ async function handle(req: Request): Promise<Response> {
   const auth = await requireAuth(req);
   if (!auth) return json({ error: 'unauthorized' }, 401);
 
-  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-  const query = typeof body.query === 'string' ? body.query.trim() : '';
+  let text: string;
+  try {
+    text = await readBodyBounded(req, MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) return json({ error: 'request body too large' }, 413);
+    return json({ error: 'invalid request body' }, 400);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ error: 'invalid request body' }, 400);
+  }
+  // `JSON.parse` happily returns null / arrays / primitives: validate the shape
+  // before reading properties so a bad body is a 400, never a 500.
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    return json({ error: 'invalid request body' }, 400);
+  }
+  const raw = (body as Record<string, unknown>).query;
+  const query = typeof raw === 'string' ? raw.trim() : '';
   if (!query) return json({ error: 'query required' }, 400);
   if (query.length > MAX_QUERY_CHARS) return json({ error: 'query too long' }, 413);
 

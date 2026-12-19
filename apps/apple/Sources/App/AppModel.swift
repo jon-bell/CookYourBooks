@@ -41,6 +41,9 @@ public final class AppModel {
     public private(set) var isOnline = true
     public private(set) var realtimeState: RealtimeSubscriber.State = .idle
     public private(set) var lastSyncFinishedAt: Date?
+    /// Bumped when connectivity returns (after the embedder cooldown is reset) so a
+    /// search showing literal-fallback results can re-run for semantic results.
+    public private(set) var searchRecoveryRevision = 0
 
     public var selectedSidebarItem: SidebarItem? = .library {
         didSet {
@@ -81,6 +84,10 @@ public final class AppModel {
     @ObservationIgnored private var realtime: RealtimeSubscriber?
     @ObservationIgnored private var realtimeKey: String?
     @ObservationIgnored private var realtimeGeneration: UUID?
+    /// A live subscriber was torn down (backgrounding, household claim change) while the
+    /// session continued: changes in the gap were never delivered, so the replacement
+    /// subscriber's first join runs one forced catch-up sync.
+    @ObservationIgnored private var realtimeWasInterrupted = false
     @ObservationIgnored private var householdPollTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var isForeground = true
@@ -262,22 +269,54 @@ public final class AppModel {
         }
     }
 
-    public func signInWithGoogle(authCode: String, codeVerifier: String) async throws {
-        _ = try await authenticate { client in
+    /// Claim the auth attempt *before* an external browser flow (Google OAuth) opens, so a
+    /// sign-in, sign-out or offline switch that completes while the browser is up
+    /// supersedes it — a stale callback can then never replace the newer session.
+    public func beginExternalAuthAttempt() -> UUID {
+        let attempt = UUID()
+        authAttempt = attempt
+        sessionSetupError = nil
+        return attempt
+    }
+
+    public func signInWithGoogle(authCode: String, codeVerifier: String, attempt: UUID) async throws {
+        // Checked before the (single-use) code is exchanged, and again on activation.
+        guard authAttempt == attempt else { throw CancellationError() }
+        _ = try await authenticate(attempt: attempt) { client in
             try await client.exchangeCodeForSession(authCode: authCode, codeVerifier: codeVerifier)
         }
     }
 
     /// Remember a shared recipe id while dismissing `SharedRecipeView` to show `AuthView`
-    /// so it automatically re-opens once the user signs in.
+    /// so it automatically re-opens once the user signs in. From an offline workspace
+    /// (which `RootView` would keep showing), close that workspace so `AuthView` appears —
+    /// keeping the deferred id, which is consumed only by an authenticated activation.
     public func deferSharedRecipeForSignIn(_ recipeId: String) {
-        deferredSharedRecipeIdForSignIn = recipeId
         pendingSharedRecipeId = nil
+        if session?.accessToken.isEmpty == true {
+            authAttempt = UUID()
+            supabaseClient = Self.makeClient(config: supabaseClient.config)
+            resetWorkspace()
+            sessionSetupError = nil
+            // Otherwise a relaunch would restore the offline workspace instead of AuthView.
+            // The local library itself stays on disk under its own account file.
+            sessionPersistence.clear()
+        }
+        deferredSharedRecipeIdForSignIn = recipeId
     }
 
-    private func authenticate(_ signIn: (SupabaseClient) async throws -> AuthSession?) async throws -> Bool {
-        let attempt = UUID()
-        authAttempt = attempt
+    private func authenticate(
+        attempt existing: UUID? = nil,
+        _ signIn: (SupabaseClient) async throws -> AuthSession?
+    ) async throws -> Bool {
+        let attempt: UUID
+        if let existing {
+            guard authAttempt == existing else { throw CancellationError() }
+            attempt = existing
+        } else {
+            attempt = UUID()
+            authAttempt = attempt
+        }
         sessionSetupError = nil
         let client = Self.makeClient(config: supabaseClient.config)
         guard let newSession = try await signIn(client) else { return false }
@@ -327,6 +366,13 @@ public final class AppModel {
     }
 
     private func resetWorkspace() {
+        if session != nil {
+            // Tearing down an account's workspace: its logs, breadcrumbs and last search
+            // must never ride along in the next account's feedback / sync-debug export.
+            // Bumps the diagnostics generation so late writes from this session drop.
+            AppDiagnostics.shared.clear()
+        }
+        realtimeWasInterrupted = false
         observationTask?.cancel()
         observationTask = nil
         sessionUpdatesTask?.cancel()
@@ -446,7 +492,11 @@ public final class AppModel {
         if householdChanged {
             // The JWT household claim moved: re-subscribe with the new household bindings.
             AppDiagnostics.shared.logSync(.info, "household claim changed")
-            if realtime != nil { startRealtime() }
+            if realtime != nil {
+                // The replacement subscriber's first join catches up (forced sync).
+                realtimeWasInterrupted = true
+                startRealtime()
+            }
         } else if let realtime {
             let token = refreshed.accessToken
             Task { await realtime.updateAccessToken(token) }
@@ -472,8 +522,27 @@ public final class AppModel {
         pendingOutboxCount = (try? repository?.countPendingOutbox()) ?? 0
     }
 
+    /// Run a sync and wait for it. If a cycle is already running it may have drained the
+    /// outbox before the caller's write was queued, so queue a follow-up and wait for
+    /// *that* cycle too — a post-mutation save is never left unuploaded.
     public func syncNow() async {
-        startSync()
+        let client = supabaseClient
+        guard let running = syncTask else {
+            startSync()
+            await syncTask?.value
+            return
+        }
+        requestSync()
+        await running.value
+        guard client === supabaseClient else { return }
+        if syncTask == nil, resyncRequested {
+            // The follow-up was held (backgrounded); an explicit request runs it anyway.
+            let force = resyncForceReconcile
+            resyncRequested = false
+            resyncForceReconcile = false
+            startSync(forceReconcile: force)
+        }
+        guard client === supabaseClient else { return }
         await syncTask?.value
     }
 
@@ -500,6 +569,7 @@ public final class AppModel {
         lastSyncError = nil
         lastSyncStartedAt = .now
         let client = supabaseClient
+        let diagnosticsGeneration = AppDiagnostics.shared.sessionGeneration
         AppDiagnostics.shared.logSync(.info, "cycle start", data: forceReconcile ? ["forceReconcile": "true"] : [:])
         syncTask = Task { [weak self] in
             defer {
@@ -508,7 +578,9 @@ public final class AppModel {
                     self.isSyncing = false
                     self.lastSyncFinishedAt = Date()
                     self.refreshOutboxCount()
-                    if self.resyncRequested {
+                    // Backgrounded: keep the request (and its reconcile flag) for
+                    // `appDidBecomeActive()` rather than starting a cycle in the background.
+                    if self.resyncRequested, self.isForeground {
                         let force = self.resyncForceReconcile
                         self.resyncRequested = false
                         self.resyncForceReconcile = false
@@ -520,18 +592,21 @@ public final class AppModel {
                 let report = try await syncEngine.syncNow(forceReconcile: forceReconcile)
                 guard let self, !Task.isCancelled, client === self.supabaseClient else { return }
                 self.lastSyncReport = report
-                AppDiagnostics.shared.logSyncCycle(report)
+                AppDiagnostics.shared.logSyncCycle(report, generation: diagnosticsGeneration)
                 if let pushError = report.pushError {
-                    self.lastSyncError = "Some changes couldn't be uploaded yet: \(pushError)"
+                    self.lastSyncError = "Some changes couldn't be uploaded yet: \(AppDiagnostics.sanitizeErrorMessage(pushError))"
                 }
             } catch {
                 guard let self, !Task.isCancelled, client === self.supabaseClient else { return }
                 if error is CancellationError { return }
-                self.lastSyncError = error.localizedDescription
+                // Sanitized: a raw `SupabaseError.httpError` carries the response body,
+                // and `lastSyncError` flows into Sync Debug exports and Sentry context.
+                let sanitized = AppDiagnostics.sanitizeError(error)
+                self.lastSyncError = sanitized
                 AppDiagnostics.shared.logSync(.error, "cycle failed", data: [
-                    "error": AppDiagnostics.truncate(error.localizedDescription, AppDiagnostics.maxText),
+                    "error": sanitized,
                     "online": String(self.isOnline),
-                ])
+                ], generation: diagnosticsGeneration)
                 AppDiagnostics.shared.track("sync.failed")
             }
         }
@@ -556,13 +631,24 @@ public final class AppModel {
     func appDidBecomeActive() {
         isForeground = true
         AppDiagnostics.shared.track("app.active")
-        syncOnForeground()
+        if resyncRequested, syncTask == nil {
+            // A follow-up held while backgrounded runs now, ahead of the 60s throttle.
+            let force = resyncForceReconcile
+            resyncRequested = false
+            resyncForceReconcile = false
+            startSync(forceReconcile: force)
+        } else {
+            syncOnForeground()
+        }
         startLiveUpdates()
     }
 
     func appDidEnterBackground() {
         isForeground = false
         AppDiagnostics.shared.track("app.background")
+        // Changes made while we're away never reach a stopped channel; the replacement
+        // subscriber catches up on its first join (bypassing the foreground throttle).
+        if realtime != nil { realtimeWasInterrupted = true }
         stopLiveUpdates()
     }
 
@@ -616,6 +702,11 @@ public final class AppModel {
         switch state {
         case .subscribed:
             AppDiagnostics.shared.logSync(.info, "realtime subscribed")
+            if realtimeWasInterrupted {
+                realtimeWasInterrupted = false
+                AppDiagnostics.shared.logSync(.info, "realtime catch-up after interruption")
+                requestSync(forceReconcile: true)
+            }
         case .reconnecting(let attempt, let delay):
             AppDiagnostics.shared.logSync(.info, "realtime reconnecting", data: [
                 "attempt": String(attempt), "delayS": String(format: "%.1f", delay),
@@ -626,15 +717,20 @@ public final class AppModel {
     }
 
     private func handleRealtimeBatch(_ batch: RealtimeChangeBatch, generation: UUID) async {
-        guard realtimeGeneration == generation, let repo = repository, let ownerId = session?.userId else { return }
+        guard realtimeGeneration == generation, isForeground,
+              let repo = repository, let ownerId = session?.userId else { return }
+        let client = supabaseClient
         AppDiagnostics.shared.logSync(.info, "realtime changes", data: [
             "count": String(batch.changes.count),
             "tables": batch.tables.sorted().joined(separator: ","),
             "resubscribed": String(batch.resubscribed),
+            "forceReconcile": String(batch.forceReconcile),
         ])
         // A recipe DELETE is unfiltered (PK-only payload); only act on rows we mirror.
-        // Keyset pulls never see deletes, so force the reconcile pass for those.
-        let forceReconcile = batch.deletedRecipeIds.contains { (try? repo.containsRecipe(id: $0)) == true }
+        // Keyset pulls never see deletes, so force the reconcile pass for those — and
+        // whenever the subscriber dropped events on overflow (the DELETE may be among them).
+        let forceReconcile = batch.forceReconcile
+            || batch.deletedRecipeIds.contains { (try? repo.containsRecipe(id: $0)) == true }
         let relevant = batch.resubscribed || forceReconcile || batch.householdMembershipChanged
             || batch.changes.contains { !($0.table == "recipes" && $0.type == "DELETE") }
         guard relevant else { return }
@@ -643,7 +739,11 @@ public final class AppModel {
             // back-catalog has old updated_at) under a refreshed household claim.
             try? repo.resetHouseholdWatermarks(ownerId: ownerId)
             try? await refreshSession()
-            guard session?.userId == ownerId else { return }
+            // The suspension may have retired this subscriber (backgrounding, a new
+            // session, a reconnect). If the refresh moved the household claim, the
+            // replacement subscriber's first join runs the catch-up sync instead.
+            guard client === supabaseClient, isForeground, realtimeGeneration == generation,
+                  session?.userId == ownerId else { return }
         }
         requestSync(forceReconcile: forceReconcile)
     }
@@ -689,7 +789,12 @@ public final class AppModel {
         AppDiagnostics.shared.logSync(online ? .info : .warn, online ? "network online" : "network offline")
         guard online else { return }
         if let queryEmbedder {
-            Task { await queryEmbedder.resetCooldown() }
+            Task { [weak self] in
+                await queryEmbedder.resetCooldown()
+                // Only after the reset, so the re-run search isn't failed fast again.
+                guard let self, self.queryEmbedder === queryEmbedder else { return }
+                self.searchRecoveryRevision += 1
+            }
         }
         guard isForeground else { return }
         requestSync()
@@ -746,8 +851,9 @@ public final class AppModel {
     }
 
     private func routePendingDeepLink() {
-        guard session != nil else { return }
-        if let deferred = deferredSharedRecipeIdForSignIn {
+        guard let session else { return }
+        // "Sign in to view" is for an authenticated account: an offline workspace keeps it pending.
+        if !session.accessToken.isEmpty, let deferred = deferredSharedRecipeIdForSignIn {
             deferredSharedRecipeIdForSignIn = nil
             pendingSharedRecipeId = deferred
         }

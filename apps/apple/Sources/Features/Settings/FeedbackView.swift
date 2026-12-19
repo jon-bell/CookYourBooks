@@ -184,6 +184,8 @@ struct FeedbackView: View {
             "isSyncing": .bool(model.isSyncing),
             "hasHouseholdClaim": .bool(model.session?.householdId != nil),
             "lastSyncHadError": .bool(model.lastSyncError != nil),
+            // Sanitized: status + recognized code only, never a raw server response body.
+            "lastSyncError": model.lastSyncError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
             "realtime": .string(String(describing: model.realtimeState)),
         ]
         if let r = model.lastSyncReport {
@@ -249,6 +251,7 @@ struct FeedbackView: View {
             context: [
                 "online": String(model.isOnline),
                 "breadcrumbCount": String(AppDiagnostics.shared.breadcrumbs().count),
+                "lastSyncError": model.lastSyncError.map(AppDiagnostics.sanitizeErrorMessage) ?? "",
             ]
         )
         do {
