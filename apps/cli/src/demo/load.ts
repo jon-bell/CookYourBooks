@@ -251,11 +251,7 @@ async function uploadBatch(
     const paths: string[] = [];
     for (const file of unit.pages) {
       const path = pagePath(randomUUID());
-      const { error } = await client.storage.from('imports').upload(path, readFileSync(file), {
-        contentType: 'image/jpeg',
-        upsert: true,
-      });
-      if (error) throw new Error(`upload ${file}: ${error.message}`);
+      await uploadWithRetry(client, path, readFileSync(file), file, opts.log);
       paths.push(path);
       uploaded += 1;
     }
@@ -381,6 +377,35 @@ async function readManifest(
     return Array.isArray(parsed.targets) ? parsed.targets.map((t) => t ?? undefined) : null;
   } catch {
     return null;
+  }
+}
+
+// A single dropped connection ("fetch failed") used to abandon the whole
+// book, and in CI fail the job. Same path + upsert, so a retry is idempotent.
+const UPLOAD_ATTEMPTS = 4;
+
+async function uploadWithRetry(
+  client: DemoClient,
+  path: string,
+  body: Buffer,
+  file: string,
+  log: (line: string) => void,
+) {
+  for (let attempt = 1; ; attempt++) {
+    let message: string;
+    try {
+      const { error } = await client.storage.from('imports').upload(path, body, {
+        contentType: 'image/jpeg',
+        upsert: true,
+      });
+      if (!error) return;
+      message = error.message;
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    if (attempt >= UPLOAD_ATTEMPTS) throw new Error(`upload ${file}: ${message}`);
+    log(`  ↻ upload ${file}: ${message} — retry ${attempt}/${UPLOAD_ATTEMPTS - 1}`);
+    await new Promise((r) => setTimeout(r, 1000 * 2 ** (attempt - 1)));
   }
 }
 
