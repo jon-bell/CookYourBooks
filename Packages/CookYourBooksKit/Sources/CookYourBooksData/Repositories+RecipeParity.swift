@@ -94,17 +94,30 @@ private extension Recipe {
 
 extension LibraryRepository {
     /// Visibility predicate for a recipe row `r` joined to its collection `c`:
-    /// live recipe, live collection the viewer owns or a co-member shares.
+    /// live recipe, live collection the viewer owns or the viewer's *active*
+    /// household shares. Binds `(ownerId, householdId)` — see
+    /// `visibilityArguments`. A nil household binds SQL `NULL`, and
+    /// `shared_with_household_id = NULL` is never true, so stale cached rows
+    /// from a previous household are never admitted.
     private static let visibleRecipeWhere = """
         r.deleted = 0 AND c.deleted = 0
-        AND (c.owner_id = ? OR c.shared_with_household_id IS NOT NULL)
+        AND (c.owner_id = ? OR c.shared_with_household_id = ?)
         """
+
+    private static func visibilityArguments(ownerId: String, householdId: String?) -> StatementArguments {
+        let household: DatabaseValueConvertible? = householdId.flatMap { $0.isEmpty ? nil : $0 }
+        return [ownerId, household]
+    }
 
     // MARK: - Adaptation lineage
 
     /// Direct adaptations of a recipe (`parent_recipe_id = parent`), regardless
     /// of collection, title-ordered — web `listAdaptations`.
-    public func listChildAdaptations(parentRecipeId: String, ownerId: String) throws -> [RecipeLineageEntry] {
+    public func listChildAdaptations(
+        parentRecipeId: String,
+        ownerId: String,
+        householdId: String? = nil
+    ) throws -> [RecipeLineageEntry] {
         try writer.read { db in
             try Row.fetchAll(
                 db,
@@ -115,14 +128,19 @@ extension LibraryRepository {
                     WHERE r.parent_recipe_id = ? AND r.id <> ? AND \(Self.visibleRecipeWhere)
                     ORDER BY r.title COLLATE NOCASE ASC, r.id ASC
                     """,
-                arguments: [parentRecipeId, parentRecipeId, ownerId]
+                arguments: [parentRecipeId, parentRecipeId]
+                    + Self.visibilityArguments(ownerId: ownerId, householdId: householdId)
             ).map(Self.lineageEntry)
         }
     }
 
     /// The readable parent of an adaptation (nil when unset, deleted, or not
     /// visible to the viewer) — web `useRecipeSummary(recipe.parentRecipeId)`.
-    public func fetchLineageEntry(recipeId: String, ownerId: String) throws -> RecipeLineageEntry? {
+    public func fetchLineageEntry(
+        recipeId: String,
+        ownerId: String,
+        householdId: String? = nil
+    ) throws -> RecipeLineageEntry? {
         try writer.read { db in
             try Row.fetchOne(
                 db,
@@ -132,7 +150,8 @@ extension LibraryRepository {
                     JOIN recipe_collections c ON c.id = r.collection_id
                     WHERE r.id = ? AND \(Self.visibleRecipeWhere)
                     """,
-                arguments: [recipeId, ownerId]
+                arguments: [recipeId]
+                    + Self.visibilityArguments(ownerId: ownerId, householdId: householdId)
             ).map(Self.lineageEntry)
         }
     }
@@ -176,19 +195,22 @@ extension LibraryRepository {
     public func resolveRecipeIngredientLinks(
         recipe: Recipe,
         collectionId: String,
-        ownerId: String
+        ownerId: String,
+        householdId: String? = nil
     ) throws -> RecipeIngredientLinkResolution {
         try writer.read { db in
             let linkedIds = Set(recipe.ingredients.compactMap { ing -> String? in
                 ing.linkSource == .dismissed ? nil : ing.linkedRecipeId
             })
-            let live = try Self.liveTargets(db, ids: linkedIds, ownerId: ownerId)
+            let live = try Self.liveTargets(db, ids: linkedIds, ownerId: ownerId, householdId: householdId)
 
             var index: RecipeLinks.TitleIndex?
             var collectionTargets: [String: TargetRow] = [:]
             func titleIndex() throws -> RecipeLinks.TitleIndex {
                 if let index { return index }
-                let rows = try Self.collectionTitleRows(db, collectionId: collectionId)
+                let rows = try Self.collectionTitleRows(
+                    db, collectionId: collectionId, ownerId: ownerId, householdId: householdId
+                )
                 for row in rows { collectionTargets[row.id] = row }
                 let built = RecipeLinks.buildTitleIndex(rows.map {
                     CollectionTitleEntry(recipeId: $0.id, title: $0.title, hasContent: $0.hasContent)
@@ -248,11 +270,19 @@ extension LibraryRepository {
     /// every auto-managed ingredient (`linkSource` nil or `auto`) against the
     /// recipe's own collection; `manual`/`dismissed` entries are preserved.
     /// Writes nothing; call before `saveRecipe` so the link rides the first push.
-    public func applyIngredientLinks(to recipe: Recipe, collectionId: String) throws -> Recipe {
+    /// Only targets visible to `ownerId` / the active `householdId` are linked.
+    public func applyIngredientLinks(
+        to recipe: Recipe,
+        collectionId: String,
+        ownerId: String,
+        householdId: String? = nil
+    ) throws -> Recipe {
         guard recipe.ingredients.contains(where: { $0.linkSource == nil || $0.linkSource == .auto }) else {
             return recipe
         }
-        let rows = try writer.read { db in try Self.collectionTitleRows(db, collectionId: collectionId) }
+        let rows = try writer.read { db in
+            try Self.collectionTitleRows(db, collectionId: collectionId, ownerId: ownerId, householdId: householdId)
+        }
         let index = RecipeLinks.buildTitleIndex(rows.map {
             CollectionTitleEntry(recipeId: $0.id, title: $0.title, hasContent: $0.hasContent)
         })
@@ -285,15 +315,30 @@ extension LibraryRepository {
         }
     }
 
-    private static func collectionTitleRows(_ db: Database, collectionId: String) throws -> [TargetRow] {
+    private static func collectionTitleRows(
+        _ db: Database,
+        collectionId: String,
+        ownerId: String,
+        householdId: String?
+    ) throws -> [TargetRow] {
         try Row.fetchAll(
             db,
-            sql: "SELECT id, title, collection_id, has_content FROM recipes WHERE collection_id = ? AND deleted = 0",
-            arguments: [collectionId]
+            sql: """
+                SELECT r.id, r.title, r.collection_id, r.has_content
+                FROM recipes r
+                JOIN recipe_collections c ON c.id = r.collection_id
+                WHERE r.collection_id = ? AND \(visibleRecipeWhere)
+                """,
+            arguments: [collectionId] + visibilityArguments(ownerId: ownerId, householdId: householdId)
         ).map { TargetRow(id: $0["id"], title: $0["title"], collectionId: $0["collection_id"], hasContent: $0["has_content"]) }
     }
 
-    private static func liveTargets(_ db: Database, ids: Set<String>, ownerId: String) throws -> [String: TargetRow] {
+    private static func liveTargets(
+        _ db: Database,
+        ids: Set<String>,
+        ownerId: String,
+        householdId: String?
+    ) throws -> [String: TargetRow] {
         guard !ids.isEmpty else { return [:] }
         var out: [String: TargetRow] = [:]
         let sorted = ids.sorted()
@@ -301,7 +346,7 @@ extension LibraryRepository {
             let slice = Array(sorted[start..<min(start + 500, sorted.count)])
             let marks = Array(repeating: "?", count: slice.count).joined(separator: ",")
             var args = StatementArguments(slice)
-            args += [ownerId]
+            args += visibilityArguments(ownerId: ownerId, householdId: householdId)
             let rows = try Row.fetchAll(
                 db,
                 sql: """

@@ -135,7 +135,9 @@ struct CollectionDetailView: View {
     @State private var statusMessage: String?
     @State private var householdStatus: HouseholdShareStatus?
     @State private var isQueuingCovers = false
-    @State private var coverFollowTask: Task<Void, Never>?
+    /// Non-nil while a cover job is being followed. Drives a view-owned
+    /// `.task(id:)` (cancelled on disappear/account switch, cleared on finish).
+    @State private var coverFollow: CoverFollowJob?
     @State private var didLoad = false
 
     private var sort: CollectionRecipeSort { CollectionRecipeSort(rawValue: sortRaw) ?? .manual }
@@ -295,7 +297,14 @@ struct CollectionDetailView: View {
         .task(id: HouseholdStatusKey(online: isOnline, householdId: model.session?.householdId, owned: !isReadOnly && collection != nil)) {
             await loadHouseholdStatus()
         }
-        .onDisappear { coverFollowTask?.cancel() }
+        .task(id: CoverFollowKey(job: coverFollow, ownerId: model.currentOwnerId)) {
+            guard let job = coverFollow else { return }
+            switch job.kind {
+            case .recipeCovers: await model.followCoverJobs()
+            case .collectionCover: await model.followCollectionCoverJob()
+            }
+            if coverFollow == job { coverFollow = nil }
+        }
         .id(collectionId)
     }
 
@@ -608,7 +617,7 @@ struct CollectionDetailView: View {
                     Button("Generate AI Collection Cover", systemImage: "sparkles") { generateCollectionCover() }
                         .disabled(!isOnline || isQueuingCovers)
                     Button("Generate Missing Recipe Covers", systemImage: "photo.stack") { generateRecipeCovers() }
-                        .disabled(!isOnline || isQueuingCovers || !cards.contains(where: \.hasContent))
+                        .disabled(!isOnline || isQueuingCovers || AppModel.recipesMissingCovers(cards).isEmpty)
                 }
                 Divider()
                 Button("Delete Collection", systemImage: "trash", role: .destructive) { confirmingDelete = true }
@@ -760,27 +769,37 @@ struct CollectionDetailView: View {
 
     private func generateRecipeCovers() {
         runCoverJob(follow: .recipeCovers) {
-            try await model.generateMissingRecipeCovers(collectionId: collectionId)
+            try await model.generateMissingRecipeCovers(cards: cards)
         }
     }
 
-    private enum CoverFollow { case collectionCover, recipeCovers }
+    enum CoverFollow: Hashable { case collectionCover, recipeCovers }
+    struct CoverFollowJob: Hashable {
+        let kind: CoverFollow
+        let token = UUID()
+    }
+    private struct CoverFollowKey: Hashable {
+        let job: CoverFollowJob?
+        let ownerId: String
+    }
 
     private func runCoverJob(follow: CoverFollow, _ work: @escaping @MainActor () async throws -> CoverGenerationOutcome) {
         guard isOnline, !isReadOnly, !isQueuingCovers else { return }
         isQueuingCovers = true
         statusMessage = nil
+        let ownerId = model.currentOwnerId
         Task {
             defer { isQueuingCovers = false }
             do {
                 let outcome = try await work()
+                // Account switched mid-enqueue: don't start polling for it.
+                guard model.currentOwnerId == ownerId else { return }
                 statusMessage = outcome.message
-                coverFollowTask?.cancel()
                 switch (follow, outcome) {
                 case (.recipeCovers, .recipeCoversQueued(let n)) where n > 0:
-                    coverFollowTask = Task { await model.followCoverJobs() }
+                    coverFollow = CoverFollowJob(kind: .recipeCovers)
                 case (.collectionCover, _):
-                    coverFollowTask = Task { await model.followCollectionCoverJob() }
+                    coverFollow = CoverFollowJob(kind: .collectionCover)
                 default:
                     break
                 }
@@ -869,9 +888,10 @@ extension AppModel {
     /// client-readable progress table, so pull a few times while the worker runs.
     func followCollectionCoverJob() async {
         for delay in [20, 30, 45, 60] {
-            try? await Task.sleep(for: .seconds(delay))
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard !Task.isCancelled, isOnlineSession else { return }
-            try? await waitForCurrentSync()
+            do { try await waitForCurrentSync() } catch { return }
+            guard !Task.isCancelled, isOnlineSession else { return }
             await syncNow()
         }
     }

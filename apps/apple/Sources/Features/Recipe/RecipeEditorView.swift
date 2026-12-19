@@ -485,7 +485,11 @@ struct RecipeEditorView: View {
             // auto-managed ingredient → same-collection recipe links before the
             // write so the link rides this recipe's first push. Manual and
             // dismissed links are preserved.
-            let recipe = try repo.applyIngredientLinks(to: draft.recipe, collectionId: targetCollectionId)
+            let recipe = try repo.applyIngredientLinks(
+                to: draft.recipe, collectionId: targetCollectionId,
+                ownerId: model.currentOwnerId,
+                householdId: model.session?.householdId
+            )
             if recipe != storedRecipe {
                 try repo.saveRecipe(recipe, collectionId: targetCollectionId)
                 model.syncCookingChanges()

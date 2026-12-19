@@ -307,7 +307,10 @@ struct CookingTrackerView: View {
             HStack {
                 Text(Self.longDayLabel(selectedDate))
                 Spacer()
-                let recipeCount = dayEvents.filter { $0.recipeId != nil }.count
+                // Only planned events open in a cook session (CookSessionView
+                // loads planned events and dedupes recipe ids), so count the
+                // same set — historical cooks would open an empty session.
+                let recipeCount = Set(dayEvents.filter { $0.status == .planned }.compactMap(\.recipeId)).count
                 if recipeCount > 1 {
                     Button {
                         session = SessionTarget(dateISO: selectedDate)

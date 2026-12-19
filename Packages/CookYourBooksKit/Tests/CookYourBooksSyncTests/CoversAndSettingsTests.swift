@@ -108,18 +108,24 @@ struct CoversAndSettingsTests {
         #expect(bodyJSON(reqs[0])["p_collection_id"] as? String == "col-9")
     }
 
-    @Test func coverJobProgressCountsStatuses() async throws {
+    @Test func coverJobProgressCountsStatusesWithExactHeadCounts() async throws {
+        // Counts past PostgREST's 1,000-row max_rows must survive.
+        let totals = ["PENDING": 1_500, "CLAIMED": 3, "DONE": 2_048, "FAILED": 7]
         let transport = CoversMockTransport { req in
             #expect(req.url.path.hasSuffix("/recipe_cover_jobs"))
-            #expect(query(req)["select"] == "status")
-            return respond([
-                ["status": "PENDING"], ["status": "PENDING"], ["status": "CLAIMED"],
-                ["status": "DONE"], ["status": "FAILED"], ["status": "WEIRD"],
-            ])
+            #expect(req.method == "HEAD")
+            #expect(req.headers["Prefer"] == "count=exact")
+            let status = query(req)["status"] ?? ""
+            #expect(status.hasPrefix("eq."))
+            let total = totals[String(status.dropFirst(3))] ?? -1
+            return HTTPResponse(statusCode: 200, headers: ["Content-Range": "0-0/\(total)"])
         }
         let progress = try await makeClient(transport).fetchCoverJobProgress()
-        #expect(progress == CoverJobProgress(pending: 2, claimed: 1, done: 1, failed: 1))
-        #expect(progress.inFlight == 3)
+        #expect(progress == CoverJobProgress(pending: 1_500, claimed: 3, done: 2_048, failed: 7))
+        #expect(progress.inFlight == 1_503)
+        let statuses = await transport.requests.compactMap { query($0)["status"] }
+        #expect(Set(statuses) == ["eq.PENDING", "eq.CLAIMED", "eq.DONE", "eq.FAILED"])
+        #expect(statuses.count == 4)
     }
 
     // MARK: Prefs
@@ -216,6 +222,32 @@ struct CoversAndSettingsTests {
         #expect(FallbackModelPrefs.load(from: defaults) == FallbackModelPrefs(provider: "", model: "", endpoint: ""))
         defaults.set("not json", forKey: FallbackModelPrefs.storageKey)
         #expect(FallbackModelPrefs.load(from: defaults).resolved == nil)
+    }
+
+    @Test func fallbackLoadStoredDistinguishesUnsetFromExplicitNone() throws {
+        let suite = "cyb.tests.fallback.stored.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Nothing stored → nil, so callers may apply the default fallback.
+        #expect(FallbackModelPrefs.loadStored(from: defaults) == nil)
+        #expect(FallbackModelPrefs.default.isExplicitlyDisabled == false)
+
+        // Explicit "None" → non-nil and disabled; must not resolve to a default.
+        FallbackModelPrefs(provider: nil, model: "").save(to: defaults)
+        let none = try #require(FallbackModelPrefs.loadStored(from: defaults))
+        #expect(none.isExplicitlyDisabled)
+        #expect(none.resolved == nil)
+
+        // A real choice round-trips.
+        FallbackModelPrefs(provider: .gemini, model: "gemini-2.5-pro").save(to: defaults)
+        let gemini = try #require(FallbackModelPrefs.loadStored(from: defaults))
+        #expect(gemini.isExplicitlyDisabled == false)
+        #expect(gemini.resolved?.provider == .gemini)
+
+        // Unreadable blobs are treated as explicit "none", never as unset.
+        defaults.set("not json", forKey: FallbackModelPrefs.storageKey)
+        #expect(FallbackModelPrefs.loadStored(from: defaults)?.isExplicitlyDisabled == true)
     }
 
     // MARK: OCR storage
