@@ -1,5 +1,6 @@
 import CookYourBooksData
 import CookYourBooksDomain
+import CookYourBooksSync
 import Foundation
 import ImageIO
 import SwiftUI
@@ -374,5 +375,36 @@ extension AppModel {
         refreshOutboxCount()
         guard isOnlineAccount else { return }
         Task { await syncNow() }
+    }
+}
+
+// MARK: - Household attribution (web `cooking/useAttribution.ts`)
+
+/// Maps an owner user-id to a display label: the current user is "You";
+/// household co-members resolve to their profile display name, falling back
+/// to "A household member" when the name is missing (web parity).
+struct HouseholdAttribution: Sendable, Hashable {
+    var currentUserId: String
+    var memberNames: [String: String] = [:]
+
+    func label(for userId: String) -> String {
+        if userId == currentUserId { return "You" }
+        return memberNames[userId] ?? "A household member"
+    }
+
+    func isMine(_ userId: String) -> Bool { userId == currentUserId }
+}
+
+extension AppModel {
+    /// Display names of the caller's active household members, fetched once
+    /// via `fetchMyHousehold()` (empty offline / with no household).
+    func loadHouseholdMemberNames() async -> [String: String] {
+        guard isOnlineAccount,
+              let household = try? await supabaseClient.fetchMyHousehold() else { return [:] }
+        var names: [String: String] = [:]
+        for member in household.members {
+            if let name = member.displayName?.trimmedNonEmpty { names[member.userId] = name }
+        }
+        return names
     }
 }

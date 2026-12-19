@@ -4,9 +4,23 @@ import SwiftUI
 
 /// Planner + cooking journal (`CookingTrackerPage.tsx` parity): plan meals,
 /// log cooks, edit / delete events, cook a day's plan as one session, and send
-/// planned meals to the shopping list.
+/// planned meals to the shopping list. A Calendar / List switcher mirrors the
+/// web month grid (`CalendarMonth.tsx`) with You-vs-Household day dots.
 struct CookingTrackerView: View {
     @Environment(AppModel.self) private var model
+
+    enum DisplayMode: String, CaseIterable, Identifiable {
+        case calendar, list
+        var id: String { rawValue }
+        var label: String { self == .calendar ? "Calendar" : "List" }
+    }
+
+    @AppStorage("cookyourbooks.cookingTracker.displayMode") private var displayMode: DisplayMode = .list
+    /// Any day inside the month the calendar shows.
+    @State private var visibleMonth = Date()
+    @State private var selectedDate = CookingDay.todayISO
+    /// "You" vs co-member display names (web `useAttribution`).
+    @State private var attribution = HouseholdAttribution(currentUserId: "")
 
     @State private var planned: [CookingEvent] = []
     @State private var cooked: [CookingEvent] = []
@@ -29,6 +43,7 @@ struct CookingTrackerView: View {
         let id = UUID()
         let mode: LogOrPlanCookSheet.Mode
         var recipeId: String? = nil
+        var date: Date? = nil
     }
 
     private struct EditTarget: Identifiable {
@@ -99,75 +114,25 @@ struct CookingTrackerView: View {
                 }
             }
 
-            if upcomingByDay.isEmpty {
-                Section("Planned") {
-                    Text("No upcoming meals planned.").foregroundStyle(.secondary)
-                }
-            }
-            ForEach(upcomingByDay, id: \.date) { day in
-                Section {
-                    ForEach(day.events) { event in
-                        plannedRow(event)
-                    }
-                    .onDelete { offsets in delete(offsets.map { day.events[$0] }) }
-                } header: {
-                    HStack {
-                        Text(CookingDay.display(day.date))
-                        Spacer()
-                        if day.events.contains(where: { $0.recipeId != nil }) {
-                            Button {
-                                session = SessionTarget(dateISO: day.date)
-                            } label: {
-                                Label("Cook Session", systemImage: "flame")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                        }
+            Section {
+                Picker("View", selection: $displayMode) {
+                    ForEach(DisplayMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
 
-            if !overdue.isEmpty {
-                Section {
-                    DisclosureGroup("Past plans not logged (\(overdue.count))", isExpanded: $showPast) {
-                        ForEach(overdue) { event in
-                            plannedRow(event)
-                        }
-                        .onDelete { offsets in delete(offsets.map { overdue[$0] }) }
-                    }
-                }
-            }
-
-            Section("Cooking History (\(cooked.count))") {
-                if cooked.isEmpty {
-                    Text("Recipes you log as cooked appear here with a snapshot of what you made.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(cooked) { event in
-                        cookedRow(event)
-                    }
-                    .onDelete { offsets in delete(offsets.map { cooked[$0] }) }
-                }
+            switch displayMode {
+            case .calendar: calendarSections
+            case .list: listSections
             }
         }
         .navigationTitle("Cooking Tracker")
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                NavigationLink {
-                    ShoppingListView()
-                } label: {
-                    Label("Shopping List", systemImage: "cart")
-                }
-                Menu {
-                    Button("Plan a Meal…") { newSheet = NewTarget(mode: .plan) }
-                    Button("Log a Cook…") { newSheet = NewTarget(mode: .log) }
-                } label: {
-                    Label("Add", systemImage: "plus")
-                }
-            }
-        }
+        .toolbar { toolbarContent }
         .sheet(item: $newSheet, onDismiss: load) { target in
-            LogOrPlanCookSheet(mode: target.mode, recipeId: target.recipeId)
+            LogOrPlanCookSheet(mode: target.mode, recipeId: target.recipeId, date: target.date ?? Date())
         }
         .sheet(item: $editing, onDismiss: load) { target in
             LogOrPlanCookSheet(mode: target.mode, existing: target.event)
@@ -187,6 +152,11 @@ struct CookingTrackerView: View {
             Text(errorMessage ?? "")
         }
         .task { load() }
+        .task(id: "\(model.currentOwnerId)#\(model.isOnlineAccount)") {
+            attribution.currentUserId = model.currentOwnerId
+            let names = await model.loadHouseholdMemberNames()
+            if !Task.isCancelled { attribution.memberNames = names }
+        }
         .onChange(of: model.lastSyncReport) { _, _ in load() }
         .task(id: flash) {
             guard flash != nil else { return }
@@ -196,6 +166,189 @@ struct CookingTrackerView: View {
         .refreshable {
             await model.syncNow()
             load()
+        }
+    }
+
+    // MARK: List mode
+
+    @ViewBuilder
+    private var listSections: some View {
+        if upcomingByDay.isEmpty {
+            Section("Planned") {
+                Text("No upcoming meals planned.").foregroundStyle(.secondary)
+            }
+        }
+        ForEach(upcomingByDay, id: \.date) { day in
+            Section {
+                ForEach(day.events) { event in
+                    plannedRow(event)
+                }
+                .onDelete { offsets in delete(offsets.map { day.events[$0] }) }
+            } header: {
+                HStack {
+                    Text(CookingDay.display(day.date))
+                    Spacer()
+                    if day.events.contains(where: { $0.recipeId != nil }) {
+                        Button {
+                            session = SessionTarget(dateISO: day.date)
+                        } label: {
+                            Label("Cook Session", systemImage: "flame")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+
+        if !overdue.isEmpty {
+            Section {
+                DisclosureGroup("Past plans not logged (\(overdue.count))", isExpanded: $showPast) {
+                    ForEach(overdue) { event in
+                        plannedRow(event)
+                    }
+                    .onDelete { offsets in delete(offsets.map { overdue[$0] }) }
+                }
+            }
+        }
+
+        Section("Cooking History (\(cooked.count))") {
+            if cooked.isEmpty {
+                Text("Recipes you log as cooked appear here with a snapshot of what you made.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(cooked) { event in
+                    cookedRow(event)
+                }
+                .onDelete { offsets in delete(offsets.map { cooked[$0] }) }
+            }
+        }
+    }
+
+    // MARK: Calendar mode
+
+    /// ISO day → "is it mine?" flags for every cook / plan that day.
+    private var badgesByDate: [String: [Bool]] {
+        var map: [String: [Bool]] = [:]
+        for event in planned + cooked {
+            map[event.eventDate, default: []].append(isOwned(event))
+        }
+        return map
+    }
+
+    private var selectedDayEvents: [CookingEvent] {
+        (planned + cooked)
+            .filter { $0.eventDate == selectedDate }
+            .sorted { (slotRank($0.mealSlot), $0.status == .cooked ? 0 : 1) < (slotRank($1.mealSlot), $1.status == .cooked ? 0 : 1) }
+    }
+
+    @ViewBuilder
+    private var calendarSections: some View {
+        Section {
+            CalendarMonthGrid(
+                month: visibleMonth,
+                badgesByDate: badgesByDate,
+                selectedDate: $selectedDate,
+                onPrevMonth: { shiftMonth(-1) },
+                onNextMonth: { shiftMonth(1) },
+                onToday: {
+                    visibleMonth = Date()
+                    selectedDate = todayISO
+                }
+            )
+            HStack(spacing: 16) {
+                CalendarLegendDot(color: Color.primary, label: "You")
+                CalendarLegendDot(color: Color.green, label: "Household")
+                Spacer()
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+
+        let dayEvents = selectedDayEvents
+        Section {
+            if dayEvents.isEmpty {
+                Text("Nothing cooked or planned for this day.").foregroundStyle(.secondary)
+            }
+            ForEach(dayEvents) { event in
+                HStack(spacing: 8) {
+                    Text(event.status == .cooked ? "Made" : "Planned")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            event.status == .cooked ? Color.secondary.opacity(0.15) : Color.orange.opacity(0.18),
+                            in: Capsule()
+                        )
+                    if event.status == .cooked {
+                        cookedRow(event)
+                    } else {
+                        plannedRow(event)
+                    }
+                }
+            }
+            .onDelete { offsets in delete(offsets.map { dayEvents[$0] }) }
+            HStack {
+                Button {
+                    newSheet = NewTarget(mode: .plan, date: CookingDay.date(selectedDate))
+                } label: {
+                    Label("Plan for This Day", systemImage: "calendar.badge.plus")
+                }
+                if selectedDate <= todayISO {
+                    Button {
+                        newSheet = NewTarget(mode: .log, date: CookingDay.date(selectedDate))
+                    } label: {
+                        Label("Log a Cook", systemImage: "checkmark.seal")
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
+        } header: {
+            HStack {
+                Text(Self.longDayLabel(selectedDate))
+                Spacer()
+                let recipeCount = dayEvents.filter { $0.recipeId != nil }.count
+                if recipeCount > 1 {
+                    Button {
+                        session = SessionTarget(dateISO: selectedDate)
+                    } label: {
+                        Label("Cook These Together (\(recipeCount))", systemImage: "flame")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    private func shiftMonth(_ delta: Int) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        if let next = cal.date(byAdding: .month, value: delta, to: visibleMonth) {
+            visibleMonth = next
+        }
+    }
+
+    /// "Saturday, December 19, 2026" (web `selectedDateLabel`).
+    static func longDayLabel(_ iso: String) -> String {
+        guard let d = CookingDay.date(iso) else { return iso }
+        return d.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            NavigationLink {
+                ShoppingListView()
+            } label: {
+                Label("Shopping List", systemImage: "cart")
+            }
+            Menu {
+                Button("Plan a Meal…") { newSheet = NewTarget(mode: .plan) }
+                Button("Log a Cook…") { newSheet = NewTarget(mode: .log) }
+            } label: {
+                Label("Add", systemImage: "plus")
+            }
         }
     }
 
@@ -232,7 +385,8 @@ struct CookingTrackerView: View {
                                 Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             if !isOwned(event) {
-                                Label("Household", systemImage: "person.2").font(.caption).foregroundStyle(.secondary)
+                                Label(attribution.label(for: event.ownerId), systemImage: "person.2")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                     }
@@ -284,7 +438,8 @@ struct CookingTrackerView: View {
                                 .foregroundStyle(.secondary)
                         }
                         if !isOwned(event) {
-                            Label("Household", systemImage: "person.2").font(.caption).foregroundStyle(.secondary)
+                            Label(attribution.label(for: event.ownerId), systemImage: "person.2")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
                     if let note = event.occasionNote, !note.isEmpty {
@@ -378,5 +533,136 @@ struct CookingTrackerView: View {
             return
         }
         cookingTarget = CookingTarget(recipe: detail.recipe, plan: plan)
+    }
+}
+
+// MARK: - Month grid (web `CalendarMonth.tsx`)
+
+/// A 6×7 local-time month grid, week starting Sunday. Each day shows up to
+/// four dots — primary for the current user's cooks/plans, green for a
+/// household co-member's — plus "+N" overflow. Pure presentational: the
+/// parent owns the month, the badges, and the selection.
+struct CalendarMonthGrid: View {
+    let month: Date
+    /// ISO day → one `isMine` flag per entry on that day.
+    let badgesByDate: [String: [Bool]]
+    @Binding var selectedDate: String
+    let onPrevMonth: () -> Void
+    let onNextMonth: () -> Void
+    var onToday: (() -> Void)?
+
+    private static var calendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        cal.firstWeekday = 1
+        return cal
+    }
+
+    private static let weekdaySymbols = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 7)
+
+    /// 42 days from the Sunday on/before the 1st (web `monthMatrix`).
+    static func days(inMonthOf date: Date) -> [Date] {
+        let cal = calendar
+        guard let first = cal.date(from: cal.dateComponents([.year, .month], from: date)) else { return [] }
+        let weekday = cal.component(.weekday, from: first) // 1 = Sunday
+        guard let start = cal.date(byAdding: .day, value: -(weekday - 1), to: first) else { return [] }
+        return (0..<42).compactMap { cal.date(byAdding: .day, value: $0, to: start) }
+    }
+
+    var body: some View {
+        let cal = Self.calendar
+        let shownMonth = cal.component(.month, from: month)
+        let todayISO = CookingDay.todayISO
+        VStack(spacing: 8) {
+            HStack {
+                Button(action: onPrevMonth) {
+                    Image(systemName: "chevron.left")
+                }
+                .accessibilityLabel("Previous month")
+                Spacer()
+                Text(month.formatted(.dateTime.month(.wide).year()))
+                    .font(.headline)
+                if let onToday {
+                    Button("Today", action: onToday)
+                        .font(.caption)
+                }
+                Spacer()
+                Button(action: onNextMonth) {
+                    Image(systemName: "chevron.right")
+                }
+                .accessibilityLabel("Next month")
+            }
+            .buttonStyle(.borderless)
+
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(Self.weekdaySymbols, id: \.self) { symbol in
+                    Text(symbol)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                }
+                ForEach(Self.days(inMonthOf: month), id: \.self) { day in
+                    let iso = CookingDay.iso(day)
+                    dayCell(
+                        day: day, iso: iso,
+                        inMonth: cal.component(.month, from: day) == shownMonth,
+                        isToday: iso == todayISO,
+                        badges: badgesByDate[iso] ?? []
+                    )
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func dayCell(day: Date, iso: String, inMonth: Bool, isToday: Bool, badges: [Bool]) -> some View {
+        let isSelected = selectedDate == iso
+        let count = badges.count
+        return Button {
+            selectedDate = iso
+        } label: {
+            VStack(spacing: 3) {
+                Text("\(Self.calendar.component(.day, from: day))")
+                    .font(.callout.weight(isToday ? .bold : .regular))
+                    .foregroundStyle(inMonth ? Color.primary : Color.secondary.opacity(0.6))
+                HStack(spacing: 2) {
+                    ForEach(Array(badges.prefix(4).enumerated()), id: \.offset) { _, mine in
+                        Circle()
+                            .fill(mine ? Color.primary : Color.green)
+                            .frame(width: 5, height: 5)
+                    }
+                    if count > 4 {
+                        Text("+\(count - 4)").font(.system(size: 8)).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: 6)
+            }
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .background(
+                isSelected ? Color.orange.opacity(0.18) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isToday ? Color.orange : Color.clear, lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(day.formatted(.dateTime.month(.wide).day())), \(count) cook\(count == 1 ? "" : "s")")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct CalendarLegendDot: View {
+    let color: Color
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+        }
     }
 }
