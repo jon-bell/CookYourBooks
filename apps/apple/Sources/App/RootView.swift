@@ -4,29 +4,21 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    #if CYB_SCREENSHOT_MODE
+    @State private var screenshotDriver = ScreenshotDriver()
+    #endif
 
     var body: some View {
         Group {
-            if model.isRestoringSession && model.session == nil {
-                ProgressView("Opening library…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let session = model.session {
-                Group {
-                    #if os(macOS)
-                    MacSplitShell()
-                    #else
-                    IOSShell()
-                    #endif
-                }
-                .id(session.userId)
+            #if CYB_SCREENSHOT_MODE
+            if screenshotDriver.isActive {
+                ScreenshotStageView(driver: screenshotDriver)
             } else {
-                AuthView()
-                    .safeAreaInset(edge: .bottom) {
-                        if let error = model.sessionSetupError {
-                            Text(error).foregroundStyle(.red).padding()
-                        }
-                    }
+                standardContent
             }
+            #else
+            standardContent
+            #endif
         }
         .preferredColorScheme(preferredColorScheme)
         .sheet(
@@ -84,6 +76,30 @@ struct RootView: View {
         case .system: nil
         case .light: .light
         case .dark: .dark
+        }
+    }
+
+    @ViewBuilder
+    private var standardContent: some View {
+        if model.isRestoringSession && model.session == nil {
+            ProgressView("Opening library…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let session = model.session {
+            Group {
+                #if os(macOS)
+                MacSplitShell()
+                #else
+                IOSShell()
+                #endif
+            }
+            .id(session.userId)
+        } else {
+            AuthView()
+                .safeAreaInset(edge: .bottom) {
+                    if let error = model.sessionSetupError {
+                        Text(error).foregroundStyle(.red).padding()
+                    }
+                }
         }
     }
 }

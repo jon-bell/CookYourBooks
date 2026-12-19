@@ -1,35 +1,37 @@
 #!/usr/bin/env node
-// App Store screenshot pipeline.
+// App Store screenshot pipeline (native SwiftUI app in apps/apple).
 //
-// Builds a screenshot flavour of the app (the web bundle with
-// VITE_SCREENSHOT_CONTROL_URL set, which compiles in
-// apps/web/src/screenshots/driver.ts), then for each device: creates a
-// throwaway simulator, pins the status bar to Apple's 9:41 look, installs +
-// launches the app, and serves the driver a script over HTTP on 127.0.0.1.
-// The driver signs in as the demo account, walks the steps, and asks us to
-// take each screenshot with `simctl io screenshot` — so the images are real
-// device-resolution captures of the real app, status bar included.
+// Builds a screenshot flavour of the native iOS app (compiled with
+// CYB_SCREENSHOT_MODE, which compiles in apps/apple/Sources/App/ScreenshotDriver.swift;
+// normal Debug/TestFlight/App Store builds contain none of it), then for each
+// device: creates a throwaway simulator, pins the status bar to Apple's 9:41
+// look, installs + launches the app with SIMCTL_CHILD_CYB_SCREENSHOT_CONTROL_URL,
+// and serves the driver a script over HTTP on 127.0.0.1. The driver signs in as
+// the demo account, walks the steps, and asks us to take each screenshot with
+// `simctl io screenshot` — real device-resolution captures of the native app.
 //
-// Usage (macOS with Xcode):
+// Usage (macOS with Xcode + XcodeGen):
+//   SUPABASE_URL=https://….supabase.co SUPABASE_ANON_KEY=… \
 //   CYB_SCREENSHOT_EMAIL=… CYB_SCREENSHOT_PASSWORD=… \
 //     node scripts/ios-screenshots/capture.mjs
 //
 // Options (env):
+//   SUPABASE_URL / VITE_SUPABASE_URL         hosted Supabase URL (or apps/web/.env.local)
+//   SUPABASE_ANON_KEY / VITE_SUPABASE_ANON_KEY  publishable/anon key (or apps/web/.env.local)
 //   CYB_SCREENSHOT_DEVICES  comma-separated device-type names; each entry may
 //                           be "A|B" to fall back to B when A isn't installed.
-//   CYB_SCREENSHOT_OUT      output dir (default apps/mobile/screenshots/en-US,
+//   CYB_SCREENSHOT_OUT      output dir (default apps/apple/screenshots/en-US,
 //                           the layout `fastlane deliver` expects).
 //   CYB_SCREENSHOT_PORT     control-server port (default 8977).
 //   CYB_SCREENSHOT_SKIP_BUILD=1  reuse the last screenshot build.
 //   CYB_DEMO_CONTENT        demo-content corpus for the import steps (default
-//                           scripts/demo-content/out; see PR #120's fetch.ts).
+//                           scripts/demo-content/out).
 //
-// `--web` runs the same driver + protocol in headless Chromium against
-// `vite preview` instead of a simulator — a fast way to check the steps on a
-// Linux box (needs local Supabase or VITE_SUPABASE_* pointing somewhere).
+// `--web` runs the web driver in headless Chromium against `vite preview`
+// instead of the native iOS simulator — handy for iterating on steps.json on Linux.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,7 +41,7 @@ const BUNDLE_ID = 'app.cookyourbooks';
 const WEB_MODE = process.argv.includes('--web');
 const PORT = Number(process.env.CYB_SCREENSHOT_PORT ?? 8977);
 const CONTROL_URL = `http://127.0.0.1:${PORT}`;
-const OUT = resolve(process.env.CYB_SCREENSHOT_OUT ?? join(REPO, 'apps/mobile/screenshots/en-US'));
+const OUT = resolve(process.env.CYB_SCREENSHOT_OUT ?? join(REPO, 'apps/apple/screenshots/en-US'));
 const STEPS = JSON.parse(readFileSync(join(REPO, 'scripts/ios-screenshots/steps.json'), 'utf8'));
 // Demo-content corpus (scripts/demo-content/fetch.ts output) for the import
 // steps. Missing is fine: the driver skips import steps it can't feed.
@@ -71,6 +73,33 @@ const sh = (cmd, args, opts = {}) =>
   execFileSync(cmd, args, { stdio: 'inherit', cwd: REPO, ...opts });
 const shOut = (cmd, args) => execFileSync(cmd, args, { cwd: REPO, encoding: 'utf8' });
 const log = (msg) => console.log(`==> ${msg}`);
+
+/** Resolve SUPABASE_URL / SUPABASE_ANON_KEY from env, falling back to apps/web/.env.local. */
+function resolveSupabaseConfig() {
+  const fromFile = {};
+  const envFile = join(REPO, 'apps/web/.env.local');
+  if (existsSync(envFile)) {
+    for (const raw of readFileSync(envFile, 'utf8').split('\n')) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const idx = line.indexOf('=');
+      if (idx > 0) {
+        fromFile[line.slice(0, idx).trim()] = line
+          .slice(idx + 1)
+          .trim()
+          .replace(/^['"]|['"]$/g, '');
+      }
+    }
+  }
+  const pick = (...names) =>
+    names
+      .map((n) => (process.env[n] ?? fromFile[n] ?? '').trim())
+      .find((v) => v.length > 0);
+  return {
+    url: pick('SUPABASE_URL', 'VITE_SUPABASE_URL'),
+    anonKey: pick('SUPABASE_ANON_KEY', 'VITE_SUPABASE_ANON_KEY'),
+  };
+}
 
 // ---------------------------------------------------------------- control server
 //
@@ -185,62 +214,74 @@ function runDevice(prefix, capture, timeoutMs = 15 * 60_000) {
 function buildWeb() {
   // Vite picks up VITE_* from the process env on top of apps/web/.env.local.
   process.env.VITE_SCREENSHOT_CONTROL_URL = CONTROL_URL;
-  if (WEB_MODE) {
-    log('building web (screenshot flavour)');
-    sh('pnpm', ['--filter', '@cookyourbooks/web', 'build']);
-  } else {
-    log('building web + cap sync (screenshot flavour)');
-    sh('pnpm', ['--filter', '@cookyourbooks/mobile', 'sync']);
+  log('building web (screenshot flavour)');
+  sh('pnpm', ['--filter', '@cookyourbooks/web', 'build']);
+}
+
+const APPLE_DIR = join(REPO, 'apps/apple');
+const DERIVED = join(APPLE_DIR, 'shots-build');
+const APP_PATH = join(DERIVED, 'Build/Products/Release-iphonesimulator/CookYourBooks.app');
+
+function plistSetString(plist, key, value) {
+  const quoted = `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  try {
+    sh('/usr/libexec/PlistBuddy', ['-c', `Set :${key} ${quoted}`, plist], { stdio: 'ignore' });
+  } catch {
+    sh('/usr/libexec/PlistBuddy', ['-c', `Add :${key} string ${quoted}`, plist], {
+      stdio: 'ignore',
+    });
   }
 }
 
-const IOS_DIR = join(REPO, 'apps/mobile/ios/App');
-const DERIVED = join(IOS_DIR, 'shots-build');
-const APP_PATH = join(DERIVED, 'Build/Products/Release-iphonesimulator/App.app');
+function buildNativeIos() {
+  log('xcodegen generate (apps/apple)');
+  sh('xcodegen', ['generate'], { cwd: APPLE_DIR });
 
-function buildIos() {
-  // The driver talks to the host over plain http://127.0.0.1. ATS needs the
-  // local-networking exemption for that; add it to THIS build only (the
-  // committed Info.plist, and so every shipped build, stays strict).
-  const plist = join(IOS_DIR, 'App/Info.plist');
-  const backup = `${plist}.shots-bak`;
-  copyFileSync(plist, backup);
-  try {
-    const pb = (cmd) => {
-      try {
-        sh('/usr/libexec/PlistBuddy', ['-c', cmd, plist], { stdio: 'ignore' });
-      } catch {
-        /* key already present / absent — fine */
-      }
-    };
-    pb('Add :NSAppTransportSecurity dict');
-    pb('Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true');
-    log('xcodebuild Release for the simulator');
-    sh(
-      'xcodebuild',
-      [
-        '-workspace',
-        'App.xcworkspace',
-        '-scheme',
-        'App',
-        '-configuration',
-        'Release',
-        '-sdk',
-        'iphonesimulator',
-        '-destination',
-        'generic/platform=iOS Simulator',
-        '-derivedDataPath',
-        DERIVED,
-        'CODE_SIGNING_ALLOWED=NO',
-        '-quiet',
-        'build',
-      ],
-      { cwd: IOS_DIR },
-    );
-  } finally {
-    copyFileSync(backup, plist);
-    rmSync(backup);
+  // Resources/Info.plist is generated (gitignored), so patching it here never
+  // dirties the repo. Write Supabase config + ATS local-networking exemption
+  // so the screenshot driver can talk to 127.0.0.1.
+  const plist = join(APPLE_DIR, 'Resources/Info.plist');
+  const cfg = resolveSupabaseConfig();
+  if (cfg.url && cfg.anonKey) {
+    plistSetString(plist, 'SUPABASE_URL', cfg.url);
+    plistSetString(plist, 'SUPABASE_ANON_KEY', cfg.anonKey);
+    log(`patched Info.plist with Supabase target (${new URL(cfg.url).host})`);
+  } else {
+    log('no SUPABASE_URL/SUPABASE_ANON_KEY found — app will fall back to local stack');
   }
+  const pb = (cmd) => {
+    try {
+      sh('/usr/libexec/PlistBuddy', ['-c', cmd, plist], { stdio: 'ignore' });
+    } catch {
+      /* key already present / absent — fine */
+    }
+  };
+  pb('Add :NSAppTransportSecurity dict');
+  pb('Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true');
+
+  log('xcodebuild Release native iOS Simulator (CYB_SCREENSHOT_MODE)');
+  sh(
+    'xcodebuild',
+    [
+      '-project',
+      'CookYourBooks.xcodeproj',
+      '-scheme',
+      'CookYourBooks',
+      '-configuration',
+      'Release',
+      '-sdk',
+      'iphonesimulator',
+      '-destination',
+      'generic/platform=iOS Simulator',
+      '-derivedDataPath',
+      DERIVED,
+      'CODE_SIGNING_ALLOWED=NO',
+      'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) CYB_SCREENSHOT_MODE',
+      '-quiet',
+      'build',
+    ],
+    { cwd: APPLE_DIR },
+  );
   if (!existsSync(APP_PATH)) throw new Error(`built app not found at ${APP_PATH}`);
 }
 
@@ -308,7 +349,12 @@ async function shootSimulator(candidates, runtime) {
         stdio: 'ignore',
       });
     });
-    sh('xcrun', ['simctl', 'launch', udid, BUNDLE_ID]);
+    sh('xcrun', ['simctl', 'launch', udid, BUNDLE_ID], {
+      env: {
+        ...process.env,
+        SIMCTL_CHILD_CYB_SCREENSHOT_CONTROL_URL: CONTROL_URL,
+      },
+    });
     const n = await done;
     log(`${type.name}: ${n} screenshots`);
   } finally {
@@ -372,8 +418,8 @@ async function main() {
   await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
   try {
     if (process.env.CYB_SCREENSHOT_SKIP_BUILD !== '1') {
-      buildWeb();
-      if (!WEB_MODE) buildIos();
+      if (WEB_MODE) buildWeb();
+      else buildNativeIos();
     }
     if (WEB_MODE) {
       await shootWeb();

@@ -49,7 +49,11 @@ struct RecentSearchStore {
 
 struct SearchView: View {
     @Environment(AppModel.self) private var model
-    @State private var query = ""
+    @State private var query: String
+
+    init(initialQuery: String = "") {
+        _query = State(initialValue: initialQuery)
+    }
     @State private var searchResult: SearchResult?
     @State private var libraryRevision = 0
     /// Bumped when connectivity returns while a literal-only fallback is on screen, so

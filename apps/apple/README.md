@@ -54,8 +54,8 @@ from the private `jon-bell/cookyourbooks-certs` repo via `fastlane match`.
 | --- | --- |
 | `project.yml` | checked in — the single source of truth |
 | `Resources/Assets.xcassets` | checked in — `AppIcon` (iOS single-size 1024 + full macOS size set) |
-| `Resources/PrivacyInfo.xcprivacy` | checked in — required reason for local app preferences |
-| `Resources/CookYourBooks-iOS.entitlements` | checked in — Sign in with Apple + app group **only** (what the match AppStore profile authorizes) |
+| `Resources/PrivacyInfo.xcprivacy` | checked in — privacy nutrition metadata + required-reason APIs (`UserDefaults` `CA92.1`, `FileTimestamp` `C617.1`) |
+| `Resources/CookYourBooks-iOS.entitlements` | checked in — Sign in with Apple, Associated Domains (`applinks:cookyourbooks.app`), and app group |
 | `Resources/CookYourBooks-macOS.entitlements` | checked in — the same plus App Sandbox, outgoing network, user-selected files |
 | `ShareExtension/ShareToCookYourBooks.entitlements` | checked in — app group only |
 | `CookYourBooks.xcodeproj`, `Resources/Info.plist`, `ShareExtension/Info.plist` | **generated** by `xcodegen generate` — never commit |
@@ -125,8 +125,11 @@ build number.
   `fastlane beta` on `cyb-mac`.
 - **`workflow_dispatch`** supports `ios` on a GitHub-hosted runner and
   `ios-beta` or `ios-release` from `main` on `cyb-mac`.
-- **`ios-screenshots`** is a manual job on `main` that still captures the
-  Capacitor app using the web screenshot driver.
+- **`ios-screenshots`** is a manual job on `main` that captures the native
+  SwiftUI app (`apps/apple`) on iPhone 6.9" and iPad 13" simulators using
+  `scripts/ios-screenshots/capture.mjs` (`CYB_SCREENSHOT_MODE` build) and can
+  optionally load the demo library (`cyb demo load`) and upload screenshots to
+  App Store Connect.
 
 `.github/workflows/swift.yml` runs the package tests (Linux + macOS) and the
 unsigned macOS and iOS Simulator builds on GitHub-hosted runners, including

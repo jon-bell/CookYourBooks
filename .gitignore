@@ -52,6 +52,8 @@ scripts/demo-content/out/
 apps/apple/CookYourBooks.xcodeproj/
 apps/apple/ci-build-*/
 apps/apple/build/
+apps/apple/screenshots/
+apps/apple/shots-build/
 apps/apple/vendor/
 apps/apple/.bundle/
 apps/apple/ShareExtension/Info.plist
