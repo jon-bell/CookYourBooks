@@ -267,7 +267,7 @@ struct EditCollectionSheet: View {
                 removeCover = false
 
                 if requestedVisibility == true, !current.isPublic {
-                    try await applyVisibility(requestedVisibility, in: repo, owner: owner, flush: true)
+                    try await applyVisibility(true, in: repo, owner: owner, flush: true)
                 } else if isOnline, current.coverImagePath != newCover, !model.isSyncing {
                     await model.syncNow()
                 }
