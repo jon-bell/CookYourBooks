@@ -818,6 +818,145 @@ struct ImportSyncTests {
         let uploads = reqs.filter { $0.method == "POST" && $0.url.path.contains("/storage/v1/object/imports/") }
         #expect(uploads.count == 2)
     }
+
+    // MARK: ToC, notes & batch management
+
+    @Test("ToC entries read import_toc_entries with batch/item filters and page ordering")
+    func tocEntries() async throws {
+        let transport = ImportTransport { _ in ok([
+            ["id": "t1", "batch_id": "b", "item_id": "i", "owner_id": "u", "title": "Naan", "page_number": 12, "confidence": 0.9],
+            ["id": "t2", "batch_id": "b", "item_id": "i", "owner_id": "u", "title": "Dal", "page_number": NSNull(), "confidence": 1],
+        ]) }
+        let entries = try await client(transport).listImportTocEntries(batchId: "b", itemId: "i")
+        #expect(entries.map(\.title) == ["Naan", "Dal"])
+        #expect(entries[0].pageNumber == 12)
+        #expect(entries[1].pageNumber == nil)
+        #expect(entries[0].tocEntry == TocEntry(id: "t1", title: "Naan", pageNumber: 12))
+        let req = try #require(await transport.requests.first)
+        #expect(req.method == "GET")
+        #expect(req.url.path == "/rest/v1/import_toc_entries")
+        let q = Dictionary(uniqueKeysWithValues: (URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(q["batch_id"] == "eq.b")
+        #expect(q["item_id"] == "eq.i")
+        #expect(q["order"] == "page_number.asc.nullslast,title.asc,id.asc")
+    }
+
+    @Test("Auto-filed note for a NOTES item decodes from collection_notes by import_item_id")
+    func importNote() async throws {
+        let transport = ImportTransport { _ in ok([[
+            "id": "n1", "collection_id": NSNull(), "owner_id": "u", "import_item_id": "i",
+            "title": "Foreword", "body": "Cook with joy.", "source_image_text": NSNull(),
+            "page_numbers": [3, 4], "sort_order": 2,
+        ]]) }
+        let note = try #require(try await client(transport).fetchImportNote(itemId: "i"))
+        #expect(note.id == "n1")
+        #expect(note.collectionId == nil)
+        #expect(note.importItemId == "i")
+        #expect(note.title == "Foreword")
+        #expect(note.pageNumbers == [3, 4])
+        #expect(note.sortOrder == 2)
+        let req = try #require(await transport.requests.first)
+        #expect(req.url.path == "/rest/v1/collection_notes")
+        #expect(req.url.query?.contains("import_item_id=eq.i") == true)
+
+        let empty = ImportTransport { _ in ok([]) }
+        #expect(try await client(empty).fetchImportNote(itemId: "i") == nil)
+    }
+
+    @Test("Rename, mark reviewed, and undo-restore PATCH the expected rows")
+    func batchManagementPatches() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        let sb = client(transport)
+        try await sb.renameImportBatch(batchId: "b", name: "  Jerusalem  ")
+        try await sb.markImportItemReviewed(itemId: "i", assignedCollectionId: "col")
+        try await sb.restoreImportItemAfterUndo(
+            itemId: "i2", drafts: [ImportRecipeDraft(draft: ParsedRecipeDraft(title: "Soup"))], createdRecipeIds: ["r0"]
+        )
+        let reqs = await transport.requests
+        #expect(reqs.map(\.method) == ["PATCH", "PATCH", "PATCH"])
+        #expect(reqs[0].url.path == "/rest/v1/import_batches")
+        #expect(reqs[0].url.query?.contains("id=eq.b") == true)
+        #expect(body(reqs[0]) as? [String: String] == ["name": "Jerusalem"])
+        #expect(reqs[1].url.path == "/rest/v1/import_items")
+        #expect(body(reqs[1]) as? [String: String] == ["status": "REVIEWED", "assigned_collection_id": "col"])
+        let restore = try #require(body(reqs[2]) as? [String: Any])
+        #expect(restore["status"] as? String == "OCR_DONE")
+        #expect(restore["created_recipe_ids"] as? [String] == ["r0"])
+        #expect(((restore["parsed_drafts_json"] as? [[String: Any]])?.first?["title"]) as? String == "Soup")
+        let filter = URLComponents(url: reqs[2].url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(filter.contains(URLQueryItem(name: "status", value: "in.(REVIEWED,OCR_DONE)")))
+    }
+
+    @Test("Clearing batch storage calls clear_my_import_storage then removes the returned paths only")
+    func clearStorage() async throws {
+        let paths = (0..<501).map { "u/b/pages/\($0).jpg" }
+        let transport = ImportTransport { req in
+            switch (req.method, req.url.path) {
+            case ("POST", "/rest/v1/rpc/clear_my_import_storage"): return ok(paths)
+            default: return ok([])
+            }
+        }
+        let removed = try await client(transport).clearImportStorage(.batch("b"))
+        #expect(removed == 501)
+        let reqs = await transport.requests
+        #expect(body(reqs[0]) as? [String: String] == ["p_scope": "batch", "p_id": "b"])
+        let removals = reqs.filter { $0.method == "DELETE" && $0.url.path == "/storage/v1/object/imports" }
+        #expect(removals.count == 2)
+        #expect((body(removals[0]) as? [String: [String]])?["prefixes"]?.count == 500)
+        #expect((body(removals[1]) as? [String: [String]])?["prefixes"] == ["u/b/pages/500.jpg"])
+        #expect(!reqs.contains { $0.url.path.contains("import_batches") })
+
+        let none = ImportTransport { _ in ok([]) }
+        #expect(try await client(none).clearImportStorage(.all) == 0)
+        let allReq = try #require(await none.requests.first)
+        #expect(body(allReq) as? [String: String] == ["p_scope": "all"])
+    }
+
+    @Test("Batch filter chips and auto-accept bar match the web rules")
+    func filtersAndAutoAccept() {
+        func ing(_ n: String) -> Ingredient { Ingredient.vague(name: n) }
+        let clean = ParsedRecipeDraft(
+            title: "Soup", ingredients: [ing("a"), ing("b"), ing("c")],
+            instructions: [Instruction(stepNumber: 1, text: "Stir.")]
+        )
+        var partial = clean
+        partial.complete = false
+        var leftover = clean
+        leftover.leftover = ["??"]
+        var thin = clean
+        thin.ingredients = [ing("a")]
+        #expect(ImportAutoAccept.isDraftAutoAcceptable(clean))
+        #expect(!ImportAutoAccept.isDraftAutoAcceptable(partial))
+        #expect(!ImportAutoAccept.isDraftAutoAcceptable(leftover))
+        #expect(!ImportAutoAccept.isDraftAutoAcceptable(thin))
+
+        let ready = ImportItem(id: "r", batchId: "b", status: .ocrDone, parsedDrafts: [clean, thin, clean])
+        #expect(ImportAutoAccept.draftIndices(ready, batchTargetCollectionId: "col") == [0, 2])
+        #expect(ImportAutoAccept.draftIndices(ready, batchTargetCollectionId: nil) == [])
+        let toc = ImportItem(id: "t", batchId: "b", kind: "TOC", status: .ocrDone, parsedDrafts: [clean])
+        #expect(ImportAutoAccept.draftIndices(toc, batchTargetCollectionId: "col") == [])
+
+        let notes = ImportItem(id: "n", batchId: "b", kind: "NOTES", status: .ocrDone)
+        let refused = ImportItem(id: "x", batchId: "b", status: .needsFallback)
+        let failed = ImportItem(id: "f", batchId: "b", status: .ocrFailed, lastError: "boom")
+        let grouping = ImportItem(id: "g", batchId: "b", status: .awaitingGrouping)
+        let claimed = ImportItem(id: "c", batchId: "b", status: .claimed)
+        let done = ImportItem(id: "d", batchId: "b", status: .reviewed)
+        let discarded = ImportItem(id: "z", batchId: "b", storagePath: "p/z", status: .discarded)
+        let all = [ready, toc, notes, refused, failed, grouping, claimed, done, discarded]
+        func ids(_ f: ImportBatchFilter) -> [String] { all.filter { f.matches($0) }.map(\.id) }
+        #expect(ids(.ready) == ["r", "t"])
+        #expect(ids(.notes) == ["n"])
+        #expect(ids(.toc) == ["t"])
+        #expect(ids(.refused) == ["x"])
+        #expect(ids(.failed) == ["f"])
+        #expect(ids(.grouping) == ["g"])
+        #expect(ids(.processing) == ["c"])
+        #expect(ids(.done) == ["d"])
+        #expect(!ids(.all).contains("z"))
+        #expect(ImportBatchFilter.isMergeAbsorbed(discarded, absorbedPaths: ["p/z"]))
+        #expect(!ImportBatchFilter.isMergeAbsorbed(done, absorbedPaths: [""]))
+    }
 }
 
 private final class IdCounter: @unchecked Sendable {

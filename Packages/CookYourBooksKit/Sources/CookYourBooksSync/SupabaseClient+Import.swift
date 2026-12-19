@@ -1784,3 +1784,240 @@ extension SupabaseClient {
         }
     }
 }
+
+// MARK: - ToC entries, notes, batch management
+
+/// `import_toc_entries` row (`supabase/migrations/20260522000000_imports.sql`):
+/// one extracted Table-of-Contents line, written by the worker.
+public struct ImportTocEntry: Sendable, Codable, Hashable, Identifiable {
+    public let id: String
+    public let batchId: String
+    public let itemId: String
+    public let ownerId: String
+    public let title: String
+    public let pageNumber: Int?
+    public let confidence: Double
+
+    public init(id: String, batchId: String, itemId: String, ownerId: String = "", title: String, pageNumber: Int? = nil, confidence: Double = 0) {
+        self.id = id
+        self.batchId = batchId
+        self.itemId = itemId
+        self.ownerId = ownerId
+        self.title = title
+        self.pageNumber = pageNumber
+        self.confidence = confidence
+    }
+
+    /// The pure-domain projection `TocMatcher` works on.
+    public var tocEntry: TocEntry { TocEntry(id: id, title: title, pageNumber: pageNumber) }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, confidence
+        case batchId = "batch_id"
+        case itemId = "item_id"
+        case ownerId = "owner_id"
+        case pageNumber = "page_number"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        batchId = (try? c.decode(String.self, forKey: .batchId)) ?? ""
+        itemId = (try? c.decode(String.self, forKey: .itemId)) ?? ""
+        ownerId = (try? c.decode(String.self, forKey: .ownerId)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        pageNumber = (try? c.decodeIfPresent(Int.self, forKey: .pageNumber)) ?? nil
+        confidence = (try? c.decode(Double.self, forKey: .confidence)) ?? 0
+    }
+}
+
+/// Status filter chips on the batch board (native superset of web `Filter`:
+/// grouping / refused split out so each recovery action has its own tab).
+public enum ImportBatchFilter: String, Sendable, Hashable, CaseIterable, Identifiable {
+    case all, grouping, processing, ready, refused, failed, toc, notes, done
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .all: "All"
+        case .grouping: "Grouping"
+        case .processing: "Processing"
+        case .ready: "Ready"
+        case .refused: "Refused"
+        case .failed: "Failed"
+        case .toc: "ToC"
+        case .notes: "Notes"
+        case .done: "Done"
+        }
+    }
+
+    /// `refused` decides recitation refusals (it may also consult attempts).
+    public func matches(_ item: ImportItem, refused: (ImportItem) -> Bool = { $0.isRecitationRefusal }) -> Bool {
+        switch self {
+        case .all: return item.status != .discarded
+        case .grouping: return item.status == .awaitingGrouping
+        case .processing: return item.status.isInFlight
+        case .ready:
+            // Filed notes live in the Notes tab, not the review queue (web NEEDS_REVIEW).
+            return item.kind != ImportPageKind.notes.rawValue && (item.status == .ocrDone || item.status == .bakeoffReady)
+        case .refused: return refused(item)
+        case .failed: return item.status == .ocrFailed && !refused(item)
+        case .toc: return item.kind == ImportPageKind.toc.rawValue && item.status != .discarded
+        case .notes: return item.kind == ImportPageKind.notes.rawValue && item.status != .discarded
+        case .done: return item.status == .reviewed
+        }
+    }
+
+    /// Merge-absorbed pages are DISCARDED with their storage path folded into
+    /// another item's extras — hidden from the grid and counts (web `isMergeAbsorbed`).
+    public static func isMergeAbsorbed(_ item: ImportItem, absorbedPaths: Set<String>) -> Bool {
+        item.status == .discarded && absorbedPaths.contains(item.storagePath)
+    }
+}
+
+/// Port of `isDraftAutoAcceptable` / `autoAcceptableDraftIndices`
+/// (`packages/domain/src/services/draftPromotion.ts`, `promoteDraft.ts`).
+public enum ImportAutoAccept {
+    public static let minIngredients = 3
+    public static let minInstructions = 1
+
+    public static func isDraftAutoAcceptable(_ draft: ParsedRecipeDraft) -> Bool {
+        if draft.complete == false { return false }
+        guard let title = draft.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if draft.ingredients.count < minIngredients { return false }
+        if draft.instructions.count < minInstructions { return false }
+        return draft.leftover.isEmpty
+    }
+
+    /// Indices of the drafts on `item` that clear the bar; empty when the item
+    /// itself is ineligible (not OCR_DONE, a ToC/notes page, or nowhere to file).
+    public static func draftIndices(_ item: ImportItem, batchTargetCollectionId: String?) -> [Int] {
+        guard item.status == .ocrDone, item.kind == ImportPageKind.recipe.rawValue,
+              (item.assignedCollectionId ?? batchTargetCollectionId) != nil else { return [] }
+        return item.parsedDrafts.indices.filter { isDraftAutoAcceptable(item.parsedDrafts[$0]) }
+    }
+}
+
+/// Scope for `clear_my_import_storage` (web `StorageDeleteScope`).
+public enum ImportStorageScope: Sendable, Hashable {
+    case item(String)
+    case batch(String)
+    case all
+
+    var wire: (scope: String, id: String?) {
+        switch self {
+        case .item(let id): ("item", id)
+        case .batch(let id): ("batch", id)
+        case .all: ("all", nil)
+        }
+    }
+}
+
+extension SupabaseClient {
+    /// ToC lines for a batch (optionally one item), ordered like web
+    /// `listTocEntries`: page asc (missing pages last), then title.
+    public func listImportTocEntries(batchId: String, itemId: String? = nil) async throws -> [ImportTocEntry] {
+        var q = [
+            URLQueryItem(name: "select", value: "id,batch_id,item_id,owner_id,title,page_number,confidence"),
+            URLQueryItem(name: "batch_id", value: "eq.\(batchId)"),
+            URLQueryItem(name: "order", value: "page_number.asc.nullslast,title.asc,id.asc"),
+        ]
+        if let itemId { q.append(URLQueryItem(name: "item_id", value: "eq.\(itemId)")) }
+        let data = try await restSelect(table: "import_toc_entries", queryItems: q)
+        return try JSONDecoder().decode([ImportTocEntry].self, from: data)
+    }
+
+    /// The note the worker auto-filed for a NOTES page (`import_complete_notes`
+    /// upserts one `collection_notes` row per `import_item_id`). Nil until OCR
+    /// finishes.
+    public func fetchImportNote(itemId: String) async throws -> CollectionNote? {
+        struct Row: Decodable {
+            let id: String
+            let collection_id: String?
+            let owner_id: String?
+            let import_item_id: String?
+            let title: String?
+            let body: String?
+            let source_image_text: String?
+            let page_numbers: [Int]?
+            let sort_order: Int?
+        }
+        let data = try await restSelect(table: "collection_notes", queryItems: [
+            URLQueryItem(name: "select", value: "id,collection_id,owner_id,import_item_id,title,body,source_image_text,page_numbers,sort_order"),
+            URLQueryItem(name: "import_item_id", value: "eq.\(itemId)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        guard let row = try JSONDecoder().decode([Row].self, from: data).first else { return nil }
+        return CollectionNote(
+            id: row.id, collectionId: row.collection_id, ownerId: row.owner_id ?? "",
+            importItemId: row.import_item_id ?? itemId, title: row.title, body: row.body ?? "",
+            pageNumbers: (row.page_numbers ?? []).isEmpty ? nil : row.page_numbers,
+            sourceImageText: row.source_image_text, sortOrder: row.sort_order ?? 0
+        )
+    }
+
+    /// Close out a ToC / notes page: REVIEWED, remembering the chosen cookbook.
+    public func markImportItemReviewed(itemId: String, assignedCollectionId: String?) async throws {
+        try await updateImportItemReview(itemId: itemId, status: .reviewed, assignedCollectionId: assignedCollectionId)
+    }
+
+    /// Inline batch rename (web `updateBatch({ name })`).
+    public func renameImportBatch(batchId: String, name: String) async throws {
+        try await restUpdate(
+            table: "import_batches",
+            filterQuery: [URLQueryItem(name: "id", value: "eq.\(batchId)")],
+            jsonBody: JSONSerialization.data(withJSONObject: ["name": name.trimmingCharacters(in: .whitespacesAndNewlines)])
+        )
+    }
+
+    /// Port of `deleteOcrStorage`: `clear_my_import_storage` nulls the path
+    /// references server-side and returns them; then remove the bucket objects
+    /// in chunks of 500. Batch metadata and accepted recipes are kept.
+    /// Returns the number of objects removed.
+    @discardableResult
+    public func clearImportStorage(_ scope: ImportStorageScope) async throws -> Int {
+        let wire = scope.wire
+        var body: [String: Any] = ["p_scope": wire.scope]
+        if let id = wire.id { body["p_id"] = id }
+        let data = try await importRPCData("clear_my_import_storage", body)
+        let paths = ((try? JSONSerialization.jsonObject(with: data)) as? [String]) ?? []
+        var removed = 0
+        for start in stride(from: 0, to: paths.count, by: 500) {
+            let slice = Array(paths[start..<min(start + 500, paths.count)])
+            do {
+                try await storageRemove(bucket: Self.importsBucket, paths: slice)
+            } catch {
+                throw ImportFunctionError(
+                    code: "STORAGE_PARTIAL",
+                    message: "Cleared \(start) of \(paths.count) bucket objects, then storage delete failed: \(importErrorText(error))"
+                )
+            }
+            removed += slice.count
+        }
+        return removed
+    }
+
+    /// Undo an auto-accept: put the drafts and created ids back and re-open the
+    /// item for review. Only moves REVIEWED/OCR_DONE rows back to OCR_DONE, so a
+    /// page the worker has since re-claimed is never clobbered.
+    public func restoreImportItemAfterUndo(itemId: String, drafts: [ImportRecipeDraft], createdRecipeIds: [String]) async throws {
+        let payload: [String: Any] = [
+            "parsed_drafts_json": try JSONSerialization.jsonObject(with: JSONEncoder().encode(drafts)),
+            "created_recipe_ids": createdRecipeIds,
+            "status": ImportItemStatus.ocrDone.rawValue,
+        ]
+        try await restUpdate(
+            table: "import_items",
+            filterQuery: [
+                URLQueryItem(name: "id", value: "eq.\(itemId)"),
+                URLQueryItem(name: "status", value: "in.(REVIEWED,OCR_DONE)"),
+            ],
+            jsonBody: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        )
+    }
+}
+
+private func importErrorText(_ error: Error) -> String {
+    (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+}

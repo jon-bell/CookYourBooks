@@ -10,8 +10,17 @@ struct ImportHubView: View {
     @State private var route: ImportRoute?
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var ocrConfigured: Bool?
+
     var body: some View {
         List {
+            if ocrConfigured == false {
+                Section {
+                    OcrSetupGuideRows {
+                        ocrConfigured = true
+                    }
+                }
+            }
             Section {
                 ImportActionLink(
                     title: "Scan Cookbook Pages",
@@ -65,14 +74,29 @@ struct ImportHubView: View {
             case .text(let text): PlainTextImportView(initialText: text)
             }
         }
-        .onAppear(perform: consumeShare)
+        .onAppear {
+            consumeShare()
+            // Popping back from Advanced setup may have added a key.
+            if ocrConfigured == false {
+                Task { ocrConfigured = await OcrSetupState.isConfigured(model: model) ?? ocrConfigured }
+            }
+        }
+        .task(id: model.currentOwnerId) {
+            ocrConfigured = await OcrSetupState.isConfigured(model: model)
+        }
         .onChange(of: model.pendingSharePayload) { _, _ in consumeShare() }
         .onChange(of: model.pendingSharedURL) { _, _ in consumeShare() }
         #if os(iOS)
         .onChange(of: model.selectedIOSTab) { _, _ in consumeShare() }
         #endif
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { consumeShare() }
+            if phase == .active {
+                consumeShare()
+                // Returning from Google AI Studio / Settings may have added a key.
+                if ocrConfigured == false {
+                    Task { ocrConfigured = await OcrSetupState.isConfigured(model: model) ?? ocrConfigured }
+                }
+            }
         }
         .onChange(of: route) { old, value in
             if old != value {

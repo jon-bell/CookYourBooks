@@ -2,8 +2,11 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-/// Stages a share in the App Group. The Import tab consumes completed shares
-/// after the user opens CookYourBooks.
+/// Stages a share in the App Group (`SharedImports/<uuid>/share.json` + files),
+/// then hands off to the main app via `cookyourbooks://share?...` so it opens
+/// straight into the import flow (Capacitor Share Extension parity). The
+/// manifest stays behind as the fallback: if the app can't be opened, the
+/// Import tab consumes it the next time the user opens CookYourBooks.
 final class ShareViewController: UIViewController {
     private static let appGroup = "group.app.cookyourbooks"
     private nonisolated static let fileLimit = 64 * 1024 * 1024
@@ -63,9 +66,14 @@ final class ShareViewController: UIViewController {
             }
             do {
                 try JSONEncoder().encode(target).write(to: directory.appendingPathComponent("share.json"), options: .atomic)
-                self.showResult("Ready to import. Open CookYourBooks and tap Import.", success: true)
             } catch {
                 self.showResult("The share could not be saved.", success: false)
+                return
+            }
+            if await self.handOff(target, directory: directory), !self.finished {
+                self.finishAfterHandOff()
+            } else {
+                self.showResult("Ready to import. Open CookYourBooks and tap Import.", success: true)
             }
         }
     }
@@ -237,6 +245,106 @@ final class ShareViewController: UIViewController {
                 continuation.resume(returning: String(data: data, encoding: encoding))
             }
         }
+    }
+
+    // MARK: Auto-handoff
+
+    /// Longest link/text value sent inline in the deep link; longer text stays
+    /// manifest-only (the Import tab picks it up when the app is opened).
+    private static let maxInlineValue = 16 * 1024
+
+    /// Open the main app on `cookyourbooks://share?title=&type=&url=…` — the
+    /// shape `AppModel.handleDeepLink` (and the Capacitor extension) use. File
+    /// shares are hard-linked next to the manifest folder (directly under
+    /// `SharedImports/`, where the app's deep-link validator accepts them).
+    /// On success the manifest folder is removed so the share is routed once;
+    /// on failure the links are removed and the manifest remains as fallback.
+    private func handOff(_ target: ShareTarget, directory: URL) async -> Bool {
+        let root = directory.deletingLastPathComponent()
+        let fm = FileManager.default
+        var values: [String] = []
+        var linked: [URL] = []
+        let mimeType: String
+        switch target.kind {
+        case "link", "text":
+            guard let value = target.values.first, value.utf8.count <= Self.maxInlineValue else { return false }
+            mimeType = "text/plain"
+            values = [value]
+        case "pdf", "images":
+            mimeType = target.kind == "pdf" ? "application/pdf" : "image/jpeg"
+            for name in target.values {
+                let source = directory.appendingPathComponent(name)
+                var destination = root.appendingPathComponent(name)
+                if fm.fileExists(atPath: destination.path) {
+                    let ext = (name as NSString).pathExtension
+                    let stem = (name as NSString).deletingPathExtension
+                    let suffix = UUID().uuidString.prefix(8).lowercased()
+                    destination = root.appendingPathComponent("\(stem)-\(suffix)" + (ext.isEmpty ? "" : ".\(ext)"))
+                }
+                do {
+                    do { try fm.linkItem(at: source, to: destination) } catch { try fm.copyItem(at: source, to: destination) }
+                } catch {
+                    linked.forEach { try? fm.removeItem(at: $0) }
+                    return false
+                }
+                linked.append(destination)
+                values.append(destination.absoluteString)
+            }
+        default:
+            return false
+        }
+        guard let url = Self.deepLink(type: mimeType, values: values) else {
+            linked.forEach { try? fm.removeItem(at: $0) }
+            return false
+        }
+        let opened = await openHostApp(url)
+        if opened {
+            try? fm.removeItem(at: directory)
+        } else {
+            linked.forEach { try? fm.removeItem(at: $0) }
+        }
+        return opened
+    }
+
+    /// Pre-encode each value (so `&`/`=` inside a shared URL can't split the
+    /// query) and set `percentEncodedQueryItems` so nothing is double-encoded
+    /// — the fix the Capacitor extension landed for Sentry CYB-CAPACITOR-D.
+    static func deepLink(type: String, values: [String]) -> URL? {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
+        var components = URLComponents()
+        components.scheme = "cookyourbooks"
+        components.host = "share"
+        components.percentEncodedQueryItems = [
+            URLQueryItem(name: "title", value: ""),
+            URLQueryItem(name: "type", value: enc(type)),
+        ] + values.map { URLQueryItem(name: "url", value: enc($0)) }
+        return components.url
+    }
+
+    /// Walk the responder chain to the host `UIApplication` and call
+    /// `openURL:options:completionHandler:` dynamically (the static API is
+    /// marked unavailable in app extensions). Resolves `false` when no
+    /// application is reachable or the open is refused.
+    private func openHostApp(_ url: URL) async -> Bool {
+        var responder: UIResponder? = self
+        while let current = responder, !(current is UIApplication) { responder = current.next }
+        guard let application = responder as? UIApplication else { return false }
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        guard application.responds(to: selector) else { return false }
+        typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, @escaping @convention(block) (Bool) -> Void) -> Void
+        let open = unsafeBitCast(application.method(for: selector), to: OpenURL.self)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            open(application, selector, url as NSURL, NSDictionary(), { ok in continuation.resume(returning: ok) })
+        }
+    }
+
+    /// The main app is opening — dismiss the sheet without an alert.
+    private func finishAfterHandOff() {
+        guard !finished else { return }
+        finished = true
+        timeout?.cancel()
+        extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
     }
 
     private func showResult(_ message: String, success: Bool) {

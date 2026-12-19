@@ -532,35 +532,81 @@ enum ImportSaver {
 
     static func promote(
         _ item: ImportItem, index: Int, editor: ImportDraftEditorState? = nil,
-        model: AppModel, collectionId: String
+        model: AppModel, collectionId: String, excluding: Set<String> = []
     ) throws -> String {
+        try promoteDetailed(item, index: index, editor: editor, model: model, collectionId: collectionId, excluding: excluding).recipeId
+    }
+
+    /// Result of promoting one draft. `replaced` is the recipe that was
+    /// overwritten in place (a ToC placeholder or planner binding), kept so an
+    /// Undo can restore it instead of deleting it.
+    struct PromoteOutcome {
+        let recipeId: String
+        let collectionId: String
+        let replaced: Recipe?
+    }
+
+    /// Promote one OCR draft into `collectionId`. Resolution order for the
+    /// recipe id: the item's planner binding → a ≥ 0.85 fuzzy title match in
+    /// the cookbook (`TocMatcher.resolveTarget`, so a ToC placeholder fills in
+    /// instead of duplicating — web `resolveTargetRecipe`) → a stable id
+    /// derived from the draft revision. `excluding` keeps sibling drafts from
+    /// the same pass (and earlier accepts from this page) from folding together.
+    static func promoteDetailed(
+        _ item: ImportItem, index: Int, editor: ImportDraftEditorState? = nil,
+        model: AppModel, collectionId: String, excluding: Set<String> = []
+    ) throws -> PromoteOutcome {
+        guard let repo = model.repository else { throw ImportSaveError.noLibrary }
         let entry = item.recipeDrafts[index]
         var draft = entry
         if let editor { draft.draft = editor.editedDraft(entry.draft) }
         let target = model.collectionSummaries.first { $0.id == collectionId }
         let usesAssignment = item.assignedCollectionId == nil || item.assignedCollectionId == collectionId
         let assignedPage = usesAssignment ? item.assignedPageNumber.map { [$0] } : nil
-        var assignedId: String?
+        var targetId: String?
         if usesAssignment, index == 0, item.createdRecipeIds.isEmpty, let id = item.assignedRecipeId,
-           let existing = try model.repository?.fetchRecipeRecord(id: id),
+           let existing = try repo.fetchRecipeRecord(id: id),
            !existing.deleted, existing.collectionId == collectionId {
-            assignedId = id
+            targetId = id
+        }
+        var placeholderPages: [Int]?
+        if targetId == nil {
+            let cards = try repo.listRecipeCards(collectionId: collectionId)
+            let candidates = cards.map { TocMatchCandidate(id: $0.id, title: $0.title, hasContent: $0.hasContent) }
+            let skip = excluding.union(item.createdRecipeIds)
+            if let match = TocMatcher.resolveTarget(draftTitle: draft.draft.title, candidates: candidates, excluding: skip) {
+                targetId = match.id
+                placeholderPages = cards.first { $0.id == match.id }.flatMap { RecipeRecord.decodeIntArray($0.pageNumbers) }
+            }
         }
         // A failed or ambiguous acknowledgement can be retried against the
         // same draft revision without creating a second local recipe.
-        let fingerprint = "\(item.id)|\(item.updatedAt ?? "")|\(index)"
+        let stableId = stableUUID("\(item.id)|\(item.updatedAt ?? "")|\(index)")
+        let recipeId = targetId ?? stableId
+        let replaced = targetId.flatMap { try? repo.fetchRecipe(id: $0) }.flatMap { $0.collectionId == collectionId ? $0.recipe : nil }
+        // Keep the placeholder's page when neither the planner nor the OCR
+        // read one, and its title when the draft has none (web `overwriteTitle`).
+        let pages = assignedPage ?? (draft.draft.pageNumbers?.isEmpty == false ? nil : placeholderPages)
+        if draft.draft.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true, let replaced {
+            draft.draft.title = replaced.title
+        }
+        let recipe = draft.recipe(
+            id: recipeId,
+            bookTitle: target?.sourceType == SourceType.publishedBook.rawValue ? target?.title : nil,
+            pageNumbers: pages
+        )
+        try save(recipe, model: model, collectionId: collectionId)
+        return PromoteOutcome(recipeId: recipe.id, collectionId: collectionId, replaced: replaced)
+    }
+
+    /// Deterministic RFC-4122-shaped UUID from a fingerprint (SHA-256 prefix),
+    /// so a retried write lands on the same row instead of minting a twin.
+    nonisolated static func stableUUID(_ fingerprint: String) -> String {
         let digest = Array(SHA256.hash(data: Data(fingerprint.utf8)).prefix(16))
-        let stableId = UUID(uuid: (
+        return UUID(uuid: (
             digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], (digest[6] & 0x0f) | 0x80, digest[7],
             (digest[8] & 0x3f) | 0x80, digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
         )).uuidString.lowercased()
-        let recipe = draft.recipe(
-            id: assignedId ?? stableId,
-            bookTitle: target?.sourceType == SourceType.publishedBook.rawValue ? target?.title : nil,
-            pageNumbers: assignedPage
-        )
-        try save(recipe, model: model, collectionId: collectionId)
-        return recipe.id
     }
 
     /// Keep the OCR drafts available until the saved recipes have synced.

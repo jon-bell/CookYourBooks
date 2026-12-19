@@ -88,12 +88,18 @@ struct ImportItemReviewView: View {
                 }
             }
 
-            if item.kind != ImportPageKind.recipe.rawValue && item.status == .ocrDone {
-                Section {
-                    Text(item.kind == ImportPageKind.toc.rawValue
-                         ? "Review table-of-contents entries and match them to recipes on the web batch board."
-                         : "Review the extracted text on the web batch board.")
-                        .font(.footnote)
+            if item.kind == ImportPageKind.toc.rawValue, item.status != .discarded {
+                TocReviewSections(item: item, batch: batch) { created in
+                    infoMessage = created > 0
+                        ? "Created \(created) placeholder\(created == 1 ? "" : "s") and marked the page reviewed."
+                        : "Marked the page reviewed."
+                    onChange()
+                    Task { try? await refresh() }
+                }
+            } else if item.kind == ImportPageKind.notes.rawValue, item.status != .discarded {
+                NotesReviewSections(item: item, batch: batch) {
+                    onChange()
+                    Task { try? await refresh() }
                 }
             }
 
@@ -240,9 +246,12 @@ struct ImportItemReviewView: View {
         let editedIndex = draftIndex
         let currentEditor = editor
         run {
-            let ids = try indices.map {
-                try ImportSaver.promote(current, index: $0, editor: $0 == editedIndex ? currentEditor : nil,
-                                        model: model, collectionId: collectionId)
+            var ids: [String] = []
+            for index in indices {
+                ids.append(try ImportSaver.promote(
+                    current, index: index, editor: index == editedIndex ? currentEditor : nil,
+                    model: model, collectionId: collectionId, excluding: Set(ids)
+                ))
             }
             try await ImportSaver.syncBeforeReview(model: model)
             do {

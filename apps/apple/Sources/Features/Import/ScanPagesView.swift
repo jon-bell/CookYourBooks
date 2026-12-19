@@ -259,14 +259,12 @@ struct ScanPagesView: View {
                         ForEach(savedModels) { m in Text(m.displayName).tag(m.id) }
                     }
                 }
-            } else {
-                NavigationLink {
-                    LlmSettingsView()
-                } label: {
-                    Label("OCR isn't set up yet. Tap here to add a Gemini or OpenAI-compatible key.", systemImage: "key")
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+            } else if model.canUseCloudImport {
+                OcrSetupGuideRows {
+                    Task { await loadConfig() }
                 }
+            } else {
+                Text(ImportSaveError.notSignedIn.localizedDescription).font(.footnote).foregroundStyle(.secondary)
             }
         } header: {
             Text("OCR")
