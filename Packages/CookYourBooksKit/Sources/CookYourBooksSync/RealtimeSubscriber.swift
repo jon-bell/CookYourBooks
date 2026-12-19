@@ -60,6 +60,10 @@ public struct RealtimeBinding: Sendable, Hashable {
             out += [
                 RealtimeBinding(table: "recipe_collections", filter: others),
                 RealtimeBinding(table: "recipes", filter: "household_id=eq.\(householdId)"),
+                // Co-members' vectors pull into the local mirror (`SyncEngine`'s household
+                // embeddings topic); the column + claim read policy come from
+                // `20260624000000_recipe_embeddings_household.sql`.
+                RealtimeBinding(table: "recipe_embeddings", filter: "household_id=eq.\(householdId)"),
                 RealtimeBinding(table: "household_members", filter: "household_id=eq.\(householdId)"),
                 RealtimeBinding(table: "cooking_events", filter: others),
                 RealtimeBinding(table: "recipe_tags", filter: others),
@@ -94,16 +98,31 @@ public struct RealtimeChangeBatch: Sendable, Hashable {
     /// True when the channel re-subscribed after a drop: events may have been missed,
     /// so the host should run a sync even though `changes` may be empty.
     public let resubscribed: Bool
+    /// True when individual events were dropped (the bounded buffer overflowed), so
+    /// `deletedRecipeIds` may be incomplete: the host must run a full delete
+    /// reconciliation instead of trusting the id list.
+    public let forceReconcile: Bool
+    /// Tracked independently of `changes` so a membership signal survives overflow.
+    private let membershipSignal: Bool
 
-    public init(changes: [RealtimeChange], resubscribed: Bool = false) {
+    public init(
+        changes: [RealtimeChange],
+        resubscribed: Bool = false,
+        forceReconcile: Bool = false,
+        householdMembershipChanged: Bool = false
+    ) {
         self.changes = changes
         self.resubscribed = resubscribed
+        self.forceReconcile = forceReconcile
+        self.membershipSignal = householdMembershipChanged
     }
 
     public var tables: Set<String> { Set(changes.map(\.table)) }
 
     /// Household membership / sharing changed: reset household watermarks for a full re-pull.
-    public var householdMembershipChanged: Bool { changes.contains { $0.table == "household_members" } }
+    public var householdMembershipChanged: Bool {
+        membershipSignal || changes.contains { $0.table == "household_members" }
+    }
 
     /// Recipe ids deleted server-side (keyset pulls never observe deletes).
     public var deletedRecipeIds: [String] {
@@ -328,6 +347,10 @@ public actor RealtimeSubscriber {
     private var hasSubscribedBefore = false
     private var pending: [RealtimeChange] = []
     private var pendingResync = false
+    /// Sticky signals kept outside the bounded `pending` buffer so overflow can never
+    /// drop a membership change or a recipe DELETE's need for reconciliation.
+    private var pendingHouseholdMembershipChanged = false
+    private var pendingForceReconcile = false
     private var lastError: String?
 
     public init(
@@ -364,7 +387,17 @@ public actor RealtimeSubscriber {
             return
         }
         running = true
-        connectionTask = Task { await self.runLoop() }
+        // Weakly held between socket lifetimes (and across the backoff sleep), so the
+        // long-lived loop never pins the subscriber; `stop()` closes the socket, which
+        // unblocks the one await (`receive()`) that does hold it.
+        connectionTask = Task { [weak self] in
+            var attempt = 0
+            while !Task.isCancelled {
+                guard let next = await self?.connectCycle(previousAttempt: attempt) else { return }
+                attempt = next.attempt
+                do { try await Task.sleep(for: next.delay) } catch { return }
+            }
+        }
     }
 
     public func stop() {
@@ -378,11 +411,15 @@ public actor RealtimeSubscriber {
         flushTask = nil
         pending = []
         pendingResync = false
-        if let socket {
-            let leave = RealtimeProtocol.leaveMessage(topic: topic, ref: nextRef(), joinRef: joinRef)
-            Task { try? await socket.send(leave); socket.close() }
-        }
+        pendingHouseholdMembershipChanged = false
+        pendingForceReconcile = false
+        // Close synchronously: this unblocks a pending `receive()`/`send()` right away
+        // (an awaited graceful `phx_leave` could stall indefinitely on a dead socket).
+        // Phoenix tears down every channel on the socket when it closes, so no leave
+        // frame is needed.
+        let s = socket
         socket = nil
+        s?.close()
         setState(.stopped)
     }
 
@@ -396,17 +433,22 @@ public actor RealtimeSubscriber {
 
     // MARK: Connection loop
 
-    private func runLoop() async {
-        var attempt = 0
-        while running, !Task.isCancelled {
-            setState(.connecting)
-            let subscribed = await connectOnce()
-            guard running, !Task.isCancelled else { break }
-            attempt = subscribed ? 1 : attempt + 1
-            let delay = backoff(attempt)
-            setState(.reconnecting(attempt: attempt, delaySeconds: Self.seconds(delay)))
-            do { try await Task.sleep(for: delay) } catch { break }
-        }
+    /// One connect attempt; returns the next backoff, or nil when the loop should end.
+    private func connectCycle(previousAttempt: Int) async -> (attempt: Int, delay: Duration)? {
+        guard running, !Task.isCancelled else { return nil }
+        setState(.connecting)
+        let subscribed = await connectOnce()
+        guard running, !Task.isCancelled else { return nil }
+        let attempt = subscribed ? 1 : previousAttempt + 1
+        let delay = backoff(attempt)
+        setState(.reconnecting(attempt: attempt, delaySeconds: Self.seconds(delay)))
+        return (attempt, delay)
+    }
+
+    /// After any suspension on `s`, a `stop()`/`start()` may have retired it: only the
+    /// live socket of a running, uncancelled loop may touch shared state.
+    private func isCurrent(_ s: any RealtimeSocket) -> Bool {
+        running && !Task.isCancelled && socket === s
     }
 
     /// One socket lifetime. Returns whether the channel ever subscribed (resets backoff).
@@ -416,7 +458,7 @@ public actor RealtimeSubscriber {
         do {
             token = try await tokenProvider()
         } catch {
-            lastError = "token: \(error.localizedDescription)"
+            if running, !Task.isCancelled { lastError = "token: \(error.localizedDescription)" }
             return false
         }
         guard running, !Task.isCancelled else { return false }
@@ -437,9 +479,11 @@ public actor RealtimeSubscriber {
             let ref = nextRef()
             joinRef = ref
             try await s.send(RealtimeProtocol.joinMessage(topic: topic, bindings: bindings, accessToken: token, ref: ref))
+            guard isCurrent(s) else { return subscribed }
             startHeartbeat(s)
-            while running, !Task.isCancelled {
+            while isCurrent(s) {
                 let text = try await s.receive()
+                guard isCurrent(s) else { return subscribed }
                 guard let message = RealtimeProtocol.parse(text) else { continue }
                 switch message {
                 case .reply(let r, let ok, let reason):
@@ -468,7 +512,7 @@ public actor RealtimeSubscriber {
                 }
             }
         } catch {
-            if !(error is CancellationError) { lastError = error.localizedDescription }
+            if !(error is CancellationError), isCurrent(s) { lastError = error.localizedDescription }
         }
         return subscribed
     }
@@ -498,7 +542,7 @@ public actor RealtimeSubscriber {
         pendingHeartbeatRef = ref
         do {
             try await s.send(RealtimeProtocol.heartbeatMessage(ref: ref))
-            return true
+            return socket === s
         } catch {
             s.close()
             return false
@@ -508,9 +552,12 @@ public actor RealtimeSubscriber {
     // MARK: Debounce
 
     private func enqueue(_ change: RealtimeChange) {
+        if change.table == "household_members" { pendingHouseholdMembershipChanged = true }
         pending.append(change)
         if pending.count > Self.maxPendingChanges {
+            // Dropped events may include recipe DELETEs: demand a full reconciliation.
             pending.removeFirst(pending.count - Self.maxPendingChanges)
+            pendingForceReconcile = true
         }
         scheduleFlush()
     }
@@ -531,10 +578,18 @@ public actor RealtimeSubscriber {
 
     private func flush() async {
         flushTask = nil
-        guard running, !pending.isEmpty || pendingResync else { return }
-        let batch = RealtimeChangeBatch(changes: pending, resubscribed: pendingResync)
+        guard running, !pending.isEmpty || pendingResync || pendingForceReconcile || pendingHouseholdMembershipChanged
+        else { return }
+        let batch = RealtimeChangeBatch(
+            changes: pending,
+            resubscribed: pendingResync,
+            forceReconcile: pendingForceReconcile,
+            householdMembershipChanged: pendingHouseholdMembershipChanged
+        )
         pending = []
         pendingResync = false
+        pendingForceReconcile = false
+        pendingHouseholdMembershipChanged = false
         await onChanges(batch)
     }
 

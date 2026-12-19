@@ -308,7 +308,7 @@ struct SyncDebugView: View {
             "pendingWrites": .number(Double(outboxTotal)),
             "localVectors": .number(Double(vectorCount)),
             "hasHouseholdClaim": .bool(model.session?.householdId != nil),
-            "lastError": model.lastSyncError.map(JSONValue.string) ?? .null,
+            "lastError": model.lastSyncError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
             "lastSyncedAt": model.lastSyncFinishedAt.map { JSONValue.string(supabaseTimestampString($0)) } ?? .null,
         ]
         if let r = model.lastSyncReport {
@@ -321,8 +321,8 @@ struct SyncDebugView: View {
                 "rowsRemoved": .number(Double(r.rowsRemoved)),
                 "outboxPushed": .number(Double(r.outboxPushed)),
                 "durationMs": .number(r.durationMs.rounded()),
-                "pushError": r.pushError.map(JSONValue.string) ?? .null,
-                "warnings": .array(r.warnings.map(JSONValue.string)),
+                "pushError": r.pushError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
+                "warnings": .array(r.warnings.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) }),
                 "cycleId": r.cycleId.map(JSONValue.string) ?? .null,
             ]
             if let t = r.transfer {
@@ -345,7 +345,7 @@ struct SyncDebugView: View {
                 "entityId": .string(e.entityId),
                 "attempts": .number(Double(e.attempts)),
                 "enqueuedAt": .number(Double(e.enqueuedAt)),
-                "lastError": e.lastError.map(JSONValue.string) ?? .null,
+                "lastError": e.lastError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
             ])
         }
         let watermarksJSON: [JSONValue] = watermarks.map { w -> JSONValue in
@@ -354,7 +354,7 @@ struct SyncDebugView: View {
                 "highWaterMark": .number(Double(w.highWaterMark)),
                 "highWaterTs": .string(w.highWaterTs),
                 "highWaterId": .string(w.highWaterId),
-                "lastError": w.lastError.map(JSONValue.string) ?? .null,
+                "lastError": w.lastError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
             ])
         }
         let sentryJSON: JSONValue = .object([
@@ -422,7 +422,7 @@ struct SyncDebugView: View {
                 "online": String(model.isOnline),
                 "realtime": realtimeLabel,
                 "pendingWrites": String(outboxTotal),
-                "lastError": model.lastSyncError ?? "",
+                "lastError": model.lastSyncError.map(AppDiagnostics.sanitizeErrorMessage) ?? "",
             ]
         )
         if let eventId {

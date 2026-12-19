@@ -322,6 +322,9 @@ struct AuthView: View {
         focus = nil
         let request = model.supabaseClient.makeOAuthRequest(provider: .google)
         let session = webAuthenticationSession
+        // Claimed before the browser opens: any sign-in / sign-out / offline switch that
+        // finishes meanwhile (e.g. from another macOS window) supersedes this callback.
+        let attempt = model.beginExternalAuthAttempt()
         Task {
             defer { authorizingGoogle = false }
             do {
@@ -341,7 +344,7 @@ struct AuthView: View {
                     )
                 }
                 let code = try SupabaseClient.oauthAuthCode(fromCallback: callback, expectedRedirect: request.redirectURL)
-                try await model.signInWithGoogle(authCode: code, codeVerifier: request.codeVerifier)
+                try await model.signInWithGoogle(authCode: code, codeVerifier: request.codeVerifier, attempt: attempt)
             } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
                 return
             } catch is CancellationError {

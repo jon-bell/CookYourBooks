@@ -60,12 +60,18 @@ final class AppDiagnostics: @unchecked Sendable {
     private var consoleBuffer: [ConsoleEntry] = []
     private var lastSearchRecord: SearchRecord?
     private var revisionCounter = 0
+    private var generationCounter = 0
     private let logger = Logger(subsystem: "app.cookyourbooks", category: "Diagnostics")
 
     init() {}
 
     /// Bumped on every write — cheap change detection for polling UIs.
     var revision: Int { lock.withLock { revisionCounter } }
+
+    /// Bumped by `clear()` (an account/workspace teardown). Callbacks that outlive their
+    /// session capture it up front and pass it back as `generation:`, so a late write
+    /// from a retired session is dropped instead of leaking into the next account's logs.
+    var sessionGeneration: Int { lock.withLock { generationCounter } }
 
     // MARK: - Breadcrumbs
 
@@ -94,12 +100,18 @@ final class AppDiagnostics: @unchecked Sendable {
 
     // MARK: - Sync log
 
-    func logSync(_ level: SyncLogLevel, _ message: String, data: [String: String] = [:]) {
-        lock.withLock {
+    func logSync(_ level: SyncLogLevel, _ message: String, data: [String: String] = [:], generation: Int? = nil) {
+        // Warnings/errors carry server error text: strip response bodies before storing.
+        let message = level == .info ? message : Self.sanitizeErrorMessage(message)
+        let data = level == .info ? data : data.mapValues(Self.sanitizeErrorMessage)
+        let accepted: Bool = lock.withLock {
+            if let generation, generation != generationCounter { return false }
             syncLogBuffer.append(SyncLogEntry(id: takeId(), at: Date(), level: level, message: message, data: data))
             Self.trim(&syncLogBuffer, to: Self.syncLogLimit)
             revisionCounter += 1
+            return true
         }
+        guard accepted else { return }
         let detail = data.isEmpty ? "" : " " + data.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
         switch level {
         case .info: logger.info("sync: \(message, privacy: .public)\(detail, privacy: .public)")
@@ -107,12 +119,12 @@ final class AppDiagnostics: @unchecked Sendable {
         case .error: logger.error("sync: \(message, privacy: .public)\(detail, privacy: .public)")
         }
         if level != .info {
-            recordConsole(level == .error ? .error : .warn, "[sync] \(message)\(detail)")
+            recordConsole(level == .error ? .error : .warn, "[sync] \(message)\(detail)", generation: generation)
         }
     }
 
     /// Log one completed sync cycle (the native `sync.cycle` span attributes).
-    func logSyncCycle(_ report: SyncCycleReport) {
+    func logSyncCycle(_ report: SyncCycleReport, generation: Int? = nil) {
         var data: [String: String] = [
             "durationMs": String(Int(report.durationMs.rounded())),
             "collections": String(report.collectionsPulled),
@@ -129,40 +141,126 @@ final class AppDiagnostics: @unchecked Sendable {
             data["requests"] = String(t.totalRequests)
         }
         if let cycleId = report.cycleId { data["cycleId"] = cycleId }
-        logSync(.info, "cycle complete", data: data)
+        logSync(.info, "cycle complete", data: data, generation: generation)
         if let pushError = report.pushError {
-            logSync(.warn, "push failed", data: ["error": Self.truncate(pushError, Self.maxText)])
+            logSync(.warn, "push failed", data: ["error": pushError], generation: generation)
         }
         for warning in report.warnings {
-            logSync(.warn, Self.truncate(warning, Self.maxText))
+            logSync(.warn, warning, generation: generation)
         }
     }
 
     // MARK: - Console / errors
 
-    func recordConsole(_ level: ConsoleLevel, _ text: String) {
-        let text = Self.truncate(text, Self.maxText)
+    func recordConsole(_ level: ConsoleLevel, _ text: String, generation: Int? = nil) {
+        let text = Self.sanitizeErrorMessage(text)
         lock.withLock {
+            if let generation, generation != generationCounter { return }
             consoleBuffer.append(ConsoleEntry(id: takeId(), at: Date(), level: level, text: text))
             Self.trim(&consoleBuffer, to: Self.consoleLimit)
             revisionCounter += 1
         }
     }
 
-    func recordError(_ error: any Error, context: String) {
+    func recordError(_ error: any Error, context: String, generation: Int? = nil) {
         if error is CancellationError { return }
+        recordConsole(.error, "\(context): \(Self.sanitizeError(error))", generation: generation)
+    }
+
+    // MARK: - Error sanitizing
+
+    /// A diagnostics-safe description of `error`: for Supabase HTTP failures only the
+    /// status, a coarse category and a recognized error code survive — never the raw
+    /// PostgREST/GoTrue response body, which can echo rejected row values.
+    static func sanitizeError(_ error: any Error) -> String {
+        if error is CancellationError { return "cancelled" }
+        if let e = error as? SupabaseError {
+            switch e {
+            case .httpError(let code, let body): return httpSummary(status: code, body: body)
+            case .unauthenticated: return "not signed in"
+            case .invalidResponse: return "invalid server response"
+            }
+        }
+        if let e = error as? URLError { return "network error (\(e.code.rawValue))" }
         let description = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
-        recordConsole(.error, "\(context): \(description)")
+        return sanitizeErrorMessage(description)
+    }
+
+    /// String form of `sanitizeError` for errors that were already flattened to text
+    /// (outbox / watermark `lastError`, `pushError`, sync warnings). Any embedded
+    /// `Supabase HTTP <code>: <body>` is reduced to its summary; any other JSON body is cut.
+    static func sanitizeErrorMessage(_ raw: String) -> String {
+        let ns = raw as NSString
+        if let m = httpPattern.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)),
+           let status = Int(ns.substring(with: m.range(at: 1))) {
+            let prefix = ns.substring(to: m.range.location)
+            let body = ns.substring(from: m.range.location + m.range.length)
+            return truncate(prefix + httpSummary(status: status, body: body), maxText)
+        }
+        if raw.hasPrefix("Invalid Supabase response") { return "invalid server response" }
+        var text = raw
+        if let brace = text.firstIndex(where: { $0 == "{" || $0 == "[" }) {
+            text = String(text[..<brace]).trimmingCharacters(in: .whitespaces) + " …"
+        }
+        return truncate(text, maxText)
+    }
+
+    nonisolated(unsafe) private static let httpPattern = try! NSRegularExpression(pattern: #"Supabase HTTP (\d{3}):?"#)
+    nonisolated(unsafe) private static let codePatterns: [NSRegularExpression] = [
+        // PostgREST / Postgres: {"code":"23505", …} or {"code":"PGRST116", …}
+        try! NSRegularExpression(pattern: #""code"\s*:\s*"([A-Za-z0-9_]{1,40})""#),
+        // GoTrue: {"error":"invalid_grant"} / {"error_code":"session_expired"}
+        try! NSRegularExpression(pattern: #""error_code"\s*:\s*"([A-Za-z0-9_]{1,40})""#),
+        try! NSRegularExpression(pattern: #""error"\s*:\s*"([a-z][a-z0-9_]{1,40})""#),
+        // RPC-raised prefixes: TOS_NOT_ACCEPTED: / OCR_WORKER_NOT_CONFIGURED: / REVIEW_CHANGED
+        try! NSRegularExpression(pattern: #"\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b"#),
+    ]
+
+    private static func httpSummary(status: Int, body: String) -> String {
+        let category = switch status {
+        case 400: "bad request"
+        case 401: "unauthorized"
+        case 403: "forbidden"
+        case 404: "not found"
+        case 409: "conflict"
+        case 413: "payload too large"
+        case 422: "unprocessable"
+        case 429: "rate limited"
+        case 500...599: "server error"
+        default: "error"
+        }
+        var out = "HTTP \(status) \(category)"
+        if let code = recognizedCode(in: body) { out += " (\(code))" }
+        return out
+    }
+
+    private static func recognizedCode(in body: String) -> String? {
+        let range = NSRange(location: 0, length: (body as NSString).length)
+        func first(_ patterns: ArraySlice<NSRegularExpression>) -> String? {
+            for pattern in patterns {
+                if let m = pattern.firstMatch(in: body, range: range), m.numberOfRanges > 1 {
+                    return (body as NSString).substring(with: m.range(at: 1))
+                }
+            }
+            return nil
+        }
+        let code = first(codePatterns.dropLast())
+        // A generic `raise exception` (P0001) is better identified by its message prefix.
+        if code == nil || code == "P0001", let prefix = first(codePatterns.suffix(1)) { return prefix }
+        return code
     }
 
     // MARK: - Search
 
-    func recordSearch(_ timing: SearchTiming) {
+    func recordSearch(_ timing: SearchTiming, generation: Int? = nil) {
         guard timing.mode != SearchMode.empty else { return }
-        lock.withLock {
+        let accepted: Bool = lock.withLock {
+            if let generation, generation != generationCounter { return false }
             lastSearchRecord = SearchRecord(timing: timing, at: Date())
             revisionCounter += 1
+            return true
         }
+        guard accepted else { return }
         track("search", data: [
             "mode": timing.mode,
             "hits": String(timing.hitCount),
@@ -184,6 +282,7 @@ final class AppDiagnostics: @unchecked Sendable {
             consoleBuffer = []
             lastSearchRecord = nil
             revisionCounter += 1
+            generationCounter += 1
         }
     }
 
@@ -226,6 +325,8 @@ final class AppDiagnostics: @unchecked Sendable {
     }
 
     /// `SearchTimings` from `apps/web/src/search/perf.ts`, or nil before any search ran.
+    /// Deliberately an allowlist of timing/shape fields: the query text itself (`q` on
+    /// the web) is never exported — it's personal and the attachment is labelled as timings.
     var lastSearchJSON: JSONValue? {
         guard let record = lastSearch() else { return nil }
         let t = record.timing
@@ -234,7 +335,6 @@ final class AppDiagnostics: @unchecked Sendable {
         if t.cosineMs > 0 { stages["cosine"] = .number(Self.round1(t.cosineMs)) }
         if t.metadataMs > 0 { stages["metadata"] = .number(Self.round1(t.metadataMs)) }
         var o: [String: JSONValue] = [
-            "q": .string(Self.truncate(t.query, Self.maxLabel)),
             "total": .number(Self.round1(t.totalMs)),
             "stages": .object(stages),
             "mode": .string(t.mode == SearchMode.hybrid ? "semantic" : "substring"),
@@ -243,7 +343,7 @@ final class AppDiagnostics: @unchecked Sendable {
             "hits": .number(Double(t.hitCount)),
             "at": Self.epochMs(record.at),
         ]
-        if let reason = t.fallbackReason { o["fallbackReason"] = .string(Self.truncate(reason, Self.maxText)) }
+        if let reason = t.fallbackReason { o["fallbackReason"] = .string(Self.sanitizeErrorMessage(reason)) }
         return .object(o)
     }
 
