@@ -8,6 +8,9 @@ struct RecipeDetailView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let recipeId: String
+    /// Start "Generate AI Cover" as soon as the view appears — the screenshot
+    /// driver's cover-flow shot. Everything else opens the view with `false`.
+    var autoGenerateCover = false
 
     @State private var baseRecipe: Recipe?
     @State private var collectionId = ""
@@ -81,6 +84,7 @@ struct RecipeDetailView: View {
         .task(id: recipeId) {
             load()
             try? model.repository?.recordRecipeView(recipeId: recipeId, source: "detail")
+            if autoGenerateCover { generateAICover() }
         }
         .onChange(of: model.lastSyncReport) { _, _ in load() }
         .task(id: model.isOnlineAccount) {

@@ -18,6 +18,7 @@ import {
 } from './api.js';
 import { loadConfig, requireConfig, saveConfig } from './config.js';
 import { readCorpus } from './demo/corpus.js';
+import { generateCovers } from './demo/covers.js';
 import { type BookResult, loadBook } from './demo/load.js';
 import { signIn } from './demo/session.js';
 
@@ -340,6 +341,39 @@ demoCommand
       }
       await client.auth.signOut();
       if (results.length < books.length) process.exit(1);
+    },
+  );
+
+demoCommand
+  .command('covers')
+  .description(
+    'Queue an AI cover for every recipe and cookbook in the account that has none ' +
+      "(the app's Generate AI Cover; the account's Gemini key pays) and wait for them",
+  )
+  .option('--email <email>', 'Account (or $CYB_EMAIL)')
+  .option('--password-env <var>', 'Env var holding the password', 'CYB_PASSWORD')
+  .option('--url <url>', 'Supabase URL (or $CYB_SUPABASE_URL, or the `cyb login` config)')
+  .option('--anon-key <key>', 'Supabase anon key (or $CYB_SUPABASE_ANON_KEY, or the config)')
+  .option('--no-wait', 'Queue the covers and exit without waiting')
+  .option('--timeout <minutes>', 'Wait limit', parsePositiveInt, 20)
+  .action(
+    async (opts: {
+      email?: string;
+      passwordEnv: string;
+      url?: string;
+      anonKey?: string;
+      wait: boolean;
+      timeout: number;
+    }) => {
+      const { client, userId, email } = await signIn(opts);
+      console.error(`Signed in as ${email}`);
+      const r = await generateCovers(client, userId, {
+        wait: opts.wait,
+        timeoutMs: opts.timeout * 60_000,
+        log: (line) => console.error(line),
+      });
+      await client.auth.signOut();
+      if (r.failed > 0 || (opts.wait && r.pending > 0)) process.exit(1);
     },
   );
 

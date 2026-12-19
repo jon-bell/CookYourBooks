@@ -10,13 +10,19 @@
     ],
     "shot": "04-import-pages"
   },
-  { "do": "import-start", "shot": "05-import-processing", "settleMs": 300 },
-  { "do": "import-wait", "shot": "06-import-done" },
-  { "do": "import-item", "shot": "07-import-review", "settleMs": 2500 },
+  { "do": "import-start" },
+  { "do": "import-wait", "shot": "05-import-done" },
   { "shot": "01-recipes", "path": "/" },
   { "shot": "02-recipe", "path": "{recipe}" },
   { "shot": "03-cook-mode", "path": "{recipe}/cook" },
-  { "shot": "08-library", "path": "/library" },
-  { "shot": "09-search", "path": "/search?q=chicken", "settleMs": 2500 },
-  { "shot": "10-shopping", "path": "/shopping" }
+  { "shot": "06-library", "path": "/library" },
+  { "shot": "07-search", "path": "/search?q=chicken", "settleMs": 2500 },
+  { "shot": "08-shopping", "path": "/shopping" },
+  {
+    "do": "cover-generate",
+    "book": "italian-cook-book",
+    "shot": "09-cover-generating",
+    "settleMs": 3000
+  },
+  { "do": "cover-wait", "shot": "10-cover-done", "settleMs": 5000 }
 ]

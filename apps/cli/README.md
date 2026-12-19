@@ -96,6 +96,12 @@ from that record, so renaming or adding corpus folders doesn't re-pair items.
 When resuming, `--fallback-model` also re-queues pages that were already
 parked on a refusal.
 
+`cyb demo covers` then gives every recipe and cookbook in the account that has
+no cover an AI one, through the same queue as the app's "Generate AI Cover"
+(the account's Gemini key pays, at its cover-model setting). It waits for the
+worker (`--timeout`, default 20 minutes; `--no-wait` to skip) and exits 1 if
+any cover failed. Things that already have a cover are left alone.
+
 Evaluating OCR prompts or models against real scans (nothing is filed):
 
 ```bash
@@ -132,8 +138,8 @@ account works once it has an OCR key (`ocr_key_set`) and prefs.
 
 The App Store screenshot pipeline (`scripts/ios-screenshots/`) uses the same
 corpus. `mobile.yml`'s `ios-screenshots` dispatch can run `cyb demo load`
-first (`load_demo_library`), so the demo account is fully stocked before the
-screenshots are taken.
+first (`load_demo_library`), followed by `cyb demo covers`, so the demo account
+is fully stocked before the screenshots are taken.
 
 ## Releasing
 

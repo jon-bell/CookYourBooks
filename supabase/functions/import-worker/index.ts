@@ -202,6 +202,12 @@ const LOOP_BUDGET_MS = parseIntEnvOr('OCR_LOOP_BUDGET_MS', 300_000);
 const CLAIM_BATCH = parseIntEnvOr('OCR_CLAIM_BATCH', 8);
 const PARALLEL = parseIntEnvOr('OCR_PARALLEL', 6);
 const LEASE_SECONDS = parseIntEnvOr('OCR_LEASE_SECONDS', 600);
+// Cover generation runs Gemini image generation + pure-JS imagescript PNG
+// decode and dual JPEG re-encode. Claiming CLAIM_BATCH (8) at once hits the
+// Edge Function CPU limit partway through, leaving the rest stuck for a full
+// lease cycle and risking duplicate Gemini charges on the interrupted job.
+const COVER_CLAIM_BATCH = parseIntEnvOr('COVER_CLAIM_BATCH', 2);
+const COVER_LEASE_SECONDS = parseIntEnvOr('COVER_LEASE_SECONDS', 180);
 const MAX_TRANSIENT_RETRIES = 3;
 const MAX_PARSE_RETRIES = 2;
 const MAX_NETWORK_FETCH_RETRIES = 2;
@@ -276,6 +282,8 @@ logLine('info', 'boot', {}, {
   claim_batch: CLAIM_BATCH,
   parallel: PARALLEL,
   lease_seconds: LEASE_SECONDS,
+  cover_claim_batch: COVER_CLAIM_BATCH,
+  cover_lease_seconds: COVER_LEASE_SECONDS,
 });
 
 const supabase: SupabaseClient = createClient(SUPABASE_URL, SERVICE_ROLE, {
@@ -363,11 +371,18 @@ Deno.serve(async (req) => {
     // single claim per invocation; the cron tick + save-side kicks
     // pick up any tail.
     const embedSummary = await runEmbedLoop(workerId, wLog, onlyOwner);
-    // Drain pending recipe cover-image jobs. Same one-claim-per-invocation
-    // discipline; the cover_kick + cron tick pick up any tail.
-    const coverSummary = await runCoverLoop(workerId, wLog, onlyOwner);
-    // Drain pending collection cover jobs (Gemini cookbook covers).
-    const collectionCoverSummary = await runCollectionCoverLoop(workerId, wLog, onlyOwner);
+    // Drain pending recipe + collection cover-image jobs under a shared
+    // per-invocation cap (COVER_CLAIM_BATCH) so one Edge Function invocation
+    // stays well under its CPU/wall-clock ceiling and never abandons claimed
+    // jobs mid-batch.
+    const coverSummary = await runCoverLoop(workerId, wLog, onlyOwner, COVER_CLAIM_BATCH);
+    const collectionCoverLimit = Math.max(0, COVER_CLAIM_BATCH - coverSummary.claimed);
+    const collectionCoverSummary = await runCollectionCoverLoop(
+      workerId,
+      wLog,
+      onlyOwner,
+      collectionCoverLimit,
+    );
     wLog.info('invocation end', {
       ...summary,
       bakeoff_processed: bakeoffSummary.processed,
@@ -386,8 +401,17 @@ Deno.serve(async (req) => {
       collection_cover_failed: collectionCoverSummary.failed,
     });
 
-    if (summary.remaining > 0) {
-      wLog.info('self-invoke (queue not drained)', { remaining: summary.remaining });
+    const coversClaimed = coverSummary.claimed + collectionCoverSummary.claimed;
+    const coversFailed = coverSummary.failed + collectionCoverSummary.failed;
+    const coverRemaining =
+      !onlyOwner && coversClaimed >= COVER_CLAIM_BATCH && coversFailed === 0
+        ? await countPendingCovers(wLog)
+        : 0;
+    if (summary.remaining > 0 || coverRemaining > 0) {
+      wLog.info('self-invoke (queue not drained)', {
+        remaining: summary.remaining,
+        cover_remaining: coverRemaining,
+      });
       fireSelfInvoke(batchId);
     }
 
@@ -2349,21 +2373,23 @@ async function runCoverLoop(
   workerId: string,
   log: ReturnType<typeof makeLog>,
   onlyOwner: string | null,
-): Promise<{ processed: number; failed: number }> {
+  limit = COVER_CLAIM_BATCH,
+): Promise<{ claimed: number; processed: number; failed: number }> {
   let processed = 0;
   let failed = 0;
+  if (limit <= 0) return { claimed: 0, processed, failed };
   const { data, error } = await supabase.rpc('cover_claim_next', {
     p_worker_id: workerId,
-    p_lease_seconds: LEASE_SECONDS,
-    p_limit: CLAIM_BATCH,
+    p_lease_seconds: COVER_LEASE_SECONDS,
+    p_limit: limit,
     p_only_owner: onlyOwner,
   });
   if (error) {
     log.error('cover_claim_next failed', { code: error.code, message: error.message });
-    return { processed, failed };
+    return { claimed: 0, processed, failed };
   }
   const jobs = (data ?? []) as CoverJob[];
-  if (jobs.length === 0) return { processed, failed };
+  if (jobs.length === 0) return { claimed: 0, processed, failed };
   log.info('claimed cover jobs', { count: jobs.length });
 
   for (const job of jobs) {
@@ -2371,7 +2397,33 @@ async function runCoverLoop(
     if (outcome === 'DONE') processed++;
     else failed++;
   }
-  return { processed, failed };
+  return { claimed: jobs.length, processed, failed };
+}
+
+async function countPendingCovers(log: ReturnType<typeof makeLog>): Promise<number> {
+  const [recipes, collections] = await Promise.all([
+    supabase
+      .from('recipe_cover_jobs')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'PENDING'),
+    supabase
+      .from('collection_cover_jobs')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'PENDING'),
+  ]);
+  if (recipes.error) {
+    log.error('countPendingCovers (recipe) failed', {
+      code: recipes.error.code,
+      message: recipes.error.message,
+    });
+  }
+  if (collections.error) {
+    log.error('countPendingCovers (collection) failed', {
+      code: collections.error.code,
+      message: collections.error.message,
+    });
+  }
+  return (recipes.count ?? 0) + (collections.count ?? 0);
 }
 
 async function recordCoverUsage(e: {
@@ -2622,21 +2674,23 @@ async function runCollectionCoverLoop(
   workerId: string,
   log: ReturnType<typeof makeLog>,
   onlyOwner: string | null,
-): Promise<{ processed: number; failed: number }> {
+  limit = COVER_CLAIM_BATCH,
+): Promise<{ claimed: number; processed: number; failed: number }> {
   let processed = 0;
   let failed = 0;
+  if (limit <= 0) return { claimed: 0, processed, failed };
   const { data, error } = await supabase.rpc('collection_cover_claim_next', {
     p_worker_id: workerId,
-    p_lease_seconds: LEASE_SECONDS,
-    p_limit: CLAIM_BATCH,
+    p_lease_seconds: COVER_LEASE_SECONDS,
+    p_limit: limit,
     p_only_owner: onlyOwner,
   });
   if (error) {
     log.error('collection_cover_claim_next failed', { code: error.code, message: error.message });
-    return { processed, failed };
+    return { claimed: 0, processed, failed };
   }
   const jobs = (data ?? []) as CollectionCoverJob[];
-  if (jobs.length === 0) return { processed, failed };
+  if (jobs.length === 0) return { claimed: 0, processed, failed };
   log.info('claimed collection cover jobs', { count: jobs.length });
 
   for (const job of jobs) {
@@ -2648,7 +2702,7 @@ async function runCollectionCoverLoop(
     if (outcome === 'DONE') processed++;
     else failed++;
   }
-  return { processed, failed };
+  return { claimed: jobs.length, processed, failed };
 }
 
 async function recordCollectionCoverUsage(e: {
