@@ -6,6 +6,32 @@ public protocol QueryEmbedder: Sendable {
     func embed(_ text: String) async throws -> [Float]
 }
 
+/// Search modes reported in `SearchTiming.mode`.
+public enum SearchMode {
+    public static let empty = "empty"
+    /// Literal FTS5 only (no embedder configured, or no local vectors yet).
+    public static let fts5 = "fts5"
+    /// Literal FTS5 because the embedder failed (offline, timeout, not deployed).
+    public static let fts5Fallback = "fts5_fallback"
+    public static let hybrid = "hybrid"
+}
+
+/// Errors a `QueryEmbedder` may throw. Any embedder error makes `HybridSearchEngine`
+/// degrade to literal results (`mode == "fts5_fallback"`).
+public enum QueryEmbedderError: Error, Sendable, LocalizedError, Equatable {
+    case unavailable(String)
+    case timedOut
+    case dimensionMismatch(expected: Int, got: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable(let why): "Query embedder unavailable: \(why)"
+        case .timedOut: "Query embedding timed out"
+        case .dimensionMismatch(let e, let g): "Query embedding has \(g) dimensions, expected \(e)"
+        }
+    }
+}
+
 public struct SearchTiming: Sendable, Hashable {
     public let query: String
     public let mode: String
@@ -16,6 +42,25 @@ public struct SearchTiming: Sendable, Hashable {
     public let totalMs: Double
     public let vectorsScanned: Int
     public let hitCount: Int
+    /// Why the semantic stage was skipped when `mode == "fts5_fallback"`.
+    public let fallbackReason: String?
+
+    public init(
+        query: String, mode: String, literalMs: Double, embedMs: Double, cosineMs: Double,
+        metadataMs: Double, totalMs: Double, vectorsScanned: Int, hitCount: Int,
+        fallbackReason: String? = nil
+    ) {
+        self.query = query
+        self.mode = mode
+        self.literalMs = literalMs
+        self.embedMs = embedMs
+        self.cosineMs = cosineMs
+        self.metadataMs = metadataMs
+        self.totalMs = totalMs
+        self.vectorsScanned = vectorsScanned
+        self.hitCount = hitCount
+        self.fallbackReason = fallbackReason
+    }
 }
 
 public struct SearchResponse: Sendable {
@@ -75,7 +120,7 @@ public actor HybridSearchEngine {
             return SearchResponse(
                 hits: [],
                 timing: SearchTiming(
-                    query: "", mode: "empty", literalMs: 0, embedMs: 0,
+                    query: "", mode: SearchMode.empty, literalMs: 0, embedMs: 0,
                     cosineMs: 0, metadataMs: 0, totalMs: 0, vectorsScanned: 0, hitCount: 0
                 )
             )
@@ -89,7 +134,7 @@ public actor HybridSearchEngine {
             return SearchResponse(
                 hits: literalHits,
                 timing: SearchTiming(
-                    query: trimmed, mode: "fts5", literalMs: literalMs, embedMs: 0,
+                    query: trimmed, mode: SearchMode.fts5, literalMs: literalMs, embedMs: 0,
                     cosineMs: 0, metadataMs: 0, totalMs: Self.ms(from: totalStart),
                     vectorsScanned: 0, hitCount: literalHits.count
                 )
@@ -101,7 +146,7 @@ public actor HybridSearchEngine {
             return SearchResponse(
                 hits: literalHits,
                 timing: SearchTiming(
-                    query: trimmed, mode: "fts5", literalMs: literalMs, embedMs: 0,
+                    query: trimmed, mode: SearchMode.fts5, literalMs: literalMs, embedMs: 0,
                     cosineMs: 0, metadataMs: 0, totalMs: Self.ms(from: totalStart),
                     vectorsScanned: 0, hitCount: literalHits.count
                 )
@@ -109,7 +154,27 @@ public actor HybridSearchEngine {
         }
 
         let embedStart = ContinuousClock.now
-        let rawQueryVec = try await embedder.embed(trimmed)
+        let rawQueryVec: [Float]
+        do {
+            rawQueryVec = try await embedder.embed(trimmed)
+            guard rawQueryVec.count == index.dimension else {
+                throw QueryEmbedderError.dimensionMismatch(expected: index.dimension, got: rawQueryVec.count)
+            }
+        } catch {
+            // The literal results are already in hand: an unreachable / slow / undeployed
+            // embedder must never hide them. A cancelled search still propagates.
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            return SearchResponse(
+                hits: literalHits,
+                timing: SearchTiming(
+                    query: trimmed, mode: SearchMode.fts5Fallback, literalMs: literalMs,
+                    embedMs: Self.ms(from: embedStart), cosineMs: 0, metadataMs: 0,
+                    totalMs: Self.ms(from: totalStart), vectorsScanned: index.count,
+                    hitCount: literalHits.count,
+                    fallbackReason: (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+                )
+            )
+        }
         let queryVec = VectorIndex.l2Normalize(rawQueryVec)
         let embedMs = Self.ms(from: embedStart)
 
@@ -150,7 +215,7 @@ public actor HybridSearchEngine {
             hits: merged,
             timing: SearchTiming(
                 query: trimmed,
-                mode: "hybrid",
+                mode: SearchMode.hybrid,
                 literalMs: literalMs,
                 embedMs: embedMs,
                 cosineMs: cosineMs,

@@ -4,7 +4,15 @@ import SwiftUI
 @main
 struct CookYourBooksApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var model = AppModel()
+    @State private var model: AppModel
+
+    init() {
+        // Before the model exists, so a Keychain-restored session's first sync and any
+        // launch-time error are already covered by crash/error reporting.
+        SentryTelemetry.start()
+        AppDiagnostics.shared.track("app.launch", data: ["release": SentryTelemetry.release])
+        _model = State(initialValue: AppModel())
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -18,7 +26,11 @@ struct CookYourBooksApp: App {
                 }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { model.syncOnForeground() }
+            switch phase {
+            case .active: model.appDidBecomeActive()
+            case .background: model.appDidEnterBackground()
+            default: break
+            }
         }
         #if os(macOS)
         .defaultSize(width: 1180, height: 780)
