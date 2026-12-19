@@ -124,10 +124,9 @@ final class ScreenshotDriver {
                     }
                 }
 
-                let settleMs = step.settleMs ?? 1200
-                try await Task.sleep(for: .milliseconds(settleMs))
-
                 if let shot = step.shot, !shot.isEmpty {
+                    let settleMs = step.settleMs ?? 1200
+                    try await Task.sleep(for: .milliseconds(settleMs))
                     try await client.shot(name: shot)
                 }
             }
