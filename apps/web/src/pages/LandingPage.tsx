@@ -109,10 +109,37 @@ export function LandingPage() {
 
       <section className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-6 text-sm text-stone-600 dark:text-stone-400">
         <p>
-          Built as a local-first web app with a Capacitor wrapper for iOS + Android. Backed by
-          Supabase for auth, sync, and storage — your keys and your recipes stay yours.
+          Built as a native Swift app for iPhone, iPad, and Mac alongside a local-first web app.
+          Backed by Supabase for auth, sync, and storage — your keys and your recipes stay yours.
         </p>
       </section>
+
+      <footer className="border-t border-stone-200 dark:border-stone-700 pt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-stone-600 dark:text-stone-400">
+        <Link to="/support" className="hover:text-stone-900 dark:hover:text-stone-100 underline">
+          Support
+        </Link>
+        <Link
+          to="/legal/privacy"
+          className="hover:text-stone-900 dark:hover:text-stone-100 underline"
+        >
+          Privacy Policy
+        </Link>
+        <Link
+          to="/legal/terms"
+          className="hover:text-stone-900 dark:hover:text-stone-100 underline"
+        >
+          Terms of Service
+        </Link>
+        <Link
+          to="/legal/data-deletion"
+          className="hover:text-stone-900 dark:hover:text-stone-100 underline"
+        >
+          Data Deletion
+        </Link>
+        <Link to="/legal/dmca" className="hover:text-stone-900 dark:hover:text-stone-100 underline">
+          DMCA
+        </Link>
+      </footer>
     </div>
   );
 }

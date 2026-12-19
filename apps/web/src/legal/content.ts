@@ -20,7 +20,7 @@
  *  that only need the version number. */
 export const CURRENT_TOS_VERSION = 1;
 
-export const LEGAL_LAST_UPDATED = '2026-08-23';
+export const LEGAL_LAST_UPDATED = '2026-12-19';
 
 export interface LegalDoc {
   slug: 'terms' | 'aup' | 'dmca' | 'privacy' | 'data-deletion';
@@ -281,16 +281,11 @@ export const PRIVACY: LegalDoc = {
 
 **Last updated:** ${LEGAL_LAST_UPDATED}
 
-> **[CONFIRM before launch]** The placeholders marked \`[CONFIRM: …]\` below
-> require a human decision (legal entity name/address, retention durations,
-> DPO/EU-rep appointment). Replace them before bumping CURRENT_TOS_VERSION.
-
 ## Who we are
 
-CookYourBooks ("we", "us", "our") is the data controller for personal data
-processed through this Service. **[CONFIRM: legal entity name, registered
-address, and jurisdiction.]** Questions about this policy:
-privacy@cookyourbooks.app.
+CookYourBooks ("we", "us", "our") is operated by Jonathan Bell (United States)
+as the data controller for personal data processed through this Service.
+Questions about this policy: privacy@cookyourbooks.app.
 
 ## What we collect and why
 
@@ -299,13 +294,14 @@ category, what we use it for, and the legal basis under the GDPR.
 
 | Category | Examples | Purpose | GDPR lawful basis |
 |---|---|---|---|
-| Account data | Email, password hash, display name, Google OAuth subject | Creating and securing your account | Performance of contract |
+| Account data | Email, password hash, display name, Sign in with Apple / Google OAuth subject | Creating and securing your account | Performance of contract |
 | Content | Recipes, collections, photos, notes, OCR upload images | Delivering the Service | Performance of contract |
 | Sync metadata | Last-sync timestamps per topic | Efficient incremental sync so we don't refetch everything | Performance of contract |
 | Audit log | Household / sharing / attestation / ToS actions with timestamps | Defending takedowns; investigating abuse | Legitimate interest |
-| Telemetry | Sentry error events, 10%-sampled performance traces, error-only session replay (Supabase user UUID only; text/inputs/media masked) | Debugging and reliability | Legitimate interest |
+| Telemetry | Sentry error events, 10%-sampled performance traces, error-only session replay on web (Supabase user UUID only; text/inputs/media masked) | Debugging and reliability | Legitimate interest |
 | Product-improvement signals | The text of searches you run and which result you open; which suggested nutrition match or tag you accept or correct | Improving search ranking and automatic ingredient matching, including training our own models | Legitimate interest (opt out any time in Settings → Data & deletion) |
-| Google OAuth token | Issued by Google at sign-in | Authenticating your account via Google | Consent (you initiate the OAuth flow) |
+| Third-party sign-in tokens | Issued by Apple or Google at sign-in | Authenticating your account via Sign in with Apple or Google | Consent (you initiate the sign-in flow) |
+| User-supplied LLM API keys | API keys you optionally save for OCR, PDF/link import, or cover generation | Running AI imports and cover generation on your behalf (encrypted at rest in Supabase Vault) | Performance of contract |
 
 **What we do not collect:**
 - Third-party analytics or behavioral profiling (no GA, Mixpanel, Heap, etc.).
@@ -313,49 +309,60 @@ category, what we use it for, and the legal basis under the GDPR.
   infrastructure, are visible only to you, and are never used to build an
   advertising or cross-site profile.
 - Your physical address.
-- Any data from the OCR feature that you process yourself (see below).
 
-## OCR / photo import
+## OCR / photo, PDF, and link import
 
-When you use the import-from-photo feature, images are sent **directly from
-your browser to the LLM provider you configure** (e.g., Google Gemini or an
-OpenAI-compatible endpoint). Your images and your API key do not transit our
-infrastructure. Your provider's own privacy policy governs how they handle
-that data. We store only the structured recipe data that comes back.
+When you use photo OCR, PDF import, or link import, uploaded page images are
+stored in your private Supabase Storage bucket and your configured LLM API key
+is stored encrypted in Supabase Vault (only a short fingerprint is ever shown
+back to clients). Our server-side import worker decrypts your key on demand to
+call the LLM provider you configure (e.g., Google Gemini or an OpenAI-compatible
+endpoint) and saves the structured recipe drafts to your account. Your
+provider's own privacy policy governs how they handle requests sent to their
+API. You can delete your uploaded import images at any time in the app without
+deleting your extracted recipes.
 
-## Local storage and browser data
+## Local storage and on-device data
 
-The Service stores data locally in your browser:
+The Service stores data locally on your device so your library works offline:
 
-- **IndexedDB** — your recipe library, synced from Supabase, for offline access.
-- **localStorage** — OCR fallback-model preference under
-  \`cookyourbooks.ocr.fallback.v1\`; UI preferences (sort modes, dismissed
-  onboarding) under other \`cookyourbooks.*\` keys; a debug flag under
-  \`cookyourbooks.sync.consoleMirror\`; a cached copy of your
-  product-improvement setting under \`cookyourbooks.signals.enabled.v1\` (the
-  setting itself is stored on your account, not here).
-- **Session storage / cookies** — your Supabase auth session token.
+- **Apple apps (iOS, iPadOS, macOS):** a per-account local SQLite database for
+  offline recipes and search, Apple Keychain for your Supabase auth session,
+  UserDefaults for UI, shopping-list, and OCR fallback preferences, and an App
+  Group container used solely to hand off files shared via the iOS Share
+  Extension.
+- **Web app:** IndexedDB for your offline recipe library; \`localStorage\` for
+  OCR fallback-model preference (\`cookyourbooks.ocr.fallback.v1\`), UI
+  preferences (\`cookyourbooks.*\`), a debug flag
+  (\`cookyourbooks.sync.consoleMirror\`), and a cached copy of your
+  product-improvement setting (\`cookyourbooks.signals.enabled.v1\`, with the
+  authoritative setting stored on your account); and session storage / strictly
+  necessary cookies for your Supabase auth session token.
 
-No advertising or analytics cookies are used. The cookies we set are strictly
-necessary for the Service to function; no cookie banner is legally required.
+No advertising or analytics cookies are used. Any cookies set by the web app
+are strictly necessary for the Service to function; no cookie banner is legally
+required.
 
 ## Household sharing visibility
 
-When you join a household, other active members can see:
+When you join a household and enable library sharing, other active members can
+see:
 - Your display name.
-- The collections you have explicitly shared with the household.
+- Your recipe library (collections, recipes, notes, and tags) while library
+  sharing is enabled. You can pause or disable library sharing at any time in
+  Household settings.
 - The fact that you are a member (with your role and join date).
 
-They cannot see your email, your private (un-shared) collections, or your
-activity outside the household.
+They cannot see your email, your API keys, your personal search/interaction
+signals, or your activity outside the household.
 
 ## Audit log
 
 The audit log records every state-changing action you take in the household
-feature: creating a household, accepting an invite, sharing or unsharing a
-collection, and accepting the Terms. The log is visible to you (your own
-actions), to other members of your household (actions in your shared
-household), and to platform admins. It is not exposed to the public.
+feature: creating a household, accepting an invite, changing library sharing,
+and accepting the Terms. The log is visible to you (your own actions), to other
+members of your household (actions in your shared household), and to platform
+admins. It is not exposed to the public.
 
 Audit logs are retained **indefinitely** as required for takedown defense and
 abuse investigation.
@@ -368,11 +375,13 @@ We share data only with the vendors listed below. All are US-based.
 |---|---|---|
 | Supabase | Database, file storage, auth, realtime, edge functions | Standard Contractual Clauses (Supabase DPA) |
 | Vercel | Web hosting | EU-US Data Privacy Framework (Vercel is DPF-certified) |
-| Google | OAuth sign-in only | EU-US Data Privacy Framework (Google is DPF-certified) |
+| Apple | Sign in with Apple authentication | Standard Contractual Clauses / Apple Privacy Policy |
+| Google | Google OAuth sign-in only | EU-US Data Privacy Framework (Google is DPF-certified) |
 | CookYourBooks (self-hosted Sentry) | Error events, performance traces, error-only session replay | Controller-to-controller SCCs between us and EEA users |
 
-The user-configured LLM provider for OCR is not our subprocessor — you
-contract with them directly and data flows from your browser to them.
+The user-configured LLM provider for OCR, link/PDF import, or cover generation
+is not our subprocessor — you supply your own API key and contract directly
+with your chosen provider.
 
 ## Data retention
 
@@ -381,9 +390,9 @@ contract with them directly and data flows from your browser to them.
 | Active account data | Held for the lifetime of your account |
 | Deleted account — content and sync data | Hard-deleted immediately when you delete your account in-app. The auth identity, profile, recipe collections, recipes, import history, conversion rules, household memberships, and all related rows cascade-delete in the same database transaction. |
 | Audit log | Retained indefinitely with the actor link set to NULL after deletion (legitimate-interest carve-out for takedown defense and abuse investigation). |
-| Sentry telemetry events | **[CONFIRM: 30 or 90 days per your Sentry project settings]** |
+| Sentry telemetry events | 90 days |
 | Product-improvement signals | 180 days, then deleted by a scheduled job. Deleted immediately along with everything else when you delete your account. |
-| OCR import artifacts (uploaded images) | **[CONFIRM: retention policy for Storage bucket]** |
+| OCR import artifacts (uploaded images) | Stored in your private bucket so you can review original scans; periodically pruned automatically, and removable at any time per item, per batch, or all at once in Settings (and deleted immediately when you delete your account). |
 
 ## International data transfers
 
@@ -405,19 +414,17 @@ If you are in the EEA, UK, or Switzerland, you have the right to:
 - **Portability** — export your recipe library via the in-app export.
 - **Restrict** processing in certain circumstances.
 - **Object** to processing based on legitimate interest.
-- **Withdraw consent** for consent-based processing (Google OAuth, OCR).
+- **Withdraw consent** for consent-based processing (Apple/Google sign-in, OCR).
 - **Lodge a complaint** with your national supervisory authority.
 
 To exercise these rights, use the in-app account settings or email
 privacy@cookyourbooks.app. We respond within 30 days per Art. 12(3) GDPR.
 
-**[CONFIRM: DPO appointment — either appoint a DPO and provide contact
-details here, or confirm that Art. 37 GDPR does not require one (i.e., the
-processing is not large-scale, systematic, or of special categories).]**
-
-**[CONFIRM: EU Representative — if you have no establishment in the EEA,
-Art. 27 GDPR may require appointing an EU representative. Confirm whether
-this applies and, if so, add their details here.]**
+CookYourBooks is an independent, small-scale service that does not process
+special categories of personal data or perform large-scale systematic
+monitoring, so no Data Protection Officer is required under Art. 37 GDPR.
+Privacy inquiries from EEA, UK, and Swiss residents are handled directly at
+privacy@cookyourbooks.app.
 
 ## Your rights under CCPA / CPRA
 
@@ -490,14 +497,13 @@ Store privacy disclosures) and for users exercising their GDPR Article
 If you can sign in to CookYourBooks, this is the fastest path:
 
 1. Open CookYourBooks (web at <https://www.cookyourbooks.app/> or the
-   iOS app from TestFlight / the App Store) and sign in.
-2. Tap your avatar / name in the top-right corner → **Settings**.
-3. Scroll to the **Danger Zone** section.
-4. Tap **Delete account** and confirm.
+   iOS / macOS app) and sign in.
+2. Open **Settings** → **Data & Deletion** (or **Danger Zone**).
+3. Tap **Delete Account** and confirm.
 
 What gets deleted, in the same database transaction:
 
-- Your authentication identity (email/password or Google OAuth subject).
+- Your authentication identity (email/password, Sign in with Apple, or Google OAuth subject).
 - Your profile (display name, avatar reference).
 - All of your recipe collections, recipes, ingredients, instructions,
   and any conversion rules you defined.

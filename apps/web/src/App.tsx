@@ -62,6 +62,7 @@ import { SettingsDangerPage } from './pages/SettingsDangerPage.js';
 import { SettingsLlmPage } from './pages/SettingsLlmPage.js';
 import { SharedRecipePage } from './pages/SharedRecipePage.js';
 import { ShoppingListPage } from './pages/ShoppingListPage.js';
+import { SupportPage } from './pages/SupportPage.js';
 import { TagBrowsePage } from './pages/TagBrowsePage.js';
 import { loadSignalsPref } from './signals/prefsApi.js';
 import { ThemePicker } from './theme/ThemePicker.js';
@@ -424,6 +425,7 @@ export function App() {
             />
             <Route path="/legal/:doc" element={<LegalPage />} />
             <Route path="/legal" element={<LegalPage />} />
+            <Route path="/support" element={<SupportPage />} />
             <Route
               path="/feedback"
               element={
