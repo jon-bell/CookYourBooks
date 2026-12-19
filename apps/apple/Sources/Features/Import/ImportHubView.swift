@@ -57,6 +57,12 @@ struct ImportHubView: View {
                     systemImage: "tray.full",
                     tint: .purple
                 ) { ImportBatchesView() }
+                ImportActionLink(
+                    title: "Background Activity",
+                    subtitle: "Live monitor for OCR, rewrites, remixes, and cover jobs.",
+                    systemImage: "waveform.path.ecg",
+                    tint: .teal
+                ) { ActivityView() }
             } header: {
                 Text("Review")
             } footer: {

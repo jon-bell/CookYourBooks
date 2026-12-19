@@ -60,6 +60,11 @@ public final class AppModel {
     public var pendingSharedURL: URL?
     public var pendingSharePayload: SharePayload?
     public var pendingHouseholdInviteToken: String?
+    public var pendingSharedRecipeId: String?
+    public var pendingDeepLinkCollectionId: String?
+    public var pendingDeepLinkRecipeId: String?
+    /// Re-opens a shared recipe after a signed-out user taps "Sign in to save" and completes auth.
+    @ObservationIgnored private var deferredSharedRecipeIdForSignIn: String?
     public var appearanceMode: AppearanceMode = AppearanceMode.load() {
         didSet { appearanceMode.save() }
     }
@@ -150,6 +155,7 @@ public final class AppModel {
         case shoppingList
         case cookingTracker
         case importHub
+        case activity
         case household
         case settings
         case collection(String)
@@ -256,6 +262,19 @@ public final class AppModel {
         }
     }
 
+    public func signInWithGoogle(authCode: String, codeVerifier: String) async throws {
+        _ = try await authenticate { client in
+            try await client.exchangeCodeForSession(authCode: authCode, codeVerifier: codeVerifier)
+        }
+    }
+
+    /// Remember a shared recipe id while dismissing `SharedRecipeView` to show `AuthView`
+    /// so it automatically re-opens once the user signs in.
+    public func deferSharedRecipeForSignIn(_ recipeId: String) {
+        deferredSharedRecipeIdForSignIn = recipeId
+        pendingSharedRecipeId = nil
+    }
+
     private func authenticate(_ signIn: (SupabaseClient) async throws -> AuthSession?) async throws -> Bool {
         let attempt = UUID()
         authAttempt = attempt
@@ -298,6 +317,10 @@ public final class AppModel {
         pendingSharedURL = nil
         pendingSharePayload = nil
         pendingHouseholdInviteToken = nil
+        pendingSharedRecipeId = nil
+        pendingDeepLinkCollectionId = nil
+        pendingDeepLinkRecipeId = nil
+        deferredSharedRecipeIdForSignIn = nil
         sessionPersistence.clear()
         await client.signOut()
         await runningSync?.value
@@ -675,64 +698,68 @@ public final class AppModel {
     }
 
     public func handleDeepLink(_ url: URL) {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme?.lowercased()
-        else { return }
-        let host = components.host?.lowercased()
-        let path = url.pathComponents.filter { $0 != "/" }.map { $0.lowercased() }
-        let route: [String]
-        switch scheme {
-        case "cookyourbooks":
-            route = host.map { [$0] + path } ?? path
-        case "https" where host == "cookyourbooks.app" && components.user == nil && components.port == nil:
-            route = path
-        default:
-            return
-        }
-        let query = components.queryItems ?? []
-
-        if route == ["household", "join"],
-           let token = query.first(where: { $0.name == "token" || $0.name == "code" })?.value,
-           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard let parsed = DeepLinkRoute(url: url) else { return }
+        switch parsed {
+        case .householdInvite(let token):
             pendingHouseholdInviteToken = token
             pendingSharePayload = nil
             pendingSharedURL = nil
+            pendingSharedRecipeId = nil
             routePendingDeepLink()
-            return
-        }
 
-        guard route == ["share"] else { return }
-        let mimeType = query.first(where: { $0.name == "type" })?.value?.lowercased() ?? "text/plain"
-        let values = query.filter { $0.name == "url" }.compactMap(\.value)
-        guard let primary = values.first, !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        case .sharedRecipe(let recipeId):
+            // Works both signed-in and signed-out (RLS admits public collections).
+            pendingSharedRecipeId = recipeId
+            deferredSharedRecipeIdForSignIn = nil
 
-        let payload: SharePayload
-        if mimeType == "application/pdf" || mimeType.hasPrefix("image/") {
-            guard scheme == "cookyourbooks" else { return }
-            let files = values.compactMap(Self.sharedImportFile)
-            guard files.count == values.count else { return }
-            payload = SharePayload(kind: mimeType == "application/pdf" ? .pdf : .images, value: primary, fileURLs: files)
-        } else if let link = URL(string: primary), let linkScheme = link.scheme?.lowercased(),
-                  ["http", "https"].contains(linkScheme), link.host != nil {
-            payload = SharePayload(kind: .link, value: primary)
-        } else {
-            payload = SharePayload(kind: .text, value: primary)
+        case .collection(let collectionId):
+            pendingDeepLinkCollectionId = collectionId
+            pendingDeepLinkRecipeId = nil
+            routePendingDeepLink()
+
+        case .recipe(let collectionId, let recipeId):
+            pendingDeepLinkCollectionId = collectionId
+            pendingDeepLinkRecipeId = recipeId
+            routePendingDeepLink()
+
+        case .share(let mimeType, let values):
+            guard let primary = values.first, !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let scheme = url.scheme?.lowercased()
+            let payload: SharePayload
+            if mimeType == "application/pdf" || mimeType.hasPrefix("image/") {
+                guard scheme == DeepLinkRoute.appScheme else { return }
+                let files = values.compactMap(Self.sharedImportFile)
+                guard files.count == values.count else { return }
+                payload = SharePayload(kind: mimeType == "application/pdf" ? .pdf : .images, value: primary, fileURLs: files)
+            } else if let link = URL(string: primary), let linkScheme = link.scheme?.lowercased(),
+                      ["http", "https"].contains(linkScheme), link.host != nil {
+                payload = SharePayload(kind: .link, value: primary)
+            } else {
+                payload = SharePayload(kind: .text, value: primary)
+            }
+            pendingHouseholdInviteToken = nil
+            pendingSharedURL = nil
+            pendingSharePayload = payload
+            importNavigationID = UUID()
+            routePendingDeepLink()
         }
-        pendingHouseholdInviteToken = nil
-        pendingSharedURL = nil
-        pendingSharePayload = payload
-        importNavigationID = UUID()
-        routePendingDeepLink()
     }
 
     private func routePendingDeepLink() {
         guard session != nil else { return }
+        if let deferred = deferredSharedRecipeIdForSignIn {
+            deferredSharedRecipeIdForSignIn = nil
+            pendingSharedRecipeId = deferred
+        }
         if pendingHouseholdInviteToken != nil {
             selectedSidebarItem = .household
             selectedIOSTab = .settings
         } else if pendingSharePayload != nil || pendingSharedURL != nil {
             selectedSidebarItem = .importHub
             selectedIOSTab = .importHub
+        } else if let collectionId = pendingDeepLinkCollectionId {
+            selectedSidebarItem = .collection(collectionId)
+            selectedIOSTab = .library
         }
     }
 

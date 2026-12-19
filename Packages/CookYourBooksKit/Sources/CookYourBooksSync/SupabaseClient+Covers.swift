@@ -62,7 +62,7 @@ extension SupabaseClient {
             body["p_target_id"] = targetId
         }
         let data = try await rpc("cover_jobs_enqueue", jsonBody: try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]))
-        return Self.decodeCount(data)
+        return Self.decodeCoverCount(data)
     }
 
     /// `cover_kick` — wakes the cover worker. Maps the not-configured raise to
@@ -112,7 +112,7 @@ extension SupabaseClient {
     }
 
     /// Integer RPC result; anything else counts as 0 (web: `typeof data === 'number' ? data : 0`).
-    static func decodeCount(_ data: Data) -> Int {
+    private static func decodeCoverCount(_ data: Data) -> Int {
         guard let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return 0 }
         if let n = value as? Int { return n }
         if let d = value as? Double, d.isFinite { return Int(d) }

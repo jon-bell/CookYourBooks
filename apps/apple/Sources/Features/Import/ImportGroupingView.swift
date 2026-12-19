@@ -1212,7 +1212,7 @@ struct ImportGroupingView: View {
         defer { isConfirming = false }
         do {
             let client = model.supabaseClient
-            let cfg = try? await client.getEffectiveOcrConfig()
+            let cfg = try? await client.getEffectiveOcrConfig(fallback: FallbackModelPrefs.load().resolved)
             var rearmed: Set<String> = []
             for g in groups {
                 let leader = g[0]

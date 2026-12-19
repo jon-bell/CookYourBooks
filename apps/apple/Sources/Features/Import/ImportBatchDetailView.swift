@@ -522,7 +522,7 @@ struct ImportBatchDetailView: View {
 
     private func retryFailures() {
         runWork {
-            let cfg = try? await model.supabaseClient.getEffectiveOcrConfig()
+            let cfg = try? await model.supabaseClient.getEffectiveOcrConfig(fallback: FallbackModelPrefs.load().resolved)
             let n = try await model.supabaseClient.retryFailures(batchId: batchId, config: cfg)
             infoMessage = "Re-OCR queued for \(n) page\(n == 1 ? "" : "s")."
         }

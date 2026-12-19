@@ -351,19 +351,8 @@ struct RecipeDetailView: View {
     private func coverView(_ recipe: Recipe) -> some View {
         let canChangeCover = canEdit && model.isOnlineAccount
         if let cover = recipe.coverImagePath, !cover.isEmpty {
-            let config = model.supabaseClient.connectionConfig
-            AsyncImage(url: config.coverImageURL(path: cover, width: 900)) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                } else if phase.error != nil {
-                    AsyncImage(url: config.url.appendingPathComponent("storage/v1/object/public/covers/\(cover)")) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Rectangle().fill(.secondary.opacity(0.1))
-                    }
-                } else {
-                    Rectangle().fill(.secondary.opacity(0.1))
-                }
+            RemoteCoverImage(path: cover, width: 900) {
+                Rectangle().fill(.secondary.opacity(0.1))
             }
             .frame(maxWidth: .infinity, maxHeight: 260)
             .clipShape(RoundedRectangle(cornerRadius: 14))

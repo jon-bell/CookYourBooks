@@ -29,6 +29,54 @@ struct RootView: View {
             }
         }
         .preferredColorScheme(preferredColorScheme)
+        .sheet(
+            isPresented: Binding(
+                get: { model.pendingSharedRecipeId != nil },
+                set: { if !$0 { model.pendingSharedRecipeId = nil } }
+            )
+        ) {
+            if let recipeId = model.pendingSharedRecipeId {
+                NavigationStack {
+                    SharedRecipeView(recipeId: recipeId) {
+                        model.deferSharedRecipeForSignIn(recipeId)
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { model.pendingSharedRecipeId = nil }
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { model.session != nil && (model.pendingDeepLinkRecipeId != nil || model.pendingDeepLinkCollectionId != nil) },
+                set: {
+                    if !$0 {
+                        model.pendingDeepLinkRecipeId = nil
+                        model.pendingDeepLinkCollectionId = nil
+                    }
+                }
+            )
+        ) {
+            NavigationStack {
+                Group {
+                    if let recipeId = model.pendingDeepLinkRecipeId {
+                        RecipeDetailView(recipeId: recipeId)
+                    } else if let collectionId = model.pendingDeepLinkCollectionId {
+                        CollectionDetailView(collectionId: collectionId)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") {
+                            model.pendingDeepLinkRecipeId = nil
+                            model.pendingDeepLinkCollectionId = nil
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var preferredColorScheme: ColorScheme? {
@@ -72,6 +120,8 @@ private struct MacSplitShell: View {
                         .tag(AppModel.SidebarItem.cookingTracker)
                     Label("Import", systemImage: "camera.viewfinder")
                         .tag(AppModel.SidebarItem.importHub)
+                    Label("Activity", systemImage: "waveform.path.ecg")
+                        .tag(AppModel.SidebarItem.activity)
                 }
 
                 if !model.collectionSummaries.isEmpty {
@@ -136,6 +186,7 @@ private struct MacSplitShell: View {
         case .shoppingList: ShoppingListView()
         case .cookingTracker: CookingTrackerView()
         case .importHub: ImportHubView()
+        case .activity: ActivityView()
         case .household: HouseholdView()
         case .settings: SettingsView()
         case .collection(let id): CollectionDetailView(collectionId: id)
