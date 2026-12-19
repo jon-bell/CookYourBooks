@@ -30,6 +30,13 @@ struct TocReviewSections: View {
         var pageNumber: String
         var include: Bool
         var existingTitle: String?
+        /// This entry's deterministic placeholder id already exists in the
+        /// cookbook (an earlier approve — possibly since filled in by OCR).
+        /// Such rows can't be re-approved: that would save an empty recipe
+        /// over the existing one.
+        var alreadyCreated = false
+
+        var hasInvalidPage: Bool { TocMatcher.isInvalidPageInput(pageNumber) }
     }
 
     @State private var entries: [ImportTocEntry] = []
@@ -40,7 +47,17 @@ struct TocReviewSections: View {
     @State private var errorMessage: String?
 
     private var includedCount: Int {
-        rows.filter { $0.include && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        rows.filter { $0.include && !$0.alreadyCreated && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    }
+
+    /// Included rows whose page field is non-empty but not a valid page.
+    private var invalidPageCount: Int {
+        rows.filter { $0.include && !$0.alreadyCreated && $0.hasInvalidPage }.count
+    }
+
+    /// Deterministic per (entry, cookbook) so a retried approve can't double up.
+    private static func placeholderId(entryId: String, collectionId: String) -> String {
+        ImportSaver.stableUUID("toc|\(entryId)|\(collectionId)")
     }
 
     var body: some View {
@@ -77,19 +94,30 @@ struct TocReviewSections: View {
                             Button {
                                 row.include.toggle()
                             } label: {
-                                Image(systemName: row.include ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(row.include ? Color.accentColor : Color.secondary)
+                                Image(systemName: row.include && !row.alreadyCreated ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(row.include && !row.alreadyCreated ? Color.accentColor : Color.secondary)
                             }
                             .buttonStyle(.borderless)
+                            .disabled(row.alreadyCreated)
                             .accessibilityLabel(row.include ? "Exclude \(row.title)" : "Include \(row.title)")
                             TextField("Title", text: $row.title)
+                                .disabled(row.alreadyCreated)
                             TextField("p.", text: $row.pageNumber)
                                 .frame(width: 52)
                                 .multilineTextAlignment(.trailing)
+                                .foregroundStyle(row.hasInvalidPage ? Color.red : Color.primary)
+                                .disabled(row.alreadyCreated)
                                 #if os(iOS)
                                 .keyboardType(.numberPad)
                                 #endif
-                            if let existing = row.existingTitle {
+                            if row.alreadyCreated {
+                                Text("created")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.18), in: Capsule())
+                                    .help("A placeholder for this entry is already in the cookbook")
+                            } else if let existing = row.existingTitle {
                                 Text("exists")
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 6)
@@ -112,7 +140,12 @@ struct TocReviewSections: View {
                                   systemImage: "checkmark.circle.fill")
                         }
                     }
-                    .disabled(isWorking || includedCount == 0 || collectionSelection.isEmpty)
+                    .disabled(isWorking || includedCount == 0 || collectionSelection.isEmpty || invalidPageCount > 0)
+                    if invalidPageCount > 0 {
+                        Text("Fix \(invalidPageCount) page number\(invalidPageCount == 1 ? "" : "s") — use a whole number like 42, or leave it blank.")
+                            .font(.footnote)
+                            .foregroundStyle(Color.red)
+                    }
                     if item.status != .reviewed {
                         Button("Mark Reviewed Without Creating") { markReviewed(created: 0) }
                             .disabled(isWorking)
@@ -159,32 +192,67 @@ struct TocReviewSections: View {
         let candidates = (try? model.repository?.listRecipeCards(collectionId: collectionSelection))?
             .map { TocMatchCandidate(id: $0.id, title: $0.title, hasContent: $0.hasContent) } ?? []
         rows = entries.map { e in
-            let existing = collectionSelection.isEmpty ? nil : TocMatcher.existingMatch(for: e.title, in: candidates)
+            let created = !collectionSelection.isEmpty && placeholderExists(entryId: e.id, collectionId: collectionSelection)
+            let existing = collectionSelection.isEmpty || created ? nil : TocMatcher.existingMatch(for: e.title, in: candidates)
             return Row(
                 id: e.id, title: e.title, pageNumber: e.pageNumber.map(String.init) ?? "",
-                include: existing == nil, existingTitle: existing?.title
+                include: existing == nil && !created, existingTitle: existing?.title, alreadyCreated: created
             )
         }
     }
 
+    /// Whether this entry's deterministic placeholder id is already a live
+    /// recipe (whatever it contains now). Unreadable counts as existing, so a
+    /// database error can never turn into an overwrite.
+    private func placeholderExists(entryId: String, collectionId: String) -> Bool {
+        guard let repo = model.repository else { return true }
+        let id = Self.placeholderId(entryId: entryId, collectionId: collectionId)
+        do {
+            guard let record = try repo.fetchRecipeRecord(id: id) else { return false }
+            return !record.deleted
+        } catch {
+            return true
+        }
+    }
+
+    /// Select All only ticks lines that aren't already in the cookbook —
+    /// neither created by an earlier approve nor a fuzzy title match.
     private func setAll(_ include: Bool) {
-        for i in rows.indices { rows[i].include = include }
+        for i in rows.indices {
+            rows[i].include = include && !rows[i].alreadyCreated && rows[i].existingTitle == nil
+        }
     }
 
     private func approve() {
         let collectionId = collectionSelection
         guard !collectionId.isEmpty, !isWorking else { return }
+        guard invalidPageCount == 0 else {
+            errorMessage = "Fix the highlighted page numbers before approving."
+            return
+        }
+        guard let repo = model.repository else {
+            errorMessage = ImportSaveError.noLibrary.localizedDescription
+            return
+        }
         let bookTitle = model.collectionSummaries.first { $0.id == collectionId }?.title
         isWorking = true
         errorMessage = nil
         var created = 0
+        var skipped = 0
         do {
             for row in rows {
                 let title = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard row.include, !title.isEmpty else { continue }
-                // Stable per (entry, cookbook) so a retried approve can't double up.
+                guard row.include, !row.alreadyCreated, !title.isEmpty else { continue }
+                let id = Self.placeholderId(entryId: row.id, collectionId: collectionId)
+                // Insert-only: re-read right before writing. If the
+                // placeholder already exists — and especially if OCR has
+                // since filled it in — never save an empty recipe over it.
+                if let existing = try repo.fetchRecipeRecord(id: id), !existing.deleted {
+                    skipped += 1
+                    continue
+                }
                 let recipe = Recipe(
-                    id: ImportSaver.stableUUID("toc|\(row.id)|\(collectionId)"),
+                    id: id,
                     title: title,
                     bookTitle: bookTitle,
                     pageNumbers: TocMatcher.parsePage(row.pageNumber).map { [$0] },
@@ -199,6 +267,7 @@ struct TocReviewSections: View {
             errorMessage = "Couldn't create placeholders: \(importErrorMessage(error))"
             return
         }
+        if skipped > 0 { deriveRows() }
         ImportSaver.syncSoon(model: model)
         isWorking = false
         markReviewed(created: created)
@@ -206,13 +275,14 @@ struct TocReviewSections: View {
 
     private func markReviewed(created: Int) {
         let collectionId = collectionSelection.isEmpty ? nil : collectionSelection
-        let itemId = item.id
+        let current = item
         isWorking = true
         errorMessage = nil
         Task {
             defer { isWorking = false }
             do {
-                try await model.supabaseClient.markImportItemReviewed(itemId: itemId, assignedCollectionId: collectionId)
+                // Revision-checked: never forces a re-claimed / reset page to REVIEWED.
+                try await model.supabaseClient.markImportItemReviewed(current, assignedCollectionId: collectionId)
                 onApproved(created)
             } catch {
                 errorMessage = created > 0
@@ -374,13 +444,14 @@ struct NotesReviewSections: View {
         }
         note = updated
         ImportSaver.syncSoon(model: model)
-        let itemId = item.id
+        let current = item
         isWorking = true
         errorMessage = nil
         Task {
             defer { isWorking = false }
             do {
-                try await model.supabaseClient.markImportItemReviewed(itemId: itemId, assignedCollectionId: collectionId)
+                // Revision-checked: never forces a re-claimed / reset page to REVIEWED.
+                try await model.supabaseClient.markImportItemReviewed(current, assignedCollectionId: collectionId)
                 infoMessage = "Saved to the cookbook's notes."
                 onSaved()
             } catch {

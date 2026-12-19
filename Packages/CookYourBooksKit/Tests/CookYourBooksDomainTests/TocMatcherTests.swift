@@ -87,6 +87,26 @@ struct TocMatcherTests {
         #expect(TocMatcher.resolveTarget(draftTitle: "garam masala", candidates: ranked)?.id == "exact")
     }
 
+    @Test("resolveTarget(placeholdersOnly:) never folds into a recipe with content")
+    func resolvePlaceholdersOnly() {
+        let candidates = [
+            TocMatchCandidate(id: "full", title: "Pancakes", hasContent: true),
+            TocMatchCandidate(id: "ph", title: "Pancakes", hasContent: false),
+        ]
+        #expect(TocMatcher.resolveTarget(draftTitle: "Pancakes", candidates: candidates, placeholdersOnly: true)?.id == "ph")
+        // With the placeholder used up, the full recipe is NOT a fallback target.
+        #expect(TocMatcher.resolveTarget(
+            draftTitle: "Pancakes", candidates: candidates, excluding: ["ph"], placeholdersOnly: true) == nil)
+        // A better-scoring full recipe can't outrank a placeholder either.
+        let ranked = [
+            TocMatchCandidate(id: "near", title: "Garam Masalla", hasContent: false),
+            TocMatchCandidate(id: "exact", title: "Garam Masala", hasContent: true),
+        ]
+        #expect(TocMatcher.resolveTarget(draftTitle: "garam masala", candidates: ranked, placeholdersOnly: true)?.id == "near")
+        #expect(TocMatcher.resolveTarget(
+            draftTitle: "Garam Masala", candidates: [candidates[0]], placeholdersOnly: true) == nil)
+    }
+
     @Test("parsePage mirrors Number(x) > 0")
     func parsePage() {
         #expect(TocMatcher.parsePage("12") == 12)
@@ -95,5 +115,23 @@ struct TocMatcherTests {
         #expect(TocMatcher.parsePage("0") == nil)
         #expect(TocMatcher.parsePage("-3") == nil)
         #expect(TocMatcher.parsePage("p. 4") == nil)
+    }
+
+    @Test("parsePage rejects overflowing, fractional and out-of-range input without trapping")
+    func parsePageOverflow() {
+        #expect(TocMatcher.parsePage("1e100") == nil)
+        #expect(TocMatcher.parsePage("1e30") == nil)
+        #expect(TocMatcher.parsePage("0.5") == nil)
+        #expect(TocMatcher.parsePage("3.7") == nil)
+        #expect(TocMatcher.parsePage("99999999999999999999999") == nil)
+        #expect(TocMatcher.parsePage("2147483648") == nil)
+        #expect(TocMatcher.parsePage("2147483647") == 2_147_483_647)
+        #expect(TocMatcher.parsePage("inf") == nil)
+        #expect(TocMatcher.parsePage("nan") == nil)
+        #expect(TocMatcher.isInvalidPageInput("") == false)
+        #expect(TocMatcher.isInvalidPageInput("  ") == false)
+        #expect(TocMatcher.isInvalidPageInput("12") == false)
+        #expect(TocMatcher.isInvalidPageInput("1e100") == true)
+        #expect(TocMatcher.isInvalidPageInput("abc") == true)
     }
 }

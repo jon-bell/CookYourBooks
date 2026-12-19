@@ -546,7 +546,7 @@ public enum ImportGroupingModel {
     /// Page `i` joining its predecessor removes split `i - 1`. Leading `true` is ignored.
     public static func initialRemovedSplits(joinsPrevious: [Bool]) -> Set<Int> {
         var splits: Set<Int> = []
-        for i in 1..<joinsPrevious.count where joinsPrevious[i] {
+        for i in joinsPrevious.indices.dropFirst() where joinsPrevious[i] {
             splits.insert(i - 1)
         }
         return splits
@@ -582,6 +582,29 @@ public enum ImportGroupingModel {
 
     public static func buildFinalizePayload(_ groups: [[ImportItem]]) -> [[String]] {
         groups.map { $0.map(\.id) }
+    }
+
+    /// Whether `absorbing` may be folded into another item by
+    /// `import_merge_items`. That RPC moves only each absorbed item's primary
+    /// `storage_path`, so an item that already carries continuation pages
+    /// (`extraStoragePaths`) would lose them — it has to be ungrouped first.
+    public static func canAbsorb(_ absorbing: [ImportItem]) -> Bool {
+        absorbing.allSatisfy { $0.extraStoragePaths.isEmpty }
+    }
+
+    /// Whether `import_split_item` can safely ungroup `leader`. The RPC only
+    /// revives existing `DISCARDED` rows for the continuation pages and then
+    /// clears `extra_storage_paths` unconditionally, so every extra path must
+    /// have a matching discarded row in the batch — otherwise (older native
+    /// uploads that never had per-page rows) Ungroup would drop those pages.
+    public static func canUngroup(_ leader: ImportItem, batchItems: [ImportItem]) -> Bool {
+        guard !leader.extraStoragePaths.isEmpty else { return false }
+        let discardedPaths = Set(
+            batchItems
+                .filter { $0.id != leader.id && $0.batchId == leader.batchId && $0.status == .discarded }
+                .map(\.storagePath)
+        )
+        return leader.extraStoragePaths.allSatisfy(discardedPaths.contains)
     }
 }
 
@@ -1344,7 +1367,12 @@ extension SupabaseClient {
     /// then the household's shared config, then own prefs / any key. Nil means
     /// nothing is configured (show onboarding). `fallback` is the device-local
     /// "Fallback model" setting (web keeps it in localStorage).
-    public func getEffectiveOcrConfig(fallback: SavedOcrModel? = nil) async throws -> OcrBatchConfig? {
+    ///
+    /// `fallbackDisabled` is the user's explicit "None" choice for that
+    /// setting: the snapshot then carries no fallback at all. Without it a nil
+    /// `fallback` means "unset" and resolves to the GPT-5.4 default, which
+    /// would silently re-enable a fallback the user turned off.
+    public func getEffectiveOcrConfig(fallback: SavedOcrModel? = nil, fallbackDisabled: Bool = false) async throws -> OcrBatchConfig? {
         async let prefsData = try? restSelect(table: "user_ocr_prefs", queryItems: [
             URLQueryItem(name: "select", value: "provider,model,prompt,updated_at"),
         ])
@@ -1357,9 +1385,9 @@ extension SupabaseClient {
         func own(provider: String, model: String, endpoint: String? = nil, prompt: String?, isConfigured: Bool = true) -> OcrBatchConfig {
             OcrBatchConfig(
                 provider: provider, model: model, endpoint: endpoint, prompt: prompt,
-                fallbackProvider: fallback?.provider.rawValue ?? OcrProvider.openaiCompatible.rawValue,
-                fallbackModel: fallback?.model ?? "gpt-5.4",
-                fallbackEndpoint: fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
+                fallbackProvider: fallbackDisabled ? nil : (fallback?.provider.rawValue ?? OcrProvider.openaiCompatible.rawValue),
+                fallbackModel: fallbackDisabled ? nil : (fallback?.model ?? "gpt-5.4"),
+                fallbackEndpoint: fallbackDisabled ? nil : fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
                 keyOwnerId: nil, source: .own, isConfigured: isConfigured
             )
         }
@@ -1410,16 +1438,21 @@ extension SupabaseClient {
     }
 
     /// Overwrite a page's stored full + thumb JPEGs in place (used after rotating a page).
+    /// The thumbnail goes first: it is derived from the full image, so if the
+    /// full upload then fails the stored full is still the original and a
+    /// retry (re-download → rotate → replace) converges. Uploading the full
+    /// first would leave a rotated full behind a stale thumb, and a retry
+    /// would rotate it twice.
     public func replaceImportItemImage(
         storagePath: String,
         thumbPath: String?,
         fullJpeg: Data,
         thumbJpeg: Data
     ) async throws {
-        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
         if let thumbPath, !thumbPath.isEmpty {
             try await storageUpload(bucket: Self.importsBucket, path: thumbPath, data: thumbJpeg, contentType: "image/jpeg", upsert: true)
         }
+        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
     }
 
     // MARK: Grouping & Reorganize
@@ -1459,7 +1492,23 @@ extension SupabaseClient {
         ])
     }
 
+    /// Validated `import_merge_items`: refuses to absorb an item that is
+    /// already a multi-page group. The RPC only carries each absorbed item's
+    /// `storage_path` across, so absorbing `B+C` would silently drop `C` from
+    /// OCR — the user must Ungroup it first.
+    public func mergeImportItems(primary: ImportItem, absorbing: [ImportItem]) async throws {
+        guard ImportGroupingModel.canAbsorb(absorbing) else {
+            throw ImportFunctionError(
+                code: "GROUPED_ITEM",
+                message: "One of these pages is already grouped with other pages. Ungroup it before merging."
+            )
+        }
+        try await mergeImportItems(primaryId: primary.id, absorbIds: absorbing.map(\.id))
+    }
+
     /// `import_merge_items`: absorb continuation items into `primaryId` and re-OCR together.
+    /// Prefer `mergeImportItems(primary:absorbing:)`, which validates that no
+    /// absorbed item carries its own continuation pages.
     public func mergeImportItems(primaryId: String, absorbIds: [String]) async throws {
         guard !absorbIds.isEmpty else { return }
         try await importRPC("import_merge_items", [
@@ -1569,8 +1618,10 @@ extension SupabaseClient {
 
     /// Accept draft(s) that were saved locally as `recipeIds`: append to
     /// `created_recipe_ids`, drop the promoted drafts, and mark REVIEWED once
-    /// no drafts remain.
-    public func markImportItemAccepted(_ item: ImportItem, acceptedDraftIndices: Set<Int>, recipeIds: [String]) async throws {
+    /// no drafts remain. Returns the post-accept row (its `updatedAt` is the
+    /// revision an Undo must match).
+    @discardableResult
+    public func markImportItemAccepted(_ item: ImportItem, acceptedDraftIndices: Set<Int>, recipeIds: [String]) async throws -> ImportItem {
         guard item.status == .ocrDone, !acceptedDraftIndices.isEmpty,
               acceptedDraftIndices.count == recipeIds.count,
               acceptedDraftIndices.allSatisfy(item.recipeDrafts.indices.contains)
@@ -1587,7 +1638,7 @@ extension SupabaseClient {
         var query = [
             URLQueryItem(name: "id", value: "eq.\(item.id)"),
             URLQueryItem(name: "status", value: "eq.OCR_DONE"),
-            URLQueryItem(name: "select", value: "id"),
+            URLQueryItem(name: "select", value: "*"),
         ]
         if let revision = item.updatedAt {
             query.append(URLQueryItem(name: "updated_at", value: "eq.\(revision)"))
@@ -1596,9 +1647,40 @@ extension SupabaseClient {
         let response = try await send(method: "PATCH", url: url, extraHeaders: ["Prefer": "return=representation"],
                                       body: JSONSerialization.data(withJSONObject: payload), requireAuth: true)
         let changed: [ImportItem] = try decodeRows(response.body)
-        guard !changed.isEmpty else {
+        guard let updated = changed.first else {
             throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it before reviewing again.")
         }
+        return updated
+    }
+
+    /// Revision-checked PATCH on one `import_items` row: matches `id`, the
+    /// expected status set and (when known) the exact `updated_at`, asks for
+    /// the changed row back, and throws `REVIEW_CHANGED` when nothing matched
+    /// — a `return=minimal` update would report a 0-row no-op as success.
+    private func conditionalImportItemPatch(
+        itemId: String, statuses: [ImportItemStatus], updatedAt: String?, payload: [String: Any]
+    ) async throws -> ImportItem {
+        var query = [
+            URLQueryItem(name: "id", value: "eq.\(itemId)"),
+            URLQueryItem(
+                name: "status",
+                value: statuses.count == 1
+                    ? "eq.\(statuses[0].rawValue)"
+                    : "in.(\(statuses.map(\.rawValue).joined(separator: ",")))"
+            ),
+        ]
+        if let updatedAt { query.append(URLQueryItem(name: "updated_at", value: "eq.\(updatedAt)")) }
+        query.append(URLQueryItem(name: "select", value: "*"))
+        let url = Self.restURL(base: config.url, path: "rest/v1/import_items", queryItems: query)
+        let response = try await send(
+            method: "PATCH", url: url, extraHeaders: ["Prefer": "return=representation"],
+            body: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), requireAuth: true
+        )
+        let changed: [ImportItem] = try decodeRows(response.body)
+        guard let updated = changed.first else {
+            throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it and try again.")
+        }
+        return updated
     }
 
     public func discardImportItem(itemId: String) async throws {
@@ -1924,8 +2006,8 @@ extension SupabaseClient {
             URLQueryItem(name: "order", value: "page_number.asc.nullslast,title.asc,id.asc"),
         ]
         if let itemId { q.append(URLQueryItem(name: "item_id", value: "eq.\(itemId)")) }
-        let data = try await restSelect(table: "import_toc_entries", queryItems: q)
-        return try JSONDecoder().decode([ImportTocEntry].self, from: data)
+        // Paginated: a whole-batch read can exceed PostgREST's 1,000-row cap.
+        return try await listImportRows(table: "import_toc_entries", query: q)
     }
 
     /// The note the worker auto-filed for a NOTES page (`import_complete_notes`
@@ -1958,9 +2040,37 @@ extension SupabaseClient {
     }
 
     /// Close out a ToC / notes page: REVIEWED, remembering the chosen cookbook.
-    public func markImportItemReviewed(itemId: String, assignedCollectionId: String?) async throws {
-        try await updateImportItemReview(itemId: itemId, status: .reviewed, assignedCollectionId: assignedCollectionId)
+    /// Only moves the row out of a reviewable status (`OCR_DONE`, or an
+    /// already-`REVIEWED` page being re-filed) at the exact revision the user
+    /// was looking at, so a page that was reset to `PENDING` or re-claimed by
+    /// the worker meanwhile is never forced to `REVIEWED`. Throws
+    /// `REVIEW_CHANGED` when the row moved on.
+    @discardableResult
+    public func markImportItemReviewed(
+        itemId: String, assignedCollectionId: String?,
+        expectedStatus: ImportItemStatus, expectedUpdatedAt: String?
+    ) async throws -> ImportItem {
+        guard Self.reviewableStatuses.contains(expectedStatus) else {
+            throw ImportFunctionError(code: "INVALID_REVIEW", message: "This page isn't ready for review yet.")
+        }
+        var payload: [String: Any] = ["status": ImportItemStatus.reviewed.rawValue]
+        if let assignedCollectionId { payload["assigned_collection_id"] = assignedCollectionId }
+        return try await conditionalImportItemPatch(
+            itemId: itemId, statuses: [expectedStatus], updatedAt: expectedUpdatedAt, payload: payload
+        )
     }
+
+    /// Convenience over `markImportItemReviewed(itemId:…)` for a loaded row.
+    @discardableResult
+    public func markImportItemReviewed(_ item: ImportItem, assignedCollectionId: String?) async throws -> ImportItem {
+        try await markImportItemReviewed(
+            itemId: item.id, assignedCollectionId: assignedCollectionId,
+            expectedStatus: item.status, expectedUpdatedAt: item.updatedAt
+        )
+    }
+
+    /// Statuses a client may move to `REVIEWED`.
+    public static let reviewableStatuses: Set<ImportItemStatus> = [.ocrDone, .reviewed]
 
     /// Inline batch rename (web `updateBatch({ name })`).
     public func renameImportBatch(batchId: String, name: String) async throws {
@@ -1999,21 +2109,27 @@ extension SupabaseClient {
     }
 
     /// Undo an auto-accept: put the drafts and created ids back and re-open the
-    /// item for review. Only moves REVIEWED/OCR_DONE rows back to OCR_DONE, so a
-    /// page the worker has since re-claimed is never clobbered.
-    public func restoreImportItemAfterUndo(itemId: String, drafts: [ImportRecipeDraft], createdRecipeIds: [String]) async throws {
+    /// item for review. Requires the exact post-accept row — `acceptedStatus`
+    /// and `acceptedUpdatedAt` as returned by `markImportItemAccepted` — so a
+    /// later manual accept, a fresh OCR pass, or another device's change is
+    /// never overwritten with the stale snapshot. Throws `REVIEW_CHANGED` when
+    /// the row no longer matches; callers must run this BEFORE touching the
+    /// promoted local recipes.
+    @discardableResult
+    public func restoreImportItemAfterUndo(
+        itemId: String, drafts: [ImportRecipeDraft], createdRecipeIds: [String],
+        acceptedStatus: ImportItemStatus, acceptedUpdatedAt: String?
+    ) async throws -> ImportItem {
+        guard acceptedStatus == .reviewed || acceptedStatus == .ocrDone else {
+            throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it and try again.")
+        }
         let payload: [String: Any] = [
             "parsed_drafts_json": try JSONSerialization.jsonObject(with: JSONEncoder().encode(drafts)),
             "created_recipe_ids": createdRecipeIds,
             "status": ImportItemStatus.ocrDone.rawValue,
         ]
-        try await restUpdate(
-            table: "import_items",
-            filterQuery: [
-                URLQueryItem(name: "id", value: "eq.\(itemId)"),
-                URLQueryItem(name: "status", value: "in.(REVIEWED,OCR_DONE)"),
-            ],
-            jsonBody: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return try await conditionalImportItemPatch(
+            itemId: itemId, statuses: [acceptedStatus], updatedAt: acceptedUpdatedAt, payload: payload
         )
     }
 }

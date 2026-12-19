@@ -104,6 +104,22 @@ struct OcrSetupGuideRows: View {
             do {
                 try await client.setOcrKey(provider: .gemini, rawKey: trimmed)
                 key = ""
+                // Saving a key doesn't change existing OCR preferences: prefs
+                // that still point at e.g. an OpenAI-compatible provider with
+                // no key keep importing disabled. Verify, and if needed point
+                // the prefs at Gemini (keeping any custom prompt) before
+                // reporting success.
+                var cfg = try await client.getEffectiveOcrConfig()
+                if cfg?.isConfigured != true {
+                    try await client.setUserOcrPrefs(
+                        provider: .gemini, model: OcrProvider.gemini.defaultModel, prompt: cfg?.prompt ?? ""
+                    )
+                    cfg = try await client.getEffectiveOcrConfig()
+                }
+                guard cfg?.isConfigured == true else {
+                    errorMessage = "Your key is saved, but importing still isn't set up. Open Advanced setup to choose Gemini as your provider."
+                    return
+                }
                 done = true
                 onConfigured()
             } catch {

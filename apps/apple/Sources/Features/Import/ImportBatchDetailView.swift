@@ -21,7 +21,12 @@ struct ImportBatchDetailView: View {
     @State private var fallbackCollectionId = ""
     @State private var isLoading = false
     @State private var isWorking = false
-    @State private var errorMessage: String?
+    /// Last `load()` failure; cleared by the next successful refresh.
+    @State private var loadError: String?
+    /// Last user-initiated operation failure. Kept separate from `loadError`
+    /// so the automatic refresh after a failed merge / accept / Undo (and the
+    /// background poll) can't wipe it before the user reads it.
+    @State private var operationError: String?
     @State private var infoMessage: String?
 
     // Board tools
@@ -36,12 +41,18 @@ struct ImportBatchDetailView: View {
     @State private var confirmClearStorage = false
     @State private var autoAccepted: [AutoAcceptedEntry] = []
 
-    /// One item's auto-accept, retained so Undo can fully reverse it.
+    /// One item's auto-accept, retained so Undo can fully reverse it — but
+    /// only while nothing has changed since: `acceptedStatus` /
+    /// `acceptedUpdatedAt` pin the post-accept server row, and
+    /// `recipeRevisions` pins each promoted local recipe's `updatedAt`.
     struct AutoAcceptedEntry {
         let itemId: String
         let outcomes: [ImportSaver.PromoteOutcome]
         let prevDrafts: [ImportRecipeDraft]
         let prevCreatedRecipeIds: [String]
+        let acceptedStatus: ImportItemStatus
+        let acceptedUpdatedAt: String?
+        var recipeRevisions: [String: Int64]
     }
 
     init(batchId: String, initialBatch: ImportBatch? = nil, initialMessage: String? = nil) {
@@ -195,7 +206,10 @@ struct ImportBatchDetailView: View {
                 }
             }
             if let infoMessage { Label(infoMessage, systemImage: "info.circle").font(.footnote) }
-            if let errorMessage { Label(errorMessage, systemImage: "exclamationmark.triangle").foregroundStyle(Color.red).font(.footnote) }
+            if let operationError { Label(operationError, systemImage: "exclamationmark.triangle").foregroundStyle(Color.red).font(.footnote) }
+            if let loadError, loadError != operationError {
+                Label(loadError, systemImage: "exclamationmark.triangle").foregroundStyle(Color.red).font(.footnote)
+            }
             if !activeItems.isEmpty && awaitingGroupingCount == 0 {
                 NavigationLink {
                     ImportGroupingView(
@@ -339,11 +353,15 @@ struct ImportBatchDetailView: View {
             } label: {
                 Label("Merge \(selected.count) Pages into One Item", systemImage: "rectangle.stack.badge.plus")
             }
-            .disabled(isWorking || selected.count < 2)
+            .disabled(isWorking || selected.count < 2 || mergeBlockedByGroupedItem)
         } footer: {
-            Text(selected.count == 1
-                 ? "Select one more page to merge them into one recipe."
-                 : "Merge when a recipe spans a page break and OCR split it in two.")
+            if mergeBlockedByGroupedItem {
+                Text("A selected page is already grouped with other pages. Ungroup it in Organize first — merging it would drop its continuation pages.")
+            } else {
+                Text(selected.count == 1
+                     ? "Select one more page to merge them into one recipe."
+                     : "Merge when a recipe spans a page break and OCR split it in two.")
+            }
         }
     }
 
@@ -439,6 +457,17 @@ struct ImportBatchDetailView: View {
         readyItems.contains { targetCollection(for: $0) == nil }
     }
 
+    /// The pages a merge would absorb (all but the lowest page index).
+    private var mergeAbsorbed: [ImportItem] {
+        Array(items.filter { selected.contains($0.id) }.sorted { $0.pageIndex < $1.pageIndex }.dropFirst())
+    }
+
+    /// `import_merge_items` only carries an absorbed item's primary image, so
+    /// absorbing an already-grouped item would silently drop its continuations.
+    private var mergeBlockedByGroupedItem: Bool {
+        !ImportGroupingModel.canAbsorb(mergeAbsorbed)
+    }
+
     private var mergeConfirmTitle: String {
         let chosen = items.filter { selected.contains($0.id) }.sorted { $0.pageIndex < $1.pageIndex }
         guard let primary = chosen.first, chosen.count >= 2 else { return "Merge pages?" }
@@ -480,9 +509,9 @@ struct ImportBatchDetailView: View {
             attempts = Dictionary(grouping: list, by: \.itemId)
             let live = Set(fetchedItems.filter { $0.status != .discarded }.map(\.id))
             selected.formIntersection(live)
-            errorMessage = nil
+            loadError = nil
         } catch {
-            if !Task.isCancelled { errorMessage = importErrorMessage(error) }
+            if !Task.isCancelled { loadError = importErrorMessage(error) }
         }
     }
 
@@ -522,7 +551,7 @@ struct ImportBatchDetailView: View {
 
     private func retryFailures() {
         runWork {
-            let cfg = try? await model.supabaseClient.getEffectiveOcrConfig(fallback: FallbackModelPrefs.load().resolved)
+            let cfg = try? await model.supabaseClient.effectiveOcrConfigWithDeviceFallback()
             let n = try await model.supabaseClient.retryFailures(batchId: batchId, config: cfg)
             infoMessage = "Re-OCR queued for \(n) page\(n == 1 ? "" : "s")."
         }
@@ -543,10 +572,11 @@ struct ImportBatchDetailView: View {
     private func mergeSelected() {
         let chosen = items.filter { selected.contains($0.id) }.sorted { $0.pageIndex < $1.pageIndex }
         guard let primary = chosen.first, chosen.count >= 2 else { return }
-        let absorb = chosen.dropFirst().map(\.id)
+        let absorb = Array(chosen.dropFirst())
         runWork {
             let client = model.supabaseClient
-            try await client.mergeImportItems(primaryId: primary.id, absorbIds: Array(absorb))
+            // Validated: rejects absorbing an item that has its own continuations.
+            try await client.mergeImportItems(primary: primary, absorbing: absorb)
             try? await client.kickOcr(batchId: batchId)
             selected = []
             selecting = false
@@ -565,11 +595,15 @@ struct ImportBatchDetailView: View {
         let ready = readyItems
         runWork {
             var promoted: [(item: ImportItem, recipeIds: [String])] = []
+            // Batch-wide: two pages must never resolve to the same recipe.
+            var claimed = Set(autoAccepted.flatMap { $0.outcomes.map(\.recipeId) })
             for item in ready {
                 guard let collectionId = targetCollection(for: item) ?? (fallbackCollectionId.isEmpty ? nil : fallbackCollectionId) else { continue }
                 var ids: [String] = []
                 for index in item.recipeDrafts.indices {
-                    ids.append(try ImportSaver.promote(item, index: index, model: model, collectionId: collectionId, excluding: Set(ids)))
+                    let id = try ImportSaver.promote(item, index: index, model: model, collectionId: collectionId, excluding: claimed)
+                    ids.append(id)
+                    claimed.insert(id)
                 }
                 promoted.append((item, ids))
             }
@@ -592,72 +626,124 @@ struct ImportBatchDetailView: View {
     private func autoAcceptClean() {
         let candidates = autoAcceptCandidates
         runWork {
+            guard let repo = model.repository else { throw ImportSaveError.noLibrary }
             var promoted: [(item: ImportItem, indices: [Int], outcomes: [ImportSaver.PromoteOutcome])] = []
+            // Batch-wide (and across earlier, still-undoable auto-accepts):
+            // two pages never fold into the same recipe, so every Undo
+            // snapshot is the recipe's true pre-accept state.
+            var claimed = Set(autoAccepted.flatMap { $0.outcomes.map(\.recipeId) })
             for c in candidates {
                 var outcomes: [ImportSaver.PromoteOutcome] = []
                 for index in c.indices {
-                    outcomes.append(try ImportSaver.promoteDetailed(
-                        c.item, index: index, model: model, collectionId: c.collectionId,
-                        excluding: Set(outcomes.map(\.recipeId))
-                    ))
+                    let outcome = try ImportSaver.promoteDetailed(
+                        c.item, index: index, model: model, collectionId: c.collectionId, excluding: claimed
+                    )
+                    outcomes.append(outcome)
+                    claimed.insert(outcome.recipeId)
                 }
                 promoted.append((c.item, c.indices, outcomes))
             }
             guard !promoted.isEmpty else { return }
             try await ImportSaver.syncBeforeReview(model: model)
             for entry in promoted {
-                try await model.supabaseClient.markImportItemAccepted(
+                let accepted = try await model.supabaseClient.markImportItemAccepted(
                     entry.item, acceptedDraftIndices: Set(entry.indices), recipeIds: entry.outcomes.map(\.recipeId)
                 )
+                // Pin each promoted recipe's local revision now (after the
+                // sync), so Undo can tell whether it was edited since.
+                var revisions: [String: Int64] = [:]
+                for outcome in entry.outcomes {
+                    if let record = try repo.fetchRecipeRecord(id: outcome.recipeId) { revisions[outcome.recipeId] = record.updatedAt }
+                }
                 autoAccepted.append(AutoAcceptedEntry(
                     itemId: entry.item.id, outcomes: entry.outcomes,
-                    prevDrafts: entry.item.recipeDrafts, prevCreatedRecipeIds: entry.item.createdRecipeIds
+                    prevDrafts: entry.item.recipeDrafts, prevCreatedRecipeIds: entry.item.createdRecipeIds,
+                    acceptedStatus: accepted.status, acceptedUpdatedAt: accepted.updatedAt,
+                    recipeRevisions: revisions
                 ))
             }
             infoMessage = nil
         }
     }
 
-    /// Reverse each auto-accept: delete recipes it created (restoring any
-    /// placeholder it overwrote) and put the page back in review.
+    /// Reverse each auto-accept, newest first: put the page back in review
+    /// (revision-checked, server first) and only then delete the recipes it
+    /// created / restore any placeholder it overwrote. Refuses — keeping the
+    /// entry — when the page or any of its recipes changed since the accept,
+    /// so Undo can never destroy a later edit or a sibling's acceptance.
     private func undoAutoAccepts() {
         let entries = autoAccepted
         guard !entries.isEmpty else { return }
         runWork {
             guard let repo = model.repository else { throw ImportSaveError.noLibrary }
             var remaining = entries
-            for entry in entries {
-                for outcome in entry.outcomes {
+            defer {
+                autoAccepted = remaining
+                model.refreshOutboxCount()
+            }
+            // Reverse both the entries and each entry's outcomes, so
+            // overlapping snapshots unwind back to the original state.
+            for entry in entries.reversed() {
+                try Self.verifyUnchanged(entry, repo: repo)
+                try await model.supabaseClient.restoreImportItemAfterUndo(
+                    itemId: entry.itemId, drafts: entry.prevDrafts, createdRecipeIds: entry.prevCreatedRecipeIds,
+                    acceptedStatus: entry.acceptedStatus, acceptedUpdatedAt: entry.acceptedUpdatedAt
+                )
+                // The server row is back in review, so this entry can't be
+                // undone again whatever happens locally. Re-check (a pull may
+                // have landed during the await) before touching recipes.
+                remaining.removeLast()
+                try Self.verifyUnchanged(entry, repo: repo)
+                for outcome in entry.outcomes.reversed() {
                     if let replaced = outcome.replaced {
                         try repo.saveRecipe(replaced, collectionId: outcome.collectionId)
                     } else {
                         try repo.deleteRecipe(id: outcome.recipeId)
                     }
                 }
-                try await model.supabaseClient.restoreImportItemAfterUndo(
-                    itemId: entry.itemId, drafts: entry.prevDrafts, createdRecipeIds: entry.prevCreatedRecipeIds
-                )
-                remaining.removeFirst()
-                autoAccepted = remaining
             }
-            model.refreshOutboxCount()
             ImportSaver.syncSoon(model: model)
             infoMessage = "Undid the auto-accept — those pages are back in Ready."
+        }
+    }
+
+    /// Throws `UndoError.recipeChanged` when a promoted recipe was edited,
+    /// deleted, or moved since the auto-accept.
+    private static func verifyUnchanged(_ entry: AutoAcceptedEntry, repo: LibraryRepository) throws {
+        for outcome in entry.outcomes {
+            guard let record = try repo.fetchRecipeRecord(id: outcome.recipeId),
+                  !record.deleted, record.collectionId == outcome.collectionId,
+                  let pinned = entry.recipeRevisions[outcome.recipeId], record.updatedAt == pinned
+            else { throw UndoError.recipeChanged(title: (try? repo.fetchRecipeRecord(id: outcome.recipeId))?.title) }
+        }
+    }
+
+    enum UndoError: LocalizedError {
+        case recipeChanged(title: String?)
+
+        var errorDescription: String? {
+            switch self {
+            case .recipeChanged(let title):
+                "\(title.map { "“\($0)”" } ?? "An auto-accepted recipe") changed after it was accepted, so Undo stopped to keep your edits. Pages already undone stay in Ready."
+            }
         }
     }
 
     private func runWork(_ op: @escaping @MainActor () async throws -> Void) {
         guard !isWorking else { return }
         isWorking = true
-        errorMessage = nil
+        operationError = nil
         Task {
             defer { isWorking = false }
             do {
                 try await op()
                 await load()
             } catch {
-                errorMessage = importErrorMessage(error)
+                let message = importErrorMessage(error)
+                // Refresh first, then surface the operation's own error so
+                // the reload can't clear it.
                 await load()
+                operationError = message
             }
         }
     }
@@ -694,15 +780,23 @@ struct BatchFallbackSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Provider", selection: $provider) {
+                    // The reset lives in the binding's setter (a user pick in
+                    // this Picker) rather than `onChange(of: provider)`, so a
+                    // saved-model pick can set provider + model + named
+                    // endpoint together without the endpoint being wiped.
+                    Picker("Provider", selection: Binding(
+                        get: { provider },
+                        set: { value in
+                            guard value != provider else { return }
+                            provider = value
+                            endpoint = nil
+                            if let p = OcrProvider(rawValue: value), modelName.trimmingCharacters(in: .whitespaces).isEmpty {
+                                modelName = p.defaultModel
+                            }
+                        }
+                    )) {
                         Text("None").tag("")
                         ForEach(OcrProvider.allCases) { p in Text(p.label).tag(p.rawValue) }
-                    }
-                    .onChange(of: provider) { _, value in
-                        endpoint = nil
-                        if let p = OcrProvider(rawValue: value), modelName.trimmingCharacters(in: .whitespaces).isEmpty {
-                            modelName = p.defaultModel
-                        }
                     }
                     if let p = OcrProvider(rawValue: provider) {
                         TextField(p.defaultModel, text: $modelName)

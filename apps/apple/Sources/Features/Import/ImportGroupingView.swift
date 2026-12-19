@@ -11,6 +11,9 @@ import SwiftUI
 /// - Rotate individual pages or rotate all pages (-90° / 180° / +90°)
 struct LocalPageOrganizerSection: View {
     @Binding var pages: [ImportPreparedPage]
+    /// Owned by the parent (`ScanPagesView`) so an in-flight rotation blocks
+    /// upload: true while any page — here or in the preview — is rotating.
+    @Binding var isRotating: Bool
     let disabled: Bool
 
     @State private var thumbSize: ImportThumbSize = .load()
@@ -19,6 +22,14 @@ struct LocalPageOrganizerSection: View {
     @State private var rotatingAll = false
     @State private var rotateProgress: (done: Int, total: Int)?
     @State private var rotateError: String?
+    @State private var previewRotating = false
+
+    private func syncRotating() {
+        isRotating = rotatingAll || rotatingPageId != nil || previewRotating
+    }
+
+    /// Structural / mutating edits are frozen during upload and Rotate All.
+    private var locked: Bool { disabled || rotatingAll }
 
     private var removedSplits: Set<Int> {
         ImportGroupingModel.initialRemovedSplits(joinsPrevious: pages.map(\.joinsPrevious))
@@ -48,6 +59,7 @@ struct LocalPageOrganizerSection: View {
                             mergeDividerButton {
                                 toggleJoin(at: lastIdx + 1)
                             }
+                            .disabled(locked)
                         }
                     }
                 }
@@ -64,6 +76,9 @@ struct LocalPageOrganizerSection: View {
         } footer: {
             Text("Tap any page thumbnail to zoom in, toggle whether it continues the previous recipe, or tag it as Recipe / Contents / Notes.")
         }
+        .onChange(of: rotatingAll) { _, _ in syncRotating() }
+        .onChange(of: rotatingPageId) { _, _ in syncRotating() }
+        .onChange(of: previewRotating) { _, _ in syncRotating() }
         #if os(iOS)
         .fullScreenCover(
             isPresented: Binding(
@@ -95,7 +110,9 @@ struct LocalPageOrganizerSection: View {
                     get: { min(previewIndex ?? 0, max(pages.count - 1, 0)) },
                     set: { previewIndex = $0 }
                 ),
-                onClose: { previewIndex = nil }
+                onClose: { previewIndex = nil },
+                disabled: locked,
+                onRotatingChange: { previewRotating = $0 }
             )
         }
     }
@@ -128,7 +145,7 @@ struct LocalPageOrganizerSection: View {
                 .font(.caption)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(disabled || pages.count <= 1)
+                .disabled(locked || pages.count <= 1)
 
                 Button("One group") {
                     for i in pages.indices { pages[i].joinsPrevious = i > 0 }
@@ -136,7 +153,7 @@ struct LocalPageOrganizerSection: View {
                 .font(.caption)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(disabled || pages.count <= 1)
+                .disabled(locked || pages.count <= 1)
             }
 
             HStack(spacing: 8) {
@@ -213,6 +230,7 @@ struct LocalPageOrganizerSection: View {
                         }
                     )
                 )
+                .disabled(locked)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -229,6 +247,7 @@ struct LocalPageOrganizerSection: View {
                             splitControlButton {
                                 toggleJoin(at: indices[posInGroup + 1])
                             }
+                            .disabled(locked)
                         }
                     }
                 }
@@ -312,22 +331,21 @@ struct LocalPageOrganizerSection: View {
     }
 
     private func toggleJoin(at pageIndex: Int) {
-        guard pageIndex > 0, pages.indices.contains(pageIndex) else { return }
+        guard !locked, pageIndex > 0, pages.indices.contains(pageIndex) else { return }
         withAnimation(.easeInOut(duration: 0.18)) {
             pages[pageIndex].joinsPrevious.toggle()
         }
     }
 
     private func removePage(at index: Int) {
-        guard pages.indices.contains(index) else { return }
+        guard !locked, pages.indices.contains(index) else { return }
         withAnimation(.easeInOut(duration: 0.18)) {
-            pages.remove(at: index)
-            if !pages.isEmpty { pages[0].joinsPrevious = false }
+            pages.removePage(at: index)
         }
     }
 
     private func rotatePage(id: UUID, quarterTurns: Int) {
-        guard rotatingPageId == nil, !rotatingAll,
+        guard !disabled, rotatingPageId == nil, !rotatingAll, !previewRotating,
               let idx = pages.firstIndex(where: { $0.id == id }) else { return }
         let snapshot = pages[idx]
         rotatingPageId = id
@@ -351,7 +369,7 @@ struct LocalPageOrganizerSection: View {
     }
 
     private func rotateAll(quarterTurns: Int) {
-        guard !rotatingAll, rotatingPageId == nil, !pages.isEmpty else { return }
+        guard !disabled, !rotatingAll, rotatingPageId == nil, !previewRotating, !pages.isEmpty else { return }
         let snapshots = pages
         rotatingAll = true
         rotateError = nil
@@ -396,8 +414,14 @@ struct LocalPagePreviewOverlay: View {
     @Binding var pages: [ImportPreparedPage]
     @Binding var currentIndex: Int
     let onClose: () -> Void
+    /// Freezes every mutating control (upload in flight, Rotate All running).
+    var disabled = false
+    /// Reports this overlay's own rotation state to the owner.
+    var onRotatingChange: ((Bool) -> Void)?
 
     @State private var isRotating = false
+
+    private var locked: Bool { disabled || isRotating }
 
     private var safeIndex: Int {
         min(max(currentIndex, 0), max(pages.count - 1, 0))
@@ -460,6 +484,7 @@ struct LocalPagePreviewOverlay: View {
                                 ),
                                 darkStyle: true
                             )
+                            .disabled(locked)
 
                             Divider().frame(height: 24).overlay(.white.opacity(0.25))
 
@@ -471,7 +496,7 @@ struct LocalPagePreviewOverlay: View {
                                     .padding(.vertical, 7)
                                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            .disabled(isRotating)
+                            .disabled(locked)
                             .accessibilityLabel("Rotate left")
 
                             Button { rotateCurrent(1) } label: {
@@ -482,7 +507,7 @@ struct LocalPagePreviewOverlay: View {
                                     .padding(.vertical, 7)
                                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            .disabled(isRotating)
+                            .disabled(locked)
                             .accessibilityLabel("Rotate right")
 
                             if safeIndex > 0 {
@@ -500,6 +525,7 @@ struct LocalPagePreviewOverlay: View {
                                     .padding(.vertical, 7)
                                     .background(linkedPrev ? Color.cyan : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                                 }
+                                .disabled(locked)
                             }
 
                             if safeIndex < pages.count - 1 {
@@ -517,6 +543,7 @@ struct LocalPagePreviewOverlay: View {
                                     .padding(.vertical, 7)
                                     .background(linkedNext ? Color.cyan : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                                 }
+                                .disabled(locked)
                             }
 
                             Button(role: .destructive) {
@@ -529,6 +556,7 @@ struct LocalPagePreviewOverlay: View {
                                     .padding(.vertical, 7)
                                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                             }
+                            .disabled(locked)
                             .accessibilityLabel("Delete page")
                         }
                         .padding(.horizontal, 12)
@@ -591,6 +619,8 @@ struct LocalPagePreviewOverlay: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: isRotating) { _, rotating in onRotatingChange?(rotating) }
+        .onDisappear { if isRotating { onRotatingChange?(false) } }
         .onChange(of: pages.count) { _, count in
             if count == 0 {
                 onClose()
@@ -665,7 +695,7 @@ struct LocalPagePreviewOverlay: View {
     }
 
     private func rotateCurrent(_ quarterTurns: Int) {
-        guard !isRotating, pages.indices.contains(safeIndex) else { return }
+        guard !locked, pages.indices.contains(safeIndex) else { return }
         let targetId = pages[safeIndex].id
         let snapshot = pages[safeIndex]
         isRotating = true
@@ -684,14 +714,36 @@ struct LocalPagePreviewOverlay: View {
     }
 
     private func deleteCurrent() {
-        guard pages.indices.contains(safeIndex) else { return }
-        pages.remove(at: safeIndex)
-        if !pages.isEmpty { pages[0].joinsPrevious = false }
+        guard !locked, pages.indices.contains(safeIndex) else { return }
+        // Capture before mutating: after removal `safeIndex` is already
+        // clamped to the new bounds and can't repair the selection.
+        let deletedIndex = safeIndex
+        pages.removePage(at: deletedIndex)
         if pages.isEmpty {
             onClose()
-        } else if safeIndex >= pages.count {
-            currentIndex = pages.count - 1
+        } else {
+            currentIndex = Swift.min(deletedIndex, pages.count - 1)
         }
+    }
+}
+
+// MARK: - Shared page deletion
+
+extension Array where Element == ImportPreparedPage {
+    /// Remove one page, keeping the remaining groups intact. Deleting a group
+    /// leader promotes its surviving continuation (if any) to leader — clearing
+    /// its `joinsPrevious` and carrying over the group's kind — so `[A, B, B₂]`
+    /// minus `B` leaves `B₂` as its own group instead of continuing `A`.
+    mutating func removePage(at index: Int) {
+        guard indices.contains(index) else { return }
+        let removed = self[index]
+        let wasLeader = index == 0 || !removed.joinsPrevious
+        remove(at: index)
+        if wasLeader, indices.contains(index), self[index].joinsPrevious {
+            self[index].joinsPrevious = false
+            self[index].kind = removed.kind
+        }
+        if !isEmpty { self[0].joinsPrevious = false }
     }
 }
 
@@ -711,15 +763,30 @@ struct ImportGroupingView: View {
     let initialMerges: Set<Int>
     let onComplete: @MainActor () -> Void
 
+    /// A pending merge across the boundary between two adjacent pages, keyed
+    /// by item ids rather than position: Ungroup inserts revived pages into
+    /// `groupable`, which would silently shift positional boundaries onto
+    /// different pages. A pair only counts while the two items are adjacent.
+    struct MergePair: Hashable {
+        let left: String
+        let right: String
+    }
+
+    /// Every item in the batch, including DISCARDED rows (needed to decide
+    /// whether Ungroup can revive a leader's continuation pages).
     @State private var items: [ImportItem] = []
-    @State private var removedSplits: Set<Int>
+    @State private var mergedPairs: Set<MergePair> = []
+    @State private var appliedInitialMerges = false
     @State private var modeOverrides: [String: ImportPageKind] = [:]
     @State private var thumbSize: ImportThumbSize = .load()
     @State private var previewIndex: Int?
+    /// Staged quarter-turns per item id (0…3). Nothing touches remote storage
+    /// until Apply / Start OCR, so backing out leaves the server untouched.
+    @State private var pendingTurns: [String: Int] = [:]
+    /// Bumped per item once its rotation is committed to storage (thumbnail
+    /// reload token + "this page needs re-OCR").
     @State private var rotationVersion: [String: Int] = [:]
-    @State private var rotatingId: String?
-    @State private var rotatingAll = false
-    @State private var rotateAllProgress: (done: Int, total: Int)?
+    @State private var commitProgress: (done: Int, total: Int)?
     @State private var splittingId: String?
     @State private var isLoading = false
     @State private var isConfirming = false
@@ -736,7 +803,6 @@ struct ImportGroupingView: View {
         self.batchName = batchName
         self.initialMerges = initialMerges
         self.onComplete = onComplete
-        _removedSplits = State(initialValue: initialMerges)
     }
 
     private var hasAwaiting: Bool {
@@ -750,19 +816,69 @@ struct ImportGroupingView: View {
         return kept.sorted { $0.pageIndex < $1.pageIndex }
     }
 
+    /// Positional boundaries reconstructed from `mergedPairs` for the current
+    /// order — only pairs that are still adjacent survive.
+    private var removedSplits: Set<Int> {
+        let ordered = groupable
+        guard ordered.count > 1 else { return [] }
+        var out: Set<Int> = []
+        for i in 0..<(ordered.count - 1)
+        where mergedPairs.contains(MergePair(left: ordered[i].id, right: ordered[i + 1].id)) {
+            out.insert(i)
+        }
+        return out
+    }
+
     private var groups: [[ImportItem]] {
         ImportGroupingModel.deriveGroups(groupable, removedSplits: removedSplits)
+    }
+
+    /// Structural edits (merge / split / kind / rotate / ungroup / apply) are
+    /// frozen while an Ungroup or a commit is in flight.
+    private var structuralBusy: Bool {
+        splittingId != nil || isConfirming
     }
 
     private func effectiveKind(for leader: ImportItem) -> ImportPageKind {
         modeOverrides[leader.id] ?? ImportPageKind(wire: leader.kind)
     }
 
+    private func turns(for item: ImportItem) -> Int { pendingTurns[item.id] ?? 0 }
+
+    private func isRotated(_ item: ImportItem) -> Bool {
+        turns(for: item) != 0 || (rotationVersion[item.id] ?? 0) > 0
+    }
+
     private var reorgChangeCount: Int {
         let multiItemPages = groups.reduce(0) { $0 + ($1.count > 1 ? $1.count : 0) }
-        let rotatedSingletons = groups.filter { $0.count == 1 && (rotationVersion[$0[0].id] ?? 0) > 0 }.count
+        let rotatedSingletons = groups.filter { $0.count == 1 && isRotated($0[0]) }.count
         let kindChanged = groups.filter { effectiveKind(for: $0[0]) != ImportPageKind(wire: $0[0].kind) }.count
         return multiItemPages + rotatedSingletons + kindChanged
+    }
+
+    /// Whether removing the split at boundary `index` (merging page
+    /// `index + 1`'s group into the previous one) is safe. `import_merge_items`
+    /// only carries an absorbed item's primary image, so a page that already
+    /// spans several pages must be ungrouped first.
+    private func canMerge(at index: Int) -> Bool {
+        let ordered = groupable
+        guard ordered.indices.contains(index + 1) else { return false }
+        return removedSplits.contains(index) || ordered[index + 1].extraStoragePaths.isEmpty
+    }
+
+    private func toggleSplit(at index: Int) {
+        let ordered = groupable
+        guard index >= 0, index + 1 < ordered.count, canMerge(at: index) else { return }
+        let pair = MergePair(left: ordered[index].id, right: ordered[index + 1].id)
+        if mergedPairs.contains(pair) { mergedPairs.remove(pair) } else { mergedPairs.insert(pair) }
+    }
+
+    private func setMerges(_ indices: Set<Int>) {
+        let ordered = groupable
+        mergedPairs = Set(indices.compactMap { i -> MergePair? in
+            guard i >= 0, i + 1 < ordered.count, ordered[i + 1].extraStoragePaths.isEmpty else { return nil }
+            return MergePair(left: ordered[i].id, right: ordered[i + 1].id)
+        })
     }
 
     var body: some View {
@@ -788,15 +904,28 @@ struct ImportGroupingView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
+                    if !pendingTurns.isEmpty {
+                        Label("Rotations are saved when you \(hasAwaiting ? "start OCR" : "apply your changes").", systemImage: "rotate.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     let indexById = Dictionary(uniqueKeysWithValues: groupable.enumerated().map { ($0.element.id, $0.offset) })
                     VStack(spacing: 10) {
                         ForEach(Array(groups.enumerated()), id: \.offset) { gi, group in
                             remoteGroupCard(groupNumber: gi + 1, group: group, indexById: indexById)
                             if gi < groups.count - 1, let last = group.last, let lastIdx = indexById[last.id] {
-                                mergeDividerButton {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        removedSplits = ImportGroupingModel.toggleSplit(removedSplits, at: lastIdx)
+                                if canMerge(at: lastIdx) {
+                                    mergeDividerButton {
+                                        withAnimation(.easeInOut(duration: 0.18)) { toggleSplit(at: lastIdx) }
                                     }
+                                    .disabled(structuralBusy)
+                                } else {
+                                    Label("The next recipe already spans several pages — Ungroup it first to merge.", systemImage: "info.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
                                 }
                             }
                         }
@@ -866,12 +995,12 @@ struct ImportGroupingView: View {
                 ),
                 effectiveKind: effectiveKind(for:),
                 rotationVersion: rotationVersion,
-                isRotating: rotatingAll || rotatingId != nil,
+                pendingTurns: pendingTurns,
+                isBusy: structuralBusy,
+                canMergeAt: canMerge(at:),
                 onSetKind: { leaderId, kind in modeOverrides[leaderId] = kind },
-                onToggleSplit: { splitIdx in
-                    removedSplits = ImportGroupingModel.toggleSplit(removedSplits, at: splitIdx)
-                },
-                onRotate: { item, turns in Task { await rotateRemote(item: item, quarterTurns: turns) } },
+                onToggleSplit: { splitIdx in toggleSplit(at: splitIdx) },
+                onRotate: { item, turns in stageRotation(item: item, quarterTurns: turns) },
                 onClose: { previewIndex = nil }
             )
         }
@@ -888,16 +1017,16 @@ struct ImportGroupingView: View {
                 Text("\(groups.count) group\(groups.count == 1 ? "" : "s") from \(groupable.count) page\(groupable.count == 1 ? "" : "s")\(multiCount > 0 ? " · \(multiCount) multi-page" : "")")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("One per page") { removedSplits = [] }
+                Button("One per page") { mergedPairs = [] }
                     .font(.caption)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(groupable.count <= 1)
-                Button("One group") { removedSplits = ImportGroupingModel.mergeAllSplits(pageCount: groupable.count) }
+                    .disabled(groupable.count <= 1 || structuralBusy)
+                Button("One group") { setMerges(ImportGroupingModel.mergeAllSplits(pageCount: groupable.count)) }
                     .font(.caption)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(groupable.count <= 1)
+                    .disabled(groupable.count <= 1 || structuralBusy)
             }
 
             HStack(spacing: 10) {
@@ -919,21 +1048,21 @@ struct ImportGroupingView: View {
                 Spacer()
 
                 Text("Rotate all").font(.caption).foregroundStyle(.secondary)
-                Button { Task { await rotateAllRemote(quarterTurns: -1) } } label: { Image(systemName: "rotate.left") }
+                Button { stageRotateAll(quarterTurns: -1) } label: { Image(systemName: "rotate.left") }
                     .buttonStyle(.bordered).controlSize(.small)
-                    .disabled(rotatingAll || rotatingId != nil || groupable.isEmpty)
-                Button { Task { await rotateAllRemote(quarterTurns: 2) } } label: { Text("180°").font(.caption) }
+                    .disabled(structuralBusy || groupable.isEmpty)
+                Button { stageRotateAll(quarterTurns: 2) } label: { Text("180°").font(.caption) }
                     .buttonStyle(.bordered).controlSize(.small)
-                    .disabled(rotatingAll || rotatingId != nil || groupable.isEmpty)
-                Button { Task { await rotateAllRemote(quarterTurns: 1) } } label: { Image(systemName: "rotate.right") }
+                    .disabled(structuralBusy || groupable.isEmpty)
+                Button { stageRotateAll(quarterTurns: 1) } label: { Image(systemName: "rotate.right") }
                     .buttonStyle(.bordered).controlSize(.small)
-                    .disabled(rotatingAll || rotatingId != nil || groupable.isEmpty)
+                    .disabled(structuralBusy || groupable.isEmpty)
             }
 
-            if rotatingAll, let p = rotateAllProgress {
+            if let p = commitProgress {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("Rotating \(p.done)/\(p.total)…").font(.caption).foregroundStyle(.secondary)
+                    Text("Saving rotations \(p.done)/\(p.total)…").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -958,7 +1087,10 @@ struct ImportGroupingView: View {
         case .notes: "Notes"
         case .recipe: "Recipe \(groupNumber)"
         }
-        let showUngroup = !hasAwaiting && !leader.extraStoragePaths.isEmpty
+        let isGroupedOnServer = !hasAwaiting && !leader.extraStoragePaths.isEmpty
+        // Only offer Ungroup when every continuation page has a DISCARDED row
+        // that `import_split_item` can revive; otherwise it would drop them.
+        let canUngroup = isGroupedOnServer && ImportGroupingModel.canUngroup(leader, batchItems: items)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -967,11 +1099,11 @@ struct ImportGroupingView: View {
                         Text(label).font(.subheadline.weight(.semibold))
                         if group.count > 1 {
                             Text("· \(group.count) pages").font(.caption).foregroundStyle(.secondary)
-                        } else if showUngroup {
+                        } else if isGroupedOnServer {
                             Text("· spans \(leader.pageCount) pages").font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    if showUngroup {
+                    if canUngroup {
                         Button {
                             Task { await ungroup(leader) }
                         } label: {
@@ -980,7 +1112,11 @@ struct ImportGroupingView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .disabled(splittingId != nil)
+                        .disabled(structuralBusy)
+                    } else if isGroupedOnServer {
+                        Text("These pages were uploaded together and can't be ungrouped here.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -990,13 +1126,14 @@ struct ImportGroupingView: View {
                         set: { modeOverrides[leader.id] = $0 }
                     )
                 )
+                .disabled(structuralBusy)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 6) {
                     ForEach(Array(group.enumerated()), id: \.element.id) { posInGroup, item in
                         let idxInBatch = indexById[item.id] ?? 0
-                        let busy = rotatingAll || rotatingId == item.id
+                        let staged = turns(for: item)
                         VStack(spacing: 6) {
                             Button {
                                 previewIndex = idxInBatch
@@ -1006,13 +1143,15 @@ struct ImportGroupingView: View {
                                     reloadToken: rotationVersion[item.id] ?? 0
                                 )
                                 .frame(width: thumbSize.width, height: thumbSize.height)
+                                .rotationEffect(.degrees(Double(staged) * 90))
+                                .frame(width: thumbSize.width, height: thumbSize.height)
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
-                                        .stroke(.secondary.opacity(0.35), lineWidth: 1)
+                                        .stroke(staged != 0 ? Color.accentColor : .secondary.opacity(0.35), lineWidth: staged != 0 ? 2 : 1)
                                 )
                                 .overlay {
-                                    if busy {
+                                    if isConfirming && staged != 0 {
                                         RoundedRectangle(cornerRadius: 6)
                                             .fill(.black.opacity(0.45))
                                             .overlay(ProgressView().tint(.white))
@@ -1022,31 +1161,30 @@ struct ImportGroupingView: View {
                             .buttonStyle(.plain)
 
                             HStack(spacing: 4) {
-                                Button { Task { await rotateRemote(item: item, quarterTurns: -1) } } label: {
+                                Button { stageRotation(item: item, quarterTurns: -1) } label: {
                                     Image(systemName: "rotate.left").font(.caption2)
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(busy)
+                                .disabled(structuralBusy)
 
                                 Text("P\(item.pageIndex + 1)\(group.count > 1 ? " (\(posInGroup + 1)/\(group.count))" : "")")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
 
-                                Button { Task { await rotateRemote(item: item, quarterTurns: 1) } } label: {
+                                Button { stageRotation(item: item, quarterTurns: 1) } label: {
                                     Image(systemName: "rotate.right").font(.caption2)
                                 }
                                 .buttonStyle(.bordered).controlSize(.mini)
-                                .disabled(busy)
+                                .disabled(structuralBusy)
                             }
                         }
                         .frame(width: thumbSize.width + 8)
 
                         if posInGroup < group.count - 1 {
                             splitControlButton {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    removedSplits = ImportGroupingModel.toggleSplit(removedSplits, at: idxInBatch)
-                                }
+                                withAnimation(.easeInOut(duration: 0.18)) { toggleSplit(at: idxInBatch) }
                             }
+                            .disabled(structuralBusy)
                         }
                     }
                 }
@@ -1090,7 +1228,7 @@ struct ImportGroupingView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(isConfirming || groupable.isEmpty || rotatingAll || rotatingId != nil)
+            .disabled(structuralBusy || groupable.isEmpty)
         }
         .padding(.horizontal)
         .padding(.vertical, 10)
@@ -1105,47 +1243,59 @@ struct ImportGroupingView: View {
         defer { isLoading = false }
         do {
             items = try await model.supabaseClient.listImportItems(batchId: batchId)
+            if !appliedInitialMerges {
+                appliedInitialMerges = true
+                setMerges(initialMerges)
+            }
+            // Drop staged state for pages that are gone.
+            let live = Set(groupable.map(\.id))
+            pendingTurns = pendingTurns.filter { live.contains($0.key) }
             errorMessage = nil
         } catch {
             errorMessage = importErrorMessage(error)
         }
     }
 
-    private func rotateRemote(item: ImportItem, quarterTurns: Int) async {
-        guard rotatingId == nil, !rotatingAll else { return }
-        rotatingId = item.id
-        errorMessage = nil
-        defer { rotatingId = nil }
-        do {
-            try await rotateRemoteItemBytes(item: item, quarterTurns: quarterTurns)
-            rotationVersion[item.id, default: 0] += 1
-        } catch {
-            errorMessage = "Couldn't rotate page \(item.pageIndex + 1): \(importErrorMessage(error))"
-        }
+    private func stageRotation(item: ImportItem, quarterTurns: Int) {
+        guard !structuralBusy else { return }
+        let next = (((pendingTurns[item.id] ?? 0) + quarterTurns) % 4 + 4) % 4
+        pendingTurns[item.id] = next == 0 ? nil : next
     }
 
-    private func rotateAllRemote(quarterTurns: Int) async {
-        guard !rotatingAll, rotatingId == nil, !groupable.isEmpty else { return }
-        let targets = groupable
-        rotatingAll = true
-        errorMessage = nil
-        rotateAllProgress = (0, targets.count)
-        defer {
-            rotatingAll = false
-            rotateAllProgress = nil
-        }
+    private func stageRotateAll(quarterTurns: Int) {
+        guard !structuralBusy else { return }
+        for item in groupable { stageRotation(item: item, quarterTurns: quarterTurns) }
+    }
+
+    /// Commit staged rotations to storage (only now, on Apply / Start OCR).
+    /// Succeeded pages leave the staging map and count as rotated; failed
+    /// ones stay staged so the next attempt retries just those. Throws when
+    /// any page failed, before any grouping change is applied.
+    private func commitRotations() async throws {
+        let live = Set(groupable.map(\.id))
+        let targets = groupable.filter { live.contains($0.id) && turns(for: $0) != 0 }
+        guard !targets.isEmpty else { return }
+        commitProgress = (0, targets.count)
+        defer { commitProgress = nil }
         var failures = 0
+        var lastError: Error?
         for (i, item) in targets.enumerated() {
             do {
-                try await rotateRemoteItemBytes(item: item, quarterTurns: quarterTurns)
+                try await rotateRemoteItemBytes(item: item, quarterTurns: turns(for: item))
+                pendingTurns[item.id] = nil
                 rotationVersion[item.id, default: 0] += 1
             } catch {
                 failures += 1
+                lastError = error
             }
-            rotateAllProgress = (i + 1, targets.count)
+            commitProgress = (i + 1, targets.count)
         }
         if failures > 0 {
-            errorMessage = "Couldn't rotate \(failures) of \(targets.count) pages."
+            throw ImportFunctionError(
+                code: "ROTATE_FAILED",
+                message: "Couldn't save the rotation for \(failures) of \(targets.count) page\(targets.count == 1 ? "" : "s")"
+                    + (lastError.map { ": \(importErrorMessage($0))" } ?? ".") + " Try again."
+            )
         }
     }
 
@@ -1166,13 +1316,14 @@ struct ImportGroupingView: View {
     }
 
     private func ungroup(_ leader: ImportItem) async {
-        guard splittingId == nil else { return }
+        guard !structuralBusy, ImportGroupingModel.canUngroup(leader, batchItems: items) else { return }
         splittingId = leader.id
         errorMessage = nil
         defer { splittingId = nil }
         do {
             try await model.supabaseClient.splitImportItem(primaryId: leader.id)
             try? await model.supabaseClient.kickOcr(batchId: batchId)
+            // Pending merges are id pairs, so the revived pages don't shift them.
             await loadItems()
             onComplete()
         } catch {
@@ -1181,13 +1332,15 @@ struct ImportGroupingView: View {
     }
 
     private func confirmPreOcr() async {
-        guard !groupable.isEmpty else { return }
+        guard !groupable.isEmpty, !structuralBusy else { return }
         isConfirming = true
         errorMessage = nil
         defer { isConfirming = false }
         do {
+            try await commitRotations()
             let client = model.supabaseClient
-            for g in groups {
+            let finalGroups = groups
+            for g in finalGroups {
                 let leader = g[0]
                 let desired = effectiveKind(for: leader)
                 if desired != ImportPageKind(wire: leader.kind) {
@@ -1196,7 +1349,7 @@ struct ImportGroupingView: View {
             }
             try await client.finalizeImportGrouping(
                 batchId: batchId,
-                groups: ImportGroupingModel.buildFinalizePayload(groups)
+                groups: ImportGroupingModel.buildFinalizePayload(finalGroups)
             )
             try? await client.kickOcr(batchId: batchId)
             onComplete()
@@ -1207,14 +1360,17 @@ struct ImportGroupingView: View {
     }
 
     private func confirmReorganize() async {
+        guard !structuralBusy else { return }
         isConfirming = true
         errorMessage = nil
         defer { isConfirming = false }
         do {
+            try await commitRotations()
             let client = model.supabaseClient
-            let cfg = try? await client.getEffectiveOcrConfig(fallback: FallbackModelPrefs.load().resolved)
+            let cfg = try? await client.effectiveOcrConfigWithDeviceFallback()
+            let finalGroups = groups
             var rearmed: Set<String> = []
-            for g in groups {
+            for g in finalGroups {
                 let leader = g[0]
                 let desired = effectiveKind(for: leader)
                 if desired != ImportPageKind(wire: leader.kind) {
@@ -1222,10 +1378,11 @@ struct ImportGroupingView: View {
                     rearmed.insert(leader.id)
                 }
             }
-            for g in groups where g.count > 1 {
-                try await client.mergeImportItems(primaryId: g[0].id, absorbIds: g.dropFirst().map(\.id))
+            for g in finalGroups where g.count > 1 {
+                // Validated: refuses to absorb a page that has its own continuations.
+                try await client.mergeImportItems(primary: g[0], absorbing: Array(g.dropFirst()))
             }
-            for g in groups where g.count == 1 {
+            for g in finalGroups where g.count == 1 {
                 let item = g[0]
                 if (rotationVersion[item.id] ?? 0) > 0 && !rearmed.contains(item.id) {
                     try await client.resetImportItem(itemId: item.id, config: cfg)
@@ -1235,7 +1392,11 @@ struct ImportGroupingView: View {
             onComplete()
             dismiss()
         } catch {
-            errorMessage = importErrorMessage(error)
+            // Part of the reorganize may have landed: refresh, then surface
+            // the original error (the reload would otherwise clear it).
+            let message = importErrorMessage(error)
+            await loadItems()
+            errorMessage = message
         }
     }
 }
@@ -1249,7 +1410,10 @@ private struct RemotePagePreviewOverlay: View {
     @Binding var currentIndex: Int
     let effectiveKind: (ImportItem) -> ImportPageKind
     let rotationVersion: [String: Int]
-    let isRotating: Bool
+    /// Staged (uncommitted) quarter-turns, previewed with `rotationEffect`.
+    let pendingTurns: [String: Int]
+    let isBusy: Bool
+    let canMergeAt: (Int) -> Bool
     let onSetKind: (String, ImportPageKind) -> Void
     let onToggleSplit: (Int) -> Void
     let onRotate: (ImportItem, Int) -> Void
@@ -1270,16 +1434,17 @@ private struct RemotePagePreviewOverlay: View {
                 let groupSize = groupPos?.element.count ?? 1
 
                 VStack(spacing: 0) {
-                    ImportZoomableContainer(resetID: "\(item.id)-\(rotationVersion[item.id] ?? 0)-\(safeIndex)") {
+                    ImportZoomableContainer(resetID: "\(item.id)-\(rotationVersion[item.id] ?? 0)-\(pendingTurns[item.id] ?? 0)-\(safeIndex)") {
                         ImportStorageThumbnail(
                             path: item.storagePath,
                             fits: true,
                             reloadToken: rotationVersion[item.id] ?? 0
                         )
+                        .rotationEffect(.degrees(Double(pendingTurns[item.id] ?? 0) * 90))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay {
-                        if isRotating {
+                        if isBusy {
                             ProgressView()
                                 .padding(14)
                                 .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
@@ -1300,6 +1465,8 @@ private struct RemotePagePreviewOverlay: View {
                                             path: it.thumbPath ?? it.storagePath,
                                             reloadToken: rotationVersion[it.id] ?? 0
                                         )
+                                        .frame(width: 48, height: 64)
+                                        .rotationEffect(.degrees(Double(pendingTurns[it.id] ?? 0) * 90))
                                         .frame(width: 48, height: 64)
                                         .clipShape(RoundedRectangle(cornerRadius: 5))
                                         .overlay(
@@ -1334,6 +1501,7 @@ private struct RemotePagePreviewOverlay: View {
                                 ),
                                 darkStyle: true
                             )
+                            .disabled(isBusy)
                             Divider().frame(height: 24).overlay(.white.opacity(0.25))
                             Button { onRotate(item, -1) } label: {
                                 Image(systemName: "rotate.left")
@@ -1341,14 +1509,14 @@ private struct RemotePagePreviewOverlay: View {
                                     .padding(.horizontal, 10).padding(.vertical, 7)
                                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            .disabled(isRotating)
+                            .disabled(isBusy)
                             Button { onRotate(item, 1) } label: {
                                 Image(systemName: "rotate.right")
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 10).padding(.vertical, 7)
                                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                             }
-                            .disabled(isRotating)
+                            .disabled(isBusy)
 
                             if safeIndex > 0 {
                                 let mergedPrev = removedSplits.contains(safeIndex - 1)
@@ -1361,6 +1529,7 @@ private struct RemotePagePreviewOverlay: View {
                                         .padding(.horizontal, 10).padding(.vertical, 7)
                                         .background(mergedPrev ? Color.cyan : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                                 }
+                                .disabled(isBusy || !canMergeAt(safeIndex - 1))
                             }
                             if safeIndex < orderedItems.count - 1 {
                                 let mergedNext = removedSplits.contains(safeIndex)
@@ -1373,6 +1542,7 @@ private struct RemotePagePreviewOverlay: View {
                                         .padding(.horizontal, 10).padding(.vertical, 7)
                                         .background(mergedNext ? Color.cyan : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                                 }
+                                .disabled(isBusy || !canMergeAt(safeIndex))
                             }
                         }
                         .padding(.horizontal, 12)

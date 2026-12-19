@@ -309,7 +309,7 @@ struct ImportItemReviewView: View {
             if let pick {
                 try await client.retryImportItem(itemId: current.id, batchId: current.batchId, with: pick)
             } else {
-                let cfg = try? await client.getEffectiveOcrConfig(fallback: FallbackModelPrefs.load().resolved)
+                let cfg = try? await client.effectiveOcrConfigWithDeviceFallback()
                 try await client.resetImportItem(itemId: current.id, config: cfg)
                 try? await client.kickOcr(batchId: current.batchId)
             }

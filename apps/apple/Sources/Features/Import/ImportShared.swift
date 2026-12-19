@@ -547,11 +547,16 @@ enum ImportSaver {
     }
 
     /// Promote one OCR draft into `collectionId`. Resolution order for the
-    /// recipe id: the item's planner binding → a ≥ 0.85 fuzzy title match in
-    /// the cookbook (`TocMatcher.resolveTarget`, so a ToC placeholder fills in
-    /// instead of duplicating — web `resolveTargetRecipe`) → a stable id
-    /// derived from the draft revision. `excluding` keeps sibling drafts from
-    /// the same pass (and earlier accepts from this page) from folding together.
+    /// recipe id: the item's planner binding → a ≥ 0.85 fuzzy title match
+    /// against the cookbook's ToC *placeholders* (`TocMatcher.resolveTarget`
+    /// with `placeholdersOnly`, so a placeholder fills in instead of
+    /// duplicating — web `resolveTargetRecipe`) → a stable id derived from the
+    /// draft revision. A fuzzy match never overwrites a recipe that has a
+    /// body: the winner is re-read and must still be an undeleted placeholder
+    /// in this cookbook, otherwise the draft lands as a new recipe.
+    /// `excluding` keeps sibling drafts from the same pass (callers pass a
+    /// batch-wide set) and earlier accepts from this page from folding
+    /// together; it applies to every resolution path.
     static func promoteDetailed(
         _ item: ImportItem, index: Int, editor: ImportDraftEditorState? = nil,
         model: AppModel, collectionId: String, excluding: Set<String> = []
@@ -565,18 +570,26 @@ enum ImportSaver {
         let assignedPage = usesAssignment ? item.assignedPageNumber.map { [$0] } : nil
         var targetId: String?
         if usesAssignment, index == 0, item.createdRecipeIds.isEmpty, let id = item.assignedRecipeId,
+           !excluding.contains(id),
            let existing = try repo.fetchRecipeRecord(id: id),
            !existing.deleted, existing.collectionId == collectionId {
             targetId = id
         }
         var placeholderPages: [Int]?
         if targetId == nil {
-            let cards = try repo.listRecipeCards(collectionId: collectionId)
-            let candidates = cards.map { TocMatchCandidate(id: $0.id, title: $0.title, hasContent: $0.hasContent) }
+            // Only verified placeholders are eligible: a same-titled recipe
+            // with content (or one accepted earlier from another page) must
+            // never be silently replaced by a fuzzy match.
+            let cards = try repo.listRecipeCards(collectionId: collectionId).filter { !$0.hasContent }
+            let candidates = cards.map { TocMatchCandidate(id: $0.id, title: $0.title, hasContent: false) }
             let skip = excluding.union(item.createdRecipeIds)
-            if let match = TocMatcher.resolveTarget(draftTitle: draft.draft.title, candidates: candidates, excluding: skip) {
+            if let match = TocMatcher.resolveTarget(
+                draftTitle: draft.draft.title, candidates: candidates, excluding: skip, placeholdersOnly: true
+            ),
+               let fresh = try repo.fetchRecipeRecord(id: match.id),
+               !fresh.deleted, fresh.collectionId == collectionId, !fresh.hasContent {
                 targetId = match.id
-                placeholderPages = cards.first { $0.id == match.id }.flatMap { RecipeRecord.decodeIntArray($0.pageNumbers) }
+                placeholderPages = RecipeRecord.decodeIntArray(fresh.pageNumbers)
             }
         }
         // A failed or ambiguous acknowledgement can be retried against the
@@ -719,4 +732,15 @@ func importWebURL(_ text: String) -> URL? {
           let url = URL(string: value), let scheme = url.scheme?.lowercased(),
           ["http", "https"].contains(scheme), url.host?.isEmpty == false else { return nil }
     return url
+}
+
+extension SupabaseClient {
+    /// `getEffectiveOcrConfig` with this device's "Fallback model" setting.
+    /// An explicit "None" (`FallbackModelPrefs.resolved == nil`) is passed as
+    /// `fallbackDisabled`, so it is never silently turned back into the
+    /// GPT-5.4 default; an unset preference still resolves to the default.
+    func effectiveOcrConfigWithDeviceFallback() async throws -> OcrBatchConfig? {
+        let fallback = FallbackModelPrefs.load().resolved
+        return try await getEffectiveOcrConfig(fallback: fallback, fallbackDisabled: fallback == nil)
+    }
 }
