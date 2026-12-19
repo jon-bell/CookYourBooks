@@ -3835,9 +3835,7 @@ async function pushMulticookSession(
     ai_plan_fingerprint:
       typeof local.ai_plan_fingerprint === 'string' ? local.ai_plan_fingerprint : null,
   };
-  const { error } = await client
-    .from('multicook_sessions')
-    .upsert(payload, { onConflict: 'id' });
+  const { error } = await client.from('multicook_sessions').upsert(payload, { onConflict: 'id' });
   if (error) throw error;
 }
 

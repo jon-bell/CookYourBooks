@@ -2618,8 +2618,12 @@ function parseMulticookProgress(text: string | null): MulticookProgressState {
     const parsed = JSON.parse(text) as Partial<MulticookProgressState>;
     return {
       checkedMiseKeys: Array.isArray(parsed.checkedMiseKeys) ? parsed.checkedMiseKeys : [],
-      checkedIngredientKeys: Array.isArray(parsed.checkedIngredientKeys) ? parsed.checkedIngredientKeys : [],
-      checkedEquipmentKeys: Array.isArray(parsed.checkedEquipmentKeys) ? parsed.checkedEquipmentKeys : [],
+      checkedIngredientKeys: Array.isArray(parsed.checkedIngredientKeys)
+        ? parsed.checkedIngredientKeys
+        : [],
+      checkedEquipmentKeys: Array.isArray(parsed.checkedEquipmentKeys)
+        ? parsed.checkedEquipmentKeys
+        : [],
       completedStepKeys: Array.isArray(parsed.completedStepKeys) ? parsed.completedStepKeys : [],
     };
   } catch {
@@ -2638,8 +2642,7 @@ function parseMulticookAIPlan(text: string | null): MulticookAIPlan | undefined 
 }
 
 function rowToMulticookSessionRecord(row: MulticookSessionLocalRow): MulticookSessionRecord {
-  const status =
-    row.status === 'PLANNED' || row.status === 'COMPLETED' ? row.status : 'ACTIVE';
+  const status = row.status === 'PLANNED' || row.status === 'COMPLETED' ? row.status : 'ACTIVE';
   return {
     id: row.id,
     title: row.title,
@@ -2876,7 +2879,10 @@ export class LocalMulticookSessionRepository {
     const r = rows[0];
     if (!r) return null;
     const status =
-      r.status === 'PENDING' || r.status === 'CLAIMED' || r.status === 'DONE' || r.status === 'FAILED'
+      r.status === 'PENDING' ||
+      r.status === 'CLAIMED' ||
+      r.status === 'DONE' ||
+      r.status === 'FAILED'
         ? r.status
         : 'FAILED';
     return {
