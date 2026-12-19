@@ -95,6 +95,7 @@ export async function loadBook(
     heldForReview: 0,
   };
 
+  const fallbackModel = opts.fallbackModel?.trim() || undefined;
   const existing = opts.force ? null : await findBatch(client, batchNameFor(book, opts.label));
   let targets: (Target | undefined)[] | undefined = opts.splitPages
     ? undefined
@@ -104,15 +105,24 @@ export async function loadBook(
     opts.log(`  = batch already exists (${existing}) — resuming`);
     // Pair items with recipes by what was uploaded, not by today's corpus:
     // renaming or adding a recipe folder reorders the list.
-    const manifest = await readManifest(client, userId, existing);
-    if (manifest) targets = manifest;
-    else if (targets)
-      opts.log('  ! no demo manifest on this batch — pairing items by corpus order');
-    if (opts.fallbackModel) await applyFallback(client, existing, opts);
+    if (!opts.splitPages) {
+      const manifest = await readManifest(client, userId, existing, opts.log);
+      if (manifest) targets = manifest;
+      else opts.log('  ! no demo manifest on this batch — pairing items by corpus order');
+    }
+    if (fallbackModel) await applyFallback(client, existing, fallbackModel, opts.log);
   } else {
     const config = await resolveOcrConfig(client, opts);
-    result.batchId = await uploadBatch(client, userId, book, recipes, collectionId, config, opts);
-    if (targets) await writeManifest(client, userId, result.batchId, targets);
+    result.batchId = await uploadBatch(
+      client,
+      userId,
+      book,
+      recipes,
+      collectionId,
+      config,
+      { ...opts, fallbackModel },
+      targets,
+    );
     result.uploaded = recipes.length;
     const { error } = await client.rpc('ocr_kick', { p_batch_id: result.batchId });
     if (error) {
@@ -214,6 +224,7 @@ async function uploadBatch(
   collectionId: string,
   config: OcrConfig,
   opts: LoadOptions,
+  targets: readonly (Target | undefined)[] | undefined,
 ): Promise<string> {
   const batchId = randomUUID();
   const pagePath = (id: string) => `${userId}/${batchId}/pages/${id}.jpg`;
@@ -258,6 +269,7 @@ async function uploadBatch(
     opts.log(`  ↑ ${unit.label} (${unit.pages.length} page${unit.pages.length > 1 ? 's' : ''})`);
   }
   opts.log(`  uploaded ${uploaded}/${total} page images`);
+  if (targets) await writeManifest(client, userId, batchId, targets);
 
   const { error: batchError } = await client.from('import_batches').insert({
     id: batchId,
@@ -352,9 +364,18 @@ async function readManifest(
   client: DemoClient,
   userId: string,
   batchId: string,
+  log: (line: string) => void,
 ): Promise<(Target | undefined)[] | null> {
-  const { data } = await client.storage.from('imports').download(manifestPath(userId, batchId));
-  if (!data) return null;
+  const { data, error } = await client.storage
+    .from('imports')
+    .download(manifestPath(userId, batchId));
+  if (error) {
+    // Missing manifest (404 / Object not found) is expected for older batches.
+    if (!/not found|404/i.test(error.message)) {
+      log(`  ! demo manifest read failed: ${error.message}`);
+    }
+    return null;
+  }
   try {
     const parsed = JSON.parse(await data.text()) as { targets?: (Target | null)[] };
     return Array.isArray(parsed.targets) ? parsed.targets.map((t) => t ?? undefined) : null;
@@ -363,27 +384,39 @@ async function readManifest(
   }
 }
 
-/** Point an existing batch's fallback at `opts.fallbackModel` and re-queue any
- *  pages parked on a refusal (import_set_recitation_policy un-parks them). */
-async function applyFallback(client: DemoClient, batchId: string, opts: LoadOptions) {
+/** Point an existing batch's fallback at `fallbackModel` (matching the batch's
+ *  provider + endpoint) and re-queue any pages parked on or failed by a
+ *  recitation refusal. */
+async function applyFallback(
+  client: DemoClient,
+  batchId: string,
+  fallbackModel: string,
+  log: (line: string) => void,
+) {
   const { data: batch, error } = await client
     .from('import_batches')
-    .select('default_provider')
+    .select('default_provider, default_endpoint')
     .eq('id', batchId)
     .single();
   if (error) throw error;
-  const { error: updateError } = await client
-    .from('import_batches')
-    .update({ fallback_provider: batch.default_provider, fallback_model: opts.fallbackModel })
-    .eq('id', batchId);
-  if (updateError) throw updateError;
+  const { error: fallbackError } = await client.rpc('import_set_batch_fallback', {
+    p_batch_id: batchId,
+    p_provider: batch.default_provider,
+    p_model: fallbackModel,
+    ...(batch.default_endpoint ? { p_endpoint: batch.default_endpoint } : {}),
+  });
+  if (fallbackError) throw fallbackError;
   const { error: policyError } = await client.rpc('import_set_recitation_policy', {
     p_batch_id: batchId,
     p_policy: 'FALLBACK',
   });
   if (policyError) throw policyError;
+  const { error: retryError } = await client.rpc('import_retry_recitation_failures', {
+    p_batch_id: batchId,
+  });
+  if (retryError) throw retryError;
   const { error: kickError } = await client.rpc('ocr_kick', { p_batch_id: batchId });
-  if (kickError) opts.log(`  ! ocr_kick: ${kickError.message}`);
+  if (kickError) log(`  ! ocr_kick: ${kickError.message}`);
 }
 
 interface ItemRow {
@@ -491,7 +524,7 @@ async function promoteBatch(
       // model's `complete` flag adds nothing but noise there — it has marked
       // two-page recipes incomplete when judging page by page. Keep the
       // structural bar (title, ingredients, steps, nothing unplaced).
-      const judged = normalizeDraft(targetRecipe ? { ...d, complete: undefined } : d);
+      const judged = normalizeDraft(target ? { ...d, complete: undefined } : d);
       (isDraftAutoAcceptable(judged) ? accepted : remaining).push(d);
     }
     held += remaining.length;

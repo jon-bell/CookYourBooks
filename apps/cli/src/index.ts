@@ -254,7 +254,7 @@ demoCommand
   .option('--label <label>', 'Append to the batch name, so this run gets its own batch')
   .option(
     '--fallback-model <model>',
-    'Retry pages the model refuses (e.g. Gemini "recitation") on this model; also re-queues refused pages when resuming',
+    'Retry pages the model refuses (e.g. Gemini "recitation") on this model (same provider); also re-queues refused pages when resuming',
   )
   .option('--dry-run', 'List what would be loaded, then exit')
   .action(
@@ -321,7 +321,7 @@ demoCommand
               promptOverride: opts.promptFile ? readFileSync(opts.promptFile, 'utf8') : undefined,
               splitPages: opts.splitPages ?? false,
               label: opts.label,
-              fallbackModel: opts.fallbackModel,
+              fallbackModel: opts.fallbackModel?.trim() || undefined,
               log: (line) => console.error(line),
             }),
           );
