@@ -31,6 +31,7 @@ struct ImportBatchDetailView: View {
     var body: some View {
         List {
             headerSection
+            if awaitingGroupingCount > 0 { awaitingGroupingSection }
             if recitationCount > 0 { recitationSection }
             if failedOtherCount > 0 { failuresSection }
             if readyItems.count > 0 { acceptSection }
@@ -38,6 +39,20 @@ struct ImportBatchDetailView: View {
         }
         .navigationTitle(batch.flatMap { $0.name.isEmpty ? nil : $0.name } ?? "Import Batch")
         .toolbar {
+            if !activeItems.isEmpty {
+                ToolbarItem(placement: .automatic) {
+                    NavigationLink {
+                        ImportGroupingView(
+                            batchId: batchId,
+                            batchName: batch?.name ?? "Import Batch"
+                        ) {
+                            Task { await load() }
+                        }
+                    } label: {
+                        Label("Organize", systemImage: "square.grid.2x2")
+                    }
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await load() } } label: {
                     if isLoading { ProgressView().controlSize(.small) } else { Label("Refresh", systemImage: "arrow.clockwise") }
@@ -60,6 +75,7 @@ struct ImportBatchDetailView: View {
     private var headerSection: some View {
         Section {
             HStack(spacing: 6) {
+                if awaitingGroupingCount > 0 { ImportStatusBadge(text: "\(awaitingGroupingCount) to organize", color: .purple) }
                 if inFlightCount > 0 { ImportStatusBadge(text: "\(inFlightCount) processing", color: .blue, spinning: true) }
                 if readyItems.count > 0 { ImportStatusBadge(text: "\(readyItems.count) ready", color: .green) }
                 if recitationCount > 0 { ImportStatusBadge(text: "\(recitationCount) refused", color: .orange) }
@@ -72,10 +88,42 @@ struct ImportBatchDetailView: View {
             }
             if let infoMessage { Label(infoMessage, systemImage: "info.circle").font(.footnote) }
             if let errorMessage { Label(errorMessage, systemImage: "exclamationmark.triangle").foregroundStyle(.red).font(.footnote) }
+            if !activeItems.isEmpty && awaitingGroupingCount == 0 {
+                NavigationLink {
+                    ImportGroupingView(
+                        batchId: batchId,
+                        batchName: batch?.name ?? "Import Batch"
+                    ) {
+                        Task { await load() }
+                    }
+                } label: {
+                    Label("Organize / Re-group Pages", systemImage: "square.grid.2x2")
+                }
+            }
             if inFlightCount > 0 {
                 Button("Process Now") { kick() }
                     .disabled(isWorking)
             }
+        }
+    }
+
+    private var awaitingGroupingSection: some View {
+        Section {
+            Text("\(awaitingGroupingCount) page\(awaitingGroupingCount == 1 ? "" : "s") waiting to be grouped into recipes before OCR starts.")
+                .font(.footnote)
+            NavigationLink {
+                ImportGroupingView(
+                    batchId: batchId,
+                    batchName: batch?.name ?? "Import Batch"
+                ) {
+                    Task { await load() }
+                }
+            } label: {
+                Label("Organize Pages & Start OCR", systemImage: "square.grid.2x2")
+                    .font(.body.weight(.semibold))
+            }
+        } header: {
+            Text("Needs Grouping")
         }
     }
 
@@ -152,6 +200,8 @@ struct ImportBatchDetailView: View {
 
     // MARK: Derived
 
+    private var activeItems: [ImportItem] { items.filter { $0.status != .discarded } }
+    private var awaitingGroupingCount: Int { items.filter { $0.status == .awaitingGrouping }.count }
     private var inFlightCount: Int { items.filter { $0.status.isInFlight }.count }
     private var readyItems: [ImportItem] { items.filter { $0.isReadyForReview && $0.kind == ImportPageKind.recipe.rawValue } }
     private var readyDraftCount: Int { readyItems.reduce(0) { $0 + $1.parsedDrafts.count } }

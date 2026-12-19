@@ -60,11 +60,25 @@ struct ImportItemReviewView: View {
                 }
             }
 
-            if item.status == .awaitingGrouping || item.status == .bakeoffReady {
+            if item.status == .awaitingGrouping {
                 Section {
-                    Text(item.status == .awaitingGrouping
-                         ? "Confirm the page grouping on the web batch board to start OCR."
-                         : "Choose a model result on the web batch board to finish the comparison.")
+                    NavigationLink {
+                        ImportGroupingView(
+                            batchId: item.batchId,
+                            batchName: batch?.name ?? "Import Batch"
+                        ) {
+                            onChange()
+                            Task { try? await refresh() }
+                        }
+                    } label: {
+                        Label("Organize Pages & Start OCR", systemImage: "square.grid.2x2")
+                    }
+                }
+            }
+
+            if item.status == .bakeoffReady {
+                Section {
+                    Text("Choose a model result on the web batch board to finish the comparison.")
                 }
             }
 
@@ -161,12 +175,22 @@ struct ImportItemReviewView: View {
         .navigationTitle(item.parsedDrafts.first?.title ?? "Review Page")
         .sheet(isPresented: $showFullImage) {
             NavigationStack {
-                ScrollView {
+                TabView {
                     ForEach([item.storagePath] + item.extraStoragePaths, id: \.self) { path in
-                        ImportStorageThumbnail(path: path, fits: true)
-                            .frame(minWidth: 320, minHeight: 480)
+                        ImportZoomableContainer(resetID: path) {
+                            ImportStorageThumbnail(path: path, fits: true)
+                        }
+                        .background(Color.black)
                     }
                 }
+                #if os(iOS)
+                .tabViewStyle(.page(indexDisplayMode: .automatic))
+                #endif
+                .background(Color.black)
+                .navigationTitle("Page \(item.pageIndex + 1)")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { showFullImage = false } }
                 }

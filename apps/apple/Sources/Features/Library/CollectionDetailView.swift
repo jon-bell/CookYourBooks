@@ -74,6 +74,7 @@ struct CollectionDetailView: View {
     @State private var filter: CollectionRecipeFilter = .all
     @State private var sort: CollectionRecipeSort = .manual
     @State private var showingRecipeEditor = false
+    @State private var showingScanPages = false
     @State private var showingEditCollection = false
     @State private var confirmingDelete = false
     @State private var editingNote: CollectionNote?
@@ -125,6 +126,12 @@ struct CollectionDetailView: View {
         .toolbar { toolbarContent }
         .sheet(isPresented: $showingRecipeEditor, onDismiss: load) {
             RecipeEditorView(collectionId: collectionId, existing: nil)
+        }
+        .navigationDestination(isPresented: $showingScanPages) {
+            ScanPagesView(
+                suggestedName: collection?.title ?? "",
+                initialCollectionId: collectionId
+            )
         }
         .sheet(isPresented: $showingEditCollection, onDismiss: load) {
             if let collection {
@@ -343,6 +350,7 @@ struct CollectionDetailView: View {
         ToolbarItem(placement: .primaryAction) {
             Menu {
                 Button("Add Recipe", systemImage: "plus") { showingRecipeEditor = true }
+                Button("Scan Pages", systemImage: "camera.viewfinder") { showingScanPages = true }
                 Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
                 Divider()
                 Button("Edit Collection", systemImage: "pencil") { showingEditCollection = true }

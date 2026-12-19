@@ -68,6 +68,18 @@ public enum ImportPageKind: String, Sendable, Codable, Hashable, CaseIterable {
     case recipe = "RECIPE"
     case toc = "TOC"
     case notes = "NOTES"
+
+    public var label: String {
+        switch self {
+        case .recipe: "Recipe"
+        case .toc: "Contents"
+        case .notes: "Notes"
+        }
+    }
+
+    public init(wire: String?) {
+        self = wire.flatMap { ImportPageKind(rawValue: $0.uppercased()) } ?? .recipe
+    }
 }
 
 public enum ImportSourceKind: String, Sendable, Codable, Hashable {
@@ -452,11 +464,17 @@ public struct ImportBatchUploadInput: Sendable {
     public var sourceKind: ImportSourceKind
     public var pages: [ImportPageUpload]
     /// Call `ocr_kick` after the rows land (best-effort; pg_cron picks it up otherwise).
+    /// Ignored when `awaitGrouping` is true.
     public var kick: Bool
+    /// When true, every page uploads as its own `AWAITING_GROUPING` item (both full
+    /// + thumb) without folding `joinsPrevious`, and the worker is NOT kicked until
+    /// `finalizeImportGrouping` releases the groups to `PENDING`.
+    public var awaitGrouping: Bool
 
     public init(
         ownerId: String, name: String, targetCollectionId: String?, config: OcrBatchConfig,
-        sourceKind: ImportSourceKind = .images, pages: [ImportPageUpload], kick: Bool = true
+        sourceKind: ImportSourceKind = .images, pages: [ImportPageUpload], kick: Bool = true,
+        awaitGrouping: Bool = false
     ) {
         self.ownerId = ownerId
         self.name = name
@@ -465,6 +483,7 @@ public struct ImportBatchUploadInput: Sendable {
         self.sourceKind = sourceKind
         self.pages = pages
         self.kick = kick
+        self.awaitGrouping = awaitGrouping
     }
 }
 
@@ -503,6 +522,66 @@ public enum ImportPagePlanner {
             }
         }
         return out.enumerated().map { ImportPagePlanEntry(leaderIndex: $1.leader, pageIndex: $0, extraIndices: $1.extras) }
+    }
+}
+
+/// Hardware volume button direction when scanning cookbook pages on iOS.
+/// Mirrors `apps/mobile/ios/App/App/CybVolumeButtonPlugin.swift` + `CameraScanner.tsx`:
+/// - `down`: capture a new recipe page (`joinsPrevious = false`)
+/// - `up`: capture and continue the previous recipe (`joinsPrevious = true` when a previous page exists)
+public enum VolumeShutterDirection: String, Sendable, Hashable {
+    case up
+    case down
+
+    public func joinsPrevious(existingPageCount: Int) -> Bool {
+        self == .up && existingPageCount > 0
+    }
+}
+
+/// Pure grouping model mirroring `apps/web/src/import/groupingModel.ts`.
+/// `removedSplits` holds boundary indices `i` (between page `i` and page `i + 1`)
+/// whose split has been REMOVED — merging those adjacent pages into one recipe group.
+public enum ImportGroupingModel {
+    /// Convert capture-time `joinsPrevious` flags into initial `removedSplits`.
+    /// Page `i` joining its predecessor removes split `i - 1`. Leading `true` is ignored.
+    public static func initialRemovedSplits(joinsPrevious: [Bool]) -> Set<Int> {
+        var splits: Set<Int> = []
+        for i in 1..<joinsPrevious.count where joinsPrevious[i] {
+            splits.insert(i - 1)
+        }
+        return splits
+    }
+
+    public static func toggleSplit(_ set: Set<Int>, at index: Int) -> Set<Int> {
+        var next = set
+        if next.contains(index) {
+            next.remove(index)
+        } else {
+            next.insert(index)
+        }
+        return next
+    }
+
+    public static func mergeAllSplits(pageCount: Int) -> Set<Int> {
+        guard pageCount > 1 else { return [] }
+        return Set(0..<(pageCount - 1))
+    }
+
+    public static func deriveGroups<T>(_ items: [T], removedSplits: Set<Int>) -> [[T]] {
+        guard let first = items.first else { return [] }
+        var groups: [[T]] = [[first]]
+        for i in 1..<items.count {
+            if removedSplits.contains(i - 1) {
+                groups[groups.count - 1].append(items[i])
+            } else {
+                groups.append([items[i]])
+            }
+        }
+        return groups
+    }
+
+    public static func buildFinalizePayload(_ groups: [[ImportItem]]) -> [[String]] {
+        groups.map { $0.map(\.id) }
     }
 }
 
@@ -1018,7 +1097,11 @@ extension SupabaseClient {
         }
         let owner = input.ownerId
         let pageIds = input.pages.map { _ in makeId() }
-        let plan = ImportPagePlanner.plan(input.pages)
+        // In group-first mode (`awaitGrouping`), every page uploads as its own
+        // AWAITING_GROUPING item so chaining remains undoable on the organizer screen.
+        let plan: [ImportPagePlanEntry] = input.awaitGrouping
+            ? input.pages.indices.map { ImportPagePlanEntry(leaderIndex: $0, pageIndex: $0, extraIndices: []) }
+            : ImportPagePlanner.plan(input.pages)
 
         let cfg = input.config
         let prompt = cfg.prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1120,6 +1203,7 @@ extension SupabaseClient {
 
         onProgress?(ImportUploadProgress(phase: .finalizing, done: 0, total: 1))
         // 3. Item rows (same shape as web `buildImportItemInsertPayload`).
+        let initialStatus = input.awaitGrouping ? ImportItemStatus.awaitingGrouping : .pending
         let itemRows: [[String: Any]] = plan.map { entry in
             let page = input.pages[entry.leaderIndex]
             let id = pageIds[entry.leaderIndex]
@@ -1137,7 +1221,7 @@ extension SupabaseClient {
                 "assigned_recipe_id": NSNull(),
                 "is_toc": page.kind == .toc,
                 "kind": page.kind.rawValue,
-                "status": ImportItemStatus.pending.rawValue,
+                "status": initialStatus.rawValue,
                 "extra_storage_paths": entry.extraIndices.map {
                     Self.importPagePath(ownerId: owner, batchId: batchId, itemId: pageIds[$0])
                 },
@@ -1150,9 +1234,9 @@ extension SupabaseClient {
             returnRepresentation: false
         )
 
-        // 4. Nudge the worker (best-effort; pg_cron's tick picks the batch up otherwise).
+        // 4. Nudge the worker (best-effort; skipped when awaiting grouping).
         var kickError: String?
-        if input.kick {
+        if input.kick && !input.awaitGrouping {
             onProgress?(ImportUploadProgress(phase: .kicking, done: 0, total: 1))
             do {
                 try await kickOcr(batchId: batchId)
@@ -1318,6 +1402,77 @@ extension SupabaseClient {
     /// Short-lived signed URL for a page/thumb image in the private `imports` bucket.
     public func importImageURL(path: String, expiresIn: Int = 3600) async throws -> URL {
         try await storageSignedURL(bucket: Self.importsBucket, path: path, expiresIn: expiresIn)
+    }
+
+    /// Download raw bytes of a stored import page/thumb from the private `imports` bucket.
+    public func downloadImportImage(path: String) async throws -> Data {
+        try await storageDownload(bucket: Self.importsBucket, path: path)
+    }
+
+    /// Overwrite a page's stored full + thumb JPEGs in place (used after rotating a page).
+    public func replaceImportItemImage(
+        storagePath: String,
+        thumbPath: String?,
+        fullJpeg: Data,
+        thumbJpeg: Data
+    ) async throws {
+        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
+        if let thumbPath, !thumbPath.isEmpty {
+            try await storageUpload(bucket: Self.importsBucket, path: thumbPath, data: thumbJpeg, contentType: "image/jpeg", upsert: true)
+        }
+    }
+
+    // MARK: Grouping & Reorganize
+
+    /// Persist a changed page kind (RECIPE / TOC / NOTES) on an `AWAITING_GROUPING`
+    /// item before `finalizeImportGrouping` releases it to `PENDING`.
+    public func updateImportItemKindPreOcr(itemId: String, kind: ImportPageKind) async throws {
+        let payload: [String: Any] = [
+            "kind": kind.rawValue,
+            "is_toc": kind == .toc,
+        ]
+        try await restUpdate(
+            table: "import_items",
+            filterQuery: [
+                URLQueryItem(name: "id", value: "eq.\(itemId)"),
+                URLQueryItem(name: "status", value: "eq.AWAITING_GROUPING"),
+            ],
+            jsonBody: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        )
+    }
+
+    /// `import_finalize_grouping`: confirm groups for an `AWAITING_GROUPING` batch.
+    /// Each inner array is `[primaryId, ...absorbedIds]`.
+    public func finalizeImportGrouping(batchId: String, groups: [[String]]) async throws {
+        try await importRPC("import_finalize_grouping", [
+            "p_batch_id": batchId,
+            "p_groups": groups,
+        ])
+    }
+
+    /// `import_set_item_kind`: re-tag an already-OCR'd item's page kind (RECIPE / TOC / NOTES)
+    /// and re-arm it for a fresh OCR pass server-side.
+    public func setImportItemKind(itemId: String, kind: ImportPageKind) async throws {
+        try await importRPC("import_set_item_kind", [
+            "p_item_id": itemId,
+            "p_kind": kind.rawValue,
+        ])
+    }
+
+    /// `import_merge_items`: absorb continuation items into `primaryId` and re-OCR together.
+    public func mergeImportItems(primaryId: String, absorbIds: [String]) async throws {
+        guard !absorbIds.isEmpty else { return }
+        try await importRPC("import_merge_items", [
+            "p_primary_id": primaryId,
+            "p_absorb_ids": absorbIds,
+        ])
+    }
+
+    /// `import_split_item`: break a committed multi-page recipe back into standalone pages.
+    public func splitImportItem(primaryId: String) async throws {
+        try await importRPC("import_split_item", [
+            "p_primary_id": primaryId,
+        ])
     }
 
     // MARK: Retry / Re-OCR

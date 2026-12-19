@@ -1,6 +1,7 @@
 import CookYourBooksData
 import CookYourBooksDomain
 import CookYourBooksSync
+import CoreGraphics
 import CryptoKit
 import Foundation
 import ImageIO
@@ -33,6 +34,18 @@ struct ImportPreparedPage: Identifiable, Hashable, Sendable {
 
     var upload: ImportPageUpload {
         ImportPageUpload(fullJpeg: fullJpeg, thumbJpeg: thumbJpeg, kind: kind, joinsPrevious: joinsPrevious, sourcePdfPage: sourcePdfPage)
+    }
+
+    func rotated(by quarterTurns: Int) -> ImportPreparedPage? {
+        guard let rotated = ImportImageProcessor.rotate(jpegData: fullJpeg, quarterTurns: quarterTurns) else { return nil }
+        return ImportPreparedPage(
+            id: id,
+            fullJpeg: rotated.fullJpeg,
+            thumbJpeg: rotated.thumbJpeg,
+            joinsPrevious: joinsPrevious,
+            kind: kind,
+            sourcePdfPage: sourcePdfPage
+        )
     }
 }
 
@@ -104,19 +117,174 @@ enum ImportImageProcessor {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
+
+    /// Rotate JPEG bytes by `quarterTurns` × 90° clockwise (negative = CCW) and
+    /// produce fresh full + thumbnail JPEGs. Pure CoreGraphics/ImageIO so it runs
+    /// identically on iOS and macOS.
+    static func rotate(jpegData data: Data, quarterTurns: Int) -> (fullJpeg: Data, thumbJpeg: Data)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let original = downscaled(source: source, targetWidth: pageWidth) else { return nil }
+        let turns = ((quarterTurns % 4) + 4) % 4
+        let rotatedImage: CGImage
+        if turns == 0 {
+            rotatedImage = original
+        } else {
+            let w = original.width
+            let h = original.height
+            let newW = (turns == 1 || turns == 3) ? h : w
+            let newH = (turns == 1 || turns == 3) ? w : h
+            guard let space = original.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                      data: nil,
+                      width: newW,
+                      height: newH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 0,
+                      space: space,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.translateBy(x: CGFloat(newW) / 2, y: CGFloat(newH) / 2)
+            let angle: CGFloat = switch turns {
+            case 1: -.pi / 2   // 90° CW in bottom-left CGContext coordinates
+            case 2: -.pi       // 180°
+            default: .pi / 2   // 90° CCW
+            }
+            ctx.rotate(by: angle)
+            ctx.draw(original, in: CGRect(x: -CGFloat(w) / 2, y: -CGFloat(h) / 2, width: CGFloat(w), height: CGFloat(h)))
+            guard let out = ctx.makeImage() else { return nil }
+            rotatedImage = out
+        }
+        guard let fullJpeg = jpegData(rotatedImage),
+              let fullSource = CGImageSourceCreateWithData(fullJpeg as CFData, nil),
+              let thumb = downscaled(source: fullSource, targetWidth: thumbWidth),
+              let thumbJpeg = jpegData(thumb) else { return nil }
+        return (fullJpeg, thumbJpeg)
+    }
+}
+
+/// Adjustable thumbnail size for the page organizer (persisted per-device, matching web S/M/L).
+enum ImportThumbSize: String, CaseIterable, Identifiable, Sendable {
+    case sm, md, lg
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .sm: "S"
+        case .md: "M"
+        case .lg: "L"
+        }
+    }
+
+    var width: CGFloat {
+        switch self {
+        case .sm: 84
+        case .md: 112
+        case .lg: 152
+        }
+    }
+
+    var height: CGFloat { width * 4 / 3 }
+
+    private static let defaultsKey = "cookyourbooks.import.thumbSize"
+
+    static func load() -> ImportThumbSize {
+        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+              let value = ImportThumbSize(rawValue: raw) else { return .md }
+        return value
+    }
+
+    func save() {
+        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+    }
 }
 
 /// Displays JPEG bytes without UIImage/NSImage.
 struct ImportJPEGThumbnail: View {
     let data: Data
+    var fits = false
     var body: some View {
         if let cg = ImportImageProcessor.cgImage(from: data) {
             Image(decorative: cg, scale: 1)
                 .resizable()
-                .scaledToFill()
+                .aspectRatio(contentMode: fits ? .fit : .fill)
         } else {
             Color.secondary.opacity(0.2)
         }
+    }
+}
+
+/// Pinch-to-zoom, drag-to-pan, double-tap-to-reset container for full-screen page inspection.
+struct ImportZoomableContainer<Content: View>: View {
+    let resetID: AnyHashable
+    @ViewBuilder let content: () -> Content
+
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    private let minScale: CGFloat = 1
+    private let maxScale: CGFloat = 6
+
+    var body: some View {
+        GeometryReader { geo in
+            content()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(scale)
+                .offset(offset)
+                .contentShape(Rectangle())
+                .gesture(magnificationGesture)
+                .simultaneousGesture(scale > 1.01 ? dragGesture : nil)
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(duration: 0.25)) {
+                        if scale > 1.05 {
+                            resetTransform()
+                        } else {
+                            scale = 2.5
+                            lastScale = 2.5
+                        }
+                    }
+                }
+        }
+        .clipped()
+        .onChange(of: resetID) { _, _ in resetTransform() }
+    }
+
+    private var magnificationGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                let proposed = lastScale * value.magnification
+                scale = min(max(proposed, minScale), maxScale)
+                if scale <= 1.01 { offset = .zero }
+            }
+            .onEnded { _ in
+                if scale <= 1.05 {
+                    withAnimation(.spring(duration: 0.2)) { resetTransform() }
+                } else {
+                    lastScale = scale
+                }
+            }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                offset = CGSize(
+                    width: lastOffset.width + value.translation.width,
+                    height: lastOffset.height + value.translation.height
+                )
+            }
+            .onEnded { _ in
+                lastOffset = offset
+            }
+    }
+
+    private func resetTransform() {
+        scale = 1
+        lastScale = 1
+        offset = .zero
+        lastOffset = .zero
     }
 }
 
@@ -125,6 +293,7 @@ struct ImportStorageThumbnail: View {
     @Environment(AppModel.self) private var model
     let path: String?
     var fits = false
+    var reloadToken: Int = 0
     @State private var url: URL?
 
     var body: some View {
@@ -142,7 +311,7 @@ struct ImportStorageThumbnail: View {
                     .overlay(Image(systemName: "doc.text.image").foregroundStyle(.secondary))
             }
         }
-        .task(id: path) {
+        .task(id: "\(path ?? "")#\(reloadToken)") {
             url = nil
             guard let path, !path.isEmpty else { return }
             let signed = try? await model.supabaseClient.importImageURL(path: path)

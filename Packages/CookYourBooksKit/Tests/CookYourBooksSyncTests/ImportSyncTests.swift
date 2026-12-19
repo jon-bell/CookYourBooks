@@ -702,6 +702,122 @@ struct ImportSyncTests {
         #expect(drafts[0].instructions.first?.text == "Simmer.")
         #expect(ImportDraftDecoder.decodeDrafts(nil).isEmpty)
     }
+
+    // MARK: Grouping, reorganize & volume shutter
+
+    @Test("VolumeShutterDirection maps up to continue-previous and down to new recipe")
+    func volumeShutterDirection() {
+        #expect(VolumeShutterDirection.down.joinsPrevious(existingPageCount: 0) == false)
+        #expect(VolumeShutterDirection.down.joinsPrevious(existingPageCount: 3) == false)
+        #expect(VolumeShutterDirection.up.joinsPrevious(existingPageCount: 0) == false)
+        #expect(VolumeShutterDirection.up.joinsPrevious(existingPageCount: 1) == true)
+        #expect(VolumeShutterDirection.up.joinsPrevious(existingPageCount: 5) == true)
+    }
+
+    @Test("ImportGroupingModel derives groups, toggles splits, and builds finalize payloads")
+    func groupingModel() {
+        let initial = ImportGroupingModel.initialRemovedSplits(joinsPrevious: [true, true, false, true])
+        #expect(initial == [0, 2])
+        let items = [
+            ImportItem(id: "i0", batchId: "b", pageIndex: 0),
+            ImportItem(id: "i1", batchId: "b", pageIndex: 1),
+            ImportItem(id: "i2", batchId: "b", pageIndex: 2),
+            ImportItem(id: "i3", batchId: "b", pageIndex: 3),
+        ]
+        let groups = ImportGroupingModel.deriveGroups(items, removedSplits: initial)
+        #expect(ImportGroupingModel.buildFinalizePayload(groups) == [["i0", "i1"], ["i2", "i3"]])
+
+        let toggled = ImportGroupingModel.toggleSplit(initial, at: 0)
+        #expect(toggled == [2])
+        let mergedAll = ImportGroupingModel.mergeAllSplits(pageCount: 4)
+        #expect(mergedAll == [0, 1, 2])
+        #expect(ImportGroupingModel.deriveGroups(items, removedSplits: mergedAll).count == 1)
+        #expect(ImportGroupingModel.mergeAllSplits(pageCount: 1).isEmpty)
+    }
+
+    @Test("uploadImportBatch with awaitGrouping uploads every page as AWAITING_GROUPING without kicking OCR")
+    func uploadAwaitGrouping() async throws {
+        let transport = ImportTransport { _ in HTTPResponse(statusCode: 200, body: Data("null".utf8)) }
+        let sb = client(transport)
+        let counter = IdCounter()
+        let pages = [
+            ImportPageUpload(fullJpeg: Data([1]), thumbJpeg: Data([2]), kind: .recipe, joinsPrevious: false),
+            ImportPageUpload(fullJpeg: Data([3]), thumbJpeg: Data([4]), kind: .notes, joinsPrevious: true),
+        ]
+        let input = ImportBatchUploadInput(
+            ownerId: "user-42",
+            name: "Book Scan",
+            targetCollectionId: "col-1",
+            config: OcrBatchConfig(provider: "gemini", model: "gemini-2.5-flash"),
+            pages: pages,
+            awaitGrouping: true
+        )
+        let result = try await sb.uploadImportBatch(input, batchId: "batch-g", makeId: { counter.next() })
+        #expect(result.itemIds == ["p0", "p1"])
+        #expect(result.kickError == nil)
+
+        let reqs = await transport.requests
+        // Both pages get full + thumb uploads (4 total)
+        let uploads = reqs.filter { $0.url.path.contains("/storage/v1/object/imports/") }
+        #expect(uploads.count == 4)
+        // ocr_kick must NOT be called
+        #expect(!reqs.contains { $0.url.path == "/rest/v1/rpc/ocr_kick" })
+
+        let itemsReq = try #require(reqs.first { $0.url.path == "/rest/v1/import_items" })
+        let items = try #require(body(itemsReq) as? [[String: Any]])
+        #expect(items.count == 2)
+        #expect(items[0]["status"] as? String == "AWAITING_GROUPING")
+        #expect(items[1]["status"] as? String == "AWAITING_GROUPING")
+        #expect(items[1]["kind"] as? String == "NOTES")
+        #expect((items[0]["extra_storage_paths"] as? [String])?.isEmpty == true)
+    }
+
+    @Test("Grouping and reorganize RPCs + image replacement hit the expected endpoints")
+    func groupingAndReorganizeRPCs() async throws {
+        let transport = ImportTransport { req in
+            if req.url.path.contains("/storage/v1/object/authenticated/") {
+                return HTTPResponse(statusCode: 200, body: Data([0xFF, 0xD8, 0xFF]))
+            }
+            return HTTPResponse(statusCode: 200, body: Data("null".utf8))
+        }
+        let sb = client(transport)
+
+        try await sb.updateImportItemKindPreOcr(itemId: "i1", kind: .notes)
+        try await sb.finalizeImportGrouping(batchId: "b1", groups: [["i1", "i2"], ["i3"]])
+        try await sb.setImportItemKind(itemId: "i3", kind: .toc)
+        try await sb.mergeImportItems(primaryId: "i1", absorbIds: ["i2"])
+        try await sb.splitImportItem(primaryId: "i1")
+        let downloaded = try await sb.downloadImportImage(path: "u/b1/pages/i1.jpg")
+        #expect(downloaded == Data([0xFF, 0xD8, 0xFF]))
+        try await sb.replaceImportItemImage(
+            storagePath: "u/b1/pages/i1.jpg",
+            thumbPath: "u/b1/thumbs/i1.jpg",
+            fullJpeg: Data([1, 2]),
+            thumbJpeg: Data([3, 4])
+        )
+
+        let reqs = await transport.requests
+        let patchReq = try #require(reqs.first { $0.method == "PATCH" && $0.url.path == "/rest/v1/import_items" })
+        #expect(patchReq.url.query?.contains("status=eq.AWAITING_GROUPING") == true)
+        #expect((body(patchReq) as? [String: Any])?["kind"] as? String == "NOTES")
+        #expect((body(patchReq) as? [String: Any])?["is_toc"] as? Bool == false)
+
+        let finalizeReq = try #require(reqs.first { $0.url.path == "/rest/v1/rpc/import_finalize_grouping" })
+        #expect((body(finalizeReq) as? [String: Any])?["p_batch_id"] as? String == "b1")
+        #expect((body(finalizeReq) as? [String: Any])?["p_groups"] as? [[String]] == [["i1", "i2"], ["i3"]])
+
+        let kindReq = try #require(reqs.first { $0.url.path == "/rest/v1/rpc/import_set_item_kind" })
+        #expect((body(kindReq) as? [String: Any])?["p_kind"] as? String == "TOC")
+
+        let mergeReq = try #require(reqs.first { $0.url.path == "/rest/v1/rpc/import_merge_items" })
+        #expect((body(mergeReq) as? [String: Any])?["p_absorb_ids"] as? [String] == ["i2"])
+
+        let splitReq = try #require(reqs.first { $0.url.path == "/rest/v1/rpc/import_split_item" })
+        #expect((body(splitReq) as? [String: Any])?["p_primary_id"] as? String == "i1")
+
+        let uploads = reqs.filter { $0.method == "POST" && $0.url.path.contains("/storage/v1/object/imports/") }
+        #expect(uploads.count == 2)
+    }
 }
 
 private final class IdCounter: @unchecked Sendable {

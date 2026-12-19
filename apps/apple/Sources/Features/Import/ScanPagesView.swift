@@ -20,7 +20,7 @@ struct ScanPagesView: View {
 
     @State private var pages: [ImportPreparedPage]
     @State private var batchName: String
-    @State private var collectionSelection = ""
+    @State private var collectionSelection: String
     @State private var sourceKind: ImportSourceKind
     private let sharedFileURLs: [URL]
 
@@ -43,6 +43,7 @@ struct ScanPagesView: View {
     // Capture
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showFileImporter = false
+    @State private var showLiveScanner = false
     @State private var showDocumentCamera = false
     @State private var isPreparing = false
     @State private var preparation: Task<Void, Never>?
@@ -54,15 +55,22 @@ struct ScanPagesView: View {
     @State private var errorMessage: String?
     @State private var createdBatch: ImportBatchRoute?
 
-    private static let maxPages = 120
-    private static let maxPreparedBytes = 48 * 1024 * 1024
+    private static let maxPages = 200
+    private static let maxPreparedBytes = 96 * 1024 * 1024
 
     static let newCookbookTag = "__new_cookbook__"
 
-    init(initialPages: [ImportPreparedPage] = [], sourceKind: ImportSourceKind = .images, suggestedName: String = "", sharedFileURLs: [URL] = []) {
+    init(
+        initialPages: [ImportPreparedPage] = [],
+        sourceKind: ImportSourceKind = .images,
+        suggestedName: String = "",
+        sharedFileURLs: [URL] = [],
+        initialCollectionId: String? = nil
+    ) {
         _pages = State(initialValue: initialPages)
         _sourceKind = State(initialValue: sourceKind)
         _batchName = State(initialValue: suggestedName)
+        _collectionSelection = State(initialValue: initialCollectionId ?? "")
         self.sharedFileURLs = sharedFileURLs
     }
 
@@ -77,13 +85,6 @@ struct ScanPagesView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Scan Cookbook Pages")
-        #if os(iOS)
-        .toolbar {
-            if !pages.isEmpty {
-                ToolbarItem(placement: .primaryAction) { EditButton() }
-            }
-        }
-        #endif
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.image], allowsMultipleSelection: true) { res in
             switch res {
             case .success(let urls): addFiles(urls)
@@ -100,6 +101,28 @@ struct ScanPagesView: View {
             scanIsbn(from: item)
             isbnPhotoItem = nil
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showLiveScanner) {
+            LiveCameraScannerView(
+                maxShots: max(1, Self.maxPages - pages.count),
+                onDone: { captured in
+                    showLiveScanner = false
+                    appendPrepared(captured, requested: captured.count)
+                },
+                onCancel: {
+                    showLiveScanner = false
+                },
+                onFallbackToDocumentScanner: {
+                    showLiveScanner = false
+                    #if canImport(VisionKit)
+                    if VNDocumentCameraViewController.isSupported {
+                        showDocumentCamera = true
+                    }
+                    #endif
+                }
+            )
+        }
+        #endif
         #if canImport(VisionKit) && os(iOS)
         .fullScreenCover(isPresented: $showDocumentCamera) {
             ImportDocumentCamera { prepared, count in
@@ -137,14 +160,22 @@ struct ScanPagesView: View {
 
     private var captureSection: some View {
         Section {
-            #if canImport(VisionKit) && os(iOS)
+            #if os(iOS)
+            Button {
+                showLiveScanner = true
+            } label: {
+                Label("Rapid Book Scanner (Volume Buttons)", systemImage: "camera.viewfinder")
+                    .font(.body.weight(.semibold))
+            }
+            #if canImport(VisionKit)
             if VNDocumentCameraViewController.isSupported {
                 Button {
                     showDocumentCamera = true
                 } label: {
-                    Label("Scan with Camera", systemImage: "doc.viewfinder")
+                    Label("Auto-Crop Document Scanner", systemImage: "doc.viewfinder")
                 }
             }
+            #endif
             #endif
             PhotosPicker(selection: $photoItems, maxSelectionCount: 60, matching: .images) {
                 Label("Choose from Photos", systemImage: "photo.on.rectangle.angled")
@@ -160,7 +191,11 @@ struct ScanPagesView: View {
         } header: {
             Text("Add Pages")
         } footer: {
-            Text("Shoot one recipe page per photo. Mark a page as “continues previous” when a recipe runs across a page break.")
+            #if os(iOS)
+            Text("Use the Rapid Book Scanner to shoot page after page: press Volume Down for a new recipe, Volume Up to continue the last recipe, or tap recent thumbnails to zoom and re-tag.")
+            #else
+            Text("Pick cookbook page photos, organize them into recipe groups, and tag Contents or Notes pages before uploading.")
+            #endif
         }
         .disabled(isPreparing || isUploading)
     }
@@ -168,76 +203,7 @@ struct ScanPagesView: View {
     @ViewBuilder
     private var pagesSection: some View {
         if !pages.isEmpty {
-            Section {
-                ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
-                    pageRow(index: index, page: page)
-                }
-                .onMove { pages.move(fromOffsets: $0, toOffset: $1) }
-                .onDelete { pages.remove(atOffsets: $0) }
-            } header: {
-                HStack {
-                    Text("\(pages.count) page\(pages.count == 1 ? "" : "s") · \(recipeCount) item\(recipeCount == 1 ? "" : "s")")
-                    Spacer()
-                    Button("Clear", role: .destructive) { pages.removeAll() }
-                        .font(.caption)
-                }
-            }
-        }
-    }
-
-    private func pageRow(index: Int, page: ImportPreparedPage) -> some View {
-        HStack(spacing: 12) {
-            ImportJPEGThumbnail(data: page.thumbJpeg)
-                .frame(width: 48, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.3)))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Page \(index + 1)").font(.subheadline.weight(.medium))
-                HStack(spacing: 6) {
-                    if page.kind != .recipe {
-                        Text(page.kind == .toc ? "Table of contents" : "Notes")
-                    }
-                    if page.joinsPrevious && index > 0 {
-                        Label("Continues previous", systemImage: "arrow.turn.left.up")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Menu {
-                Button {
-                    if let position = pages.firstIndex(where: { $0.id == page.id }), position > 0 {
-                        pages[position].joinsPrevious.toggle()
-                    }
-                } label: {
-                    Label(page.joinsPrevious ? "Start a New Recipe Here" : "Continues Previous Page", systemImage: "link")
-                }
-                .disabled(index == 0)
-                Picker("Page Type", selection: Binding(
-                    get: { pages.first { $0.id == page.id }?.kind ?? page.kind },
-                    set: { kind in
-                        if let position = pages.firstIndex(where: { $0.id == page.id }) { pages[position].kind = kind }
-                    }
-                )) {
-                    Text("Recipe").tag(ImportPageKind.recipe)
-                    Text("Table of Contents").tag(ImportPageKind.toc)
-                    Text("Notes").tag(ImportPageKind.notes)
-                }
-                Divider()
-                Button { move(index, by: -1) } label: { Label("Move Up", systemImage: "arrow.up") }
-                    .disabled(index == 0)
-                Button { move(index, by: 1) } label: { Label("Move Down", systemImage: "arrow.down") }
-                    .disabled(index == pages.count - 1)
-                Button(role: .destructive) { pages.removeAll { $0.id == page.id } } label: { Label("Remove", systemImage: "trash") }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            #if os(macOS)
-            .menuStyle(.button)
-            #endif
-            .buttonStyle(.borderless)
-            .fixedSize()
+            LocalPageOrganizerSection(pages: $pages, disabled: isPreparing || isUploading)
         }
     }
 
@@ -294,9 +260,13 @@ struct ScanPagesView: View {
                     }
                 }
             } else {
-                Label("OCR isn't set up yet. Add a Gemini or OpenAI-compatible key in CookYourBooks on the web (Settings → OCR), then come back.", systemImage: "key")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
+                NavigationLink {
+                    LlmSettingsView()
+                } label: {
+                    Label("OCR isn't set up yet. Tap here to add a Gemini or OpenAI-compatible key.", systemImage: "key")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
             }
         } header: {
             Text("OCR")
@@ -335,7 +305,9 @@ struct ScanPagesView: View {
     }
 
     private var uploadLabel: String {
-        guard isUploading, let progress = tracker.progress else { return "Upload & Start OCR" }
+        guard isUploading, let progress = tracker.progress else {
+            return pages.isEmpty ? "Upload & Start OCR" : "Upload & Start OCR (\(recipeCount) \(recipeCount == 1 ? "group" : "groups"))"
+        }
         switch progress.phase {
         case .uploading: return "Uploading \(progress.done)/\(progress.total)…"
         case .finalizing: return "Creating batch…"
@@ -345,12 +317,6 @@ struct ScanPagesView: View {
     }
 
     // MARK: Capture actions
-
-    private func move(_ index: Int, by delta: Int) {
-        let target = index + delta
-        guard pages.indices.contains(index), pages.indices.contains(target) else { return }
-        pages.swapAt(index, target)
-    }
 
     private func addPhotoItems(_ items: [PhotosPickerItem]) {
         prepare(count: items.count) { index in
@@ -401,9 +367,13 @@ struct ScanPagesView: View {
     private func appendPrepared(_ prepared: [ImportPreparedPage], requested: Int) {
         var added = 0
         var available = remainingBytes
-        for page in prepared.prefix(max(0, Self.maxPages - pages.count)) {
+        let hadPages = !pages.isEmpty
+        for (idx, var page) in prepared.prefix(max(0, Self.maxPages - pages.count)).enumerated() {
             available -= page.fullJpeg.count + page.thumbJpeg.count
             guard available >= 0 else { break }
+            if !hadPages && idx == 0 {
+                page.joinsPrevious = false
+            }
             pages.append(page)
             added += 1
         }
