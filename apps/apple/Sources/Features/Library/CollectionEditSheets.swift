@@ -42,6 +42,13 @@ struct EditCollectionSheet: View {
     private var isOnline: Bool { !(model.session?.accessToken.isEmpty ?? true) }
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Hard rule mirrored at the DB layer (web `CollectionPage.isbnBlocksPublic`):
+    /// a published book with an ISBN contains copyrighted material and can
+    /// never be made public. Reads the live field so typing an ISBN blocks it too.
+    private var isbnBlocksPublic: Bool {
+        collection.sourceType == .publishedBook && !isbn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -80,12 +87,14 @@ struct EditCollectionSheet: View {
 
                 Section {
                     Toggle("Public on Discover", isOn: $isPublic)
-                        .disabled(!isOnline || collection.moderationState == .takenDown)
+                        .disabled(!isOnline || collection.moderationState == .takenDown || (isbnBlocksPublic && !collection.isPublic))
                 } header: {
                     Text("Sharing")
                 } footer: {
                     if collection.moderationState == .takenDown {
                         Text("This collection was unpublished by a moderator\(collection.moderationReason.map { ": \($0)" } ?? ".")")
+                    } else if isbnBlocksPublic && !collection.isPublic {
+                        Text("Cookbooks with an ISBN can't be made public — those recipes belong to the publisher. Remove the ISBN to publish a personal adaptation.")
                     } else if !isOnline {
                         Text("Sign in to publish collections.")
                     } else {
@@ -148,6 +157,9 @@ struct EditCollectionSheet: View {
         .frame(minWidth: 420, minHeight: 480)
         #endif
         .onAppear(perform: seed)
+        .onChange(of: isbn) { _, _ in
+            if isbnBlocksPublic && !collection.isPublic { isPublic = false }
+        }
     }
 
     private func seed() {
@@ -218,7 +230,7 @@ struct EditCollectionSheet: View {
                 let update = edited(current, coverPath: newCover)
                 if update != current {
                     try repo.saveCollection(update, ownerId: owner)
-                    model.refreshOutboxCount()
+                    model.scheduleLibraryPush()
                 }
                 lastSavedFields = update
                 savedCoverPath = newCover
@@ -412,7 +424,7 @@ struct CollectionNoteEditor: View {
         do {
             try verifyWritableCollection(repo, owner: owner)
             try repo.saveCollectionNote(note, ownerId: owner)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -424,7 +436,7 @@ struct CollectionNoteEditor: View {
         do {
             try verifyWritableCollection(repo, owner: model.currentOwnerId)
             try repo.deleteCollectionNote(id: existing.id)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

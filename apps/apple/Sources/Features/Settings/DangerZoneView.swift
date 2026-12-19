@@ -27,6 +27,16 @@ struct DangerZoneView: View {
     @State private var signalsLoading = false
     @State private var signalsSaving = false
 
+    // Image cache
+    @State private var imageCacheBytes: Int64?
+    @State private var clearingImageCache = false
+
+    // OCR uploaded images
+    @State private var confirmOcrDelete = false
+    @State private var deletingOcrImages = false
+    @State private var ocrDeleteResult: String?
+    @State private var ocrDeleteError: String?
+
     // Delete account
     @State private var showDeleteSheet = false
 
@@ -41,6 +51,7 @@ struct DangerZoneView: View {
             exportSection
             maintenanceSection
             if !isOffline {
+                ocrStorageSection
                 privacySection
                 deleteSection
             }
@@ -48,12 +59,20 @@ struct DangerZoneView: View {
         .formStyle(.grouped)
         .navigationTitle("Data & Privacy")
         .settingsInlineTitle()
-        .task { await loadSignals() }
+        .task {
+            imageCacheBytes = await ImageCache.shared.diskUsageBytes()
+            await loadSignals()
+        }
         .refreshable { await loadSignals() }
         .confirmationDialog("Force a full resync?", isPresented: $confirmResync, titleVisibility: .visible) {
             Button("Resync Everything") { Task { await forceFullResync() } }
         } message: {
             Text("Clears this device's sync watermarks and downloads your library and any shared household content. Sync tries to upload pending changes first and keeps any changes still queued.")
+        }
+        .confirmationDialog("Delete all uploaded OCR images?", isPresented: $confirmOcrDelete, titleVisibility: .visible) {
+            Button("Delete All Uploaded Images", role: .destructive) { Task { await deleteOcrImages() } }
+        } message: {
+            Text("This permanently removes every page photo you've uploaded for OCR import. Recipes already in your library stay; you won't be able to re-run OCR on those pages.")
         }
         .sheet(isPresented: $showDeleteSheet) {
             DeleteAccountSheet()
@@ -150,6 +169,20 @@ struct DangerZoneView: View {
                 Label("Checkpoint Database (WAL)", systemImage: "externaldrive.badge.checkmark")
             }
             .disabled(model.database == nil || model.isSyncing || resyncing)
+            Button {
+                Task { await clearImageCache() }
+            } label: {
+                LabeledContent {
+                    if clearingImageCache {
+                        ProgressView().controlSize(.small)
+                    } else if let imageCacheBytes {
+                        Text(SettingsFormat.bytes(imageCacheBytes))
+                    }
+                } label: {
+                    Label("Clear Cover Image Cache", systemImage: "photo.on.rectangle.angled")
+                }
+            }
+            .disabled(clearingImageCache)
             if let maintenanceMessage {
                 Text(maintenanceMessage).font(.caption).foregroundStyle(.secondary)
             }
@@ -192,6 +225,65 @@ struct DangerZoneView: View {
             }
         } catch {
             maintenanceMessage = "Resync failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func clearImageCache() async {
+        clearingImageCache = true
+        defer { clearingImageCache = false }
+        await ImageCache.shared.removeAll()
+        imageCacheBytes = await ImageCache.shared.diskUsageBytes()
+        maintenanceMessage = "Cover image cache cleared. Covers re-download as you browse."
+    }
+
+    // MARK: - OCR uploaded images
+
+    /// Port of web `OcrStorageSection`: wipes the `imports` bucket objects for
+    /// every import item while keeping the account, the drafts' text, and any
+    /// recipes already promoted into the library.
+    @ViewBuilder
+    private var ocrStorageSection: some View {
+        Section {
+            Button(role: .destructive) {
+                ocrDeleteResult = nil
+                ocrDeleteError = nil
+                confirmOcrDelete = true
+            } label: {
+                if deletingOcrImages {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Deleting uploaded images…")
+                    }
+                } else {
+                    Label("Delete Uploaded OCR Page Images…", systemImage: "photo.badge.minus")
+                }
+            }
+            .disabled(deletingOcrImages || exporting || resyncing)
+            if let ocrDeleteResult {
+                SettingsMessage(text: ocrDeleteResult, kind: .success)
+            }
+            if let ocrDeleteError {
+                SettingsMessage(text: ocrDeleteError)
+            }
+        } header: {
+            Text("OCR uploaded images")
+        } footer: {
+            Text("Delete every source image you've uploaded for OCR import — recipes already in your library stay, only the source pictures go away.")
+        }
+    }
+
+    private func deleteOcrImages() async {
+        guard !isOffline, !deletingOcrImages else { return }
+        deletingOcrImages = true
+        ocrDeleteResult = nil
+        ocrDeleteError = nil
+        defer { deletingOcrImages = false }
+        do {
+            let removed = try await model.supabaseClient.clearAllMyImportStorage()
+            await model.syncNow()
+            ocrDeleteResult = "Removed \(removed) bucket \(removed == 1 ? "object" : "objects")."
+        } catch {
+            ocrDeleteError = supabaseUserMessage(error)
         }
     }
 
