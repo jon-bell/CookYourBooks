@@ -1,3 +1,4 @@
+import CookYourBooksData
 import CookYourBooksSync
 import Foundation
 import ImageIO
