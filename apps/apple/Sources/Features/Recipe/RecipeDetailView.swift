@@ -33,6 +33,26 @@ struct RecipeDetailView: View {
     @State private var isBodyLoaded = true
     @State private var actionError: String?
     @State private var notFound = false
+    /// Import items whose OCR produced this recipe (owner-scoped; online only).
+    @State private var importItems: [ImportItem] = []
+    @State private var showingScan = false
+    /// Readable parent of an adaptation ("Adapted from …").
+    @State private var parentEntry: RecipeLineageEntry?
+    @State private var adaptations: [RecipeLineageEntry] = []
+    /// Live ingredient → recipe link targets, keyed by ingredient id. Ingredients
+    /// without an entry render as plain text (dead links are never shown).
+    @State private var linkTargets: [String: IngredientLinkTarget] = [:]
+    /// This recipe's own (and household co-members') cooking events.
+    @State private var recipeEvents: [CookingEvent] = []
+    @State private var attribution = HouseholdAttribution(currentUserId: "")
+    @State private var editingEvent: RecipeCookEditTarget?
+    @State private var sessionTarget: CookingTrackerView.SessionTarget?
+    @State private var showingCoverPicker = false
+    @State private var showingRemoveCoverConfirm = false
+    @State private var isGeneratingCover = false
+    @State private var coverStatus: String?
+    /// Set when an AI cover job is queued; drives a bounded sync poll.
+    @State private var coverPollToken: UUID?
     @AppStorage(RecipeTextScale.storageKey) private var textScale: Double = 1.0
 
     private var canEdit: Bool { !isHouseholdShared && isBodyLoaded }
@@ -72,6 +92,12 @@ struct RecipeDetailView: View {
                 globalRules = rules
             }
         }
+        .task(id: "\(recipeId)#\(model.currentOwnerId)#\(model.isOnlineAccount)") {
+            await loadOnlineContext()
+        }
+        .task(id: CoverPollKey(token: coverPollToken, ownerId: model.currentOwnerId, recipeId: recipeId)) {
+            await pollForGeneratedCover()
+        }
     }
 
     // MARK: Layout
@@ -99,6 +125,8 @@ struct RecipeDetailView: View {
                         Text(notes).font(RecipeTextScale.font(textScale)).textSelection(.enabled)
                     }
                 }
+                Divider()
+                cookingSection(base)
                 if isBodyLoaded {
                     Divider()
                     RecipeNutritionPanelView(recipe: base, scaleFactor: scaleFactor)
@@ -111,6 +139,7 @@ struct RecipeDetailView: View {
                         onOpenRecipe: { openRecipeId = $0 }
                     )
                 }
+                adaptationsSection
             }
             .padding()
             .frame(maxWidth: 900, alignment: .leading)
@@ -132,8 +161,31 @@ struct RecipeDetailView: View {
                 if let newId { openRecipeId = newId }
             }
         }
-        .sheet(item: $cookSheetMode) { mode in
+        .sheet(item: $cookSheetMode, onDismiss: load) { mode in
             LogOrPlanCookSheet(mode: mode, recipeId: base.id)
+        }
+        .sheet(item: $editingEvent, onDismiss: load) { target in
+            LogOrPlanCookSheet(mode: target.mode, existing: target.event)
+        }
+        .sheet(item: $sessionTarget, onDismiss: load) { target in
+            CookSessionView(dateISO: target.dateISO)
+        }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showingScan) {
+            RecipeScanSheet(items: importItems)
+        }
+        #else
+        .sheet(isPresented: $showingScan) {
+            RecipeScanSheet(items: importItems)
+                .frame(minWidth: 640, idealWidth: 820, minHeight: 640, idealHeight: 900)
+        }
+        #endif
+        .photosPicker(isPresented: $showingCoverPicker, selection: $coverItem, matching: .images)
+        .confirmationDialog("Remove the cover photo?", isPresented: $showingRemoveCoverConfirm, titleVisibility: .visible) {
+            Button("Remove Cover Photo", role: .destructive) { removeCover() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The recipe keeps everything else. You can add or generate a new cover any time.")
         }
         .confirmationDialog("Delete \"\(base.title)\"?", isPresented: $showingDeleteConfirm, titleVisibility: .visible) {
             Button("Delete Recipe", role: .destructive) { deleteRecipe() }
@@ -263,6 +315,32 @@ struct RecipeDetailView: View {
                 }
             }
 
+            if !importItems.isEmpty {
+                let pageCount = importItems.reduce(0) { $0 + $1.pageCount }
+                Button {
+                    showingScan = true
+                } label: {
+                    Label(
+                        "View Original Scan (\(pageCount) page\(pageCount == 1 ? "" : "s"))",
+                        systemImage: "doc.viewfinder"
+                    )
+                    .font(.subheadline)
+                }
+                .buttonStyle(.borderless)
+                .help("See the original photo(s) that this recipe was imported from")
+            }
+
+            if let parent = parentEntry {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+                    Text("Adapted from").foregroundStyle(.secondary)
+                    Button(parent.title) { openRecipeId = parent.id }
+                        .buttonStyle(.borderless)
+                        .lineLimit(1)
+                }
+                .font(.subheadline)
+            }
+
             if let desc = recipe.description, !desc.isEmpty {
                 Text(desc).font(RecipeTextScale.font(textScale)).foregroundStyle(.secondary)
             }
@@ -273,45 +351,63 @@ struct RecipeDetailView: View {
     private func coverView(_ recipe: Recipe) -> some View {
         let canChangeCover = canEdit && model.isOnlineAccount
         if let cover = recipe.coverImagePath, !cover.isEmpty {
-            let config = model.supabaseClient.connectionConfig
-            AsyncImage(url: config.coverImageURL(path: cover, width: 900)) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                } else if phase.error != nil {
-                    AsyncImage(url: config.url.appendingPathComponent("storage/v1/object/public/covers/\(cover)")) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Rectangle().fill(.secondary.opacity(0.1))
-                    }
-                } else {
-                    Rectangle().fill(.secondary.opacity(0.1))
-                }
+            RemoteCoverImage(path: cover, width: 900) {
+                Rectangle().fill(.secondary.opacity(0.1))
             }
             .frame(maxWidth: .infinity, maxHeight: 260)
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(alignment: .bottomTrailing) {
-                if canChangeCover { coverPicker(label: "Change Photo") }
+                if canChangeCover { coverMenu(hasCover: true) }
             }
         } else if canChangeCover {
-            coverPicker(label: "Add Cover Photo")
+            coverMenu(hasCover: false)
+        }
+        if let coverStatus {
+            Label(coverStatus, systemImage: "sparkles")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    private func coverPicker(label: String) -> some View {
-        PhotosPicker(selection: $coverItem, matching: .images) {
-            if isUploadingCover {
+    /// Cover actions (web `RecipeCoverImageEditor`): upload / replace, remove,
+    /// or generate one with AI (`cover_jobs_enqueue` + `cover_kick`).
+    private func coverMenu(hasCover: Bool) -> some View {
+        let busy = isUploadingCover || isGeneratingCover
+        return Menu {
+            Button {
+                showingCoverPicker = true
+            } label: {
+                Label(hasCover ? "Change Cover Photo" : "Add Cover Photo", systemImage: "camera")
+            }
+            Button {
+                generateAICover()
+            } label: {
+                Label("Generate AI Cover", systemImage: "sparkles")
+            }
+            if hasCover {
+                Button(role: .destructive) {
+                    showingRemoveCoverConfirm = true
+                } label: {
+                    Label("Remove Cover Photo", systemImage: "trash")
+                }
+            }
+        } label: {
+            if busy {
                 ProgressView().padding(8)
             } else {
-                Label(label, systemImage: "camera")
+                Label(hasCover ? "Cover" : "Add Cover Photo", systemImage: hasCover ? "photo.badge.plus" : "camera")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(.ultraThinMaterial, in: Capsule())
             }
         }
+        .menuStyle(.button)
         .buttonStyle(.plain)
+        .fixedSize()
         .padding(10)
-        .disabled(isUploadingCover)
+        .disabled(busy)
+        .accessibilityLabel("Cover options")
     }
 
     // MARK: Controls
@@ -452,11 +548,9 @@ struct RecipeDetailView: View {
                             if ing.isMeasured, let qty = ing.quantity {
                                 Text(qty.formatted).fontWeight(.semibold)
                             }
-                            if let linkedId = ing.linkedRecipeId {
-                                NavigationLink {
-                                    RecipeDetailView(recipeId: linkedId)
-                                } label: {
-                                    Label(ing.name, systemImage: "link").labelStyle(.titleAndIcon)
+                            if let target = linkTargets[ing.id] {
+                                RecipeIngredientLinkButton(name: ing.name, target: target) {
+                                    openRecipeId = target.recipeId
                                 }
                             } else {
                                 Text(ing.name)
@@ -543,6 +637,119 @@ struct RecipeDetailView: View {
         }
     }
 
+    // MARK: Cooking (web `CookingPanel` + `CookingHistoryPanel`)
+
+    private func cookingSection(_ base: Recipe) -> some View {
+        let today = CookingDay.todayISO
+        let upcoming = recipeEvents
+            .filter { $0.status == .planned && $0.eventDate >= today }
+            .sorted { $0.eventDate < $1.eventDate }
+        let history = recipeEvents
+            .filter { !($0.status == .planned && $0.eventDate >= today) }
+            .sorted { $0.eventDate > $1.eventDate }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Cooking").font(.title3.bold())
+                Spacer()
+                Button {
+                    cookSheetMode = .log
+                } label: {
+                    Label("I Made This", systemImage: "checkmark.seal")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(!isBodyLoaded)
+                Button {
+                    cookSheetMode = .plan
+                } label: {
+                    Label("Plan Meal", systemImage: "calendar.badge.plus")
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+
+            if recipeEvents.isEmpty {
+                Text("No cooks logged yet. Use “I Made This” to start your record.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if !upcoming.isEmpty {
+                cookingGroup(title: "Upcoming (\(upcoming.count))", events: upcoming)
+            }
+            if !history.isEmpty {
+                cookingGroup(title: "History (\(history.count))", events: history)
+            }
+        }
+    }
+
+    private func cookingGroup(title: String, events: [CookingEvent]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            VStack(spacing: 0) {
+                ForEach(Array(events.enumerated()), id: \.element.id) { index, event in
+                    if index > 0 { Divider() }
+                    RecipeCookEntryRow(
+                        event: event,
+                        attributedTo: attribution.label(for: event.ownerId),
+                        canEdit: isOwnedEvent(event),
+                        onOpen: { openCookEntry(event) },
+                        onEdit: { mode in editingEvent = RecipeCookEditTarget(event: event, mode: mode) },
+                        onOpenSession: { sessionTarget = CookingTrackerView.SessionTarget(dateISO: event.eventDate) }
+                    )
+                }
+            }
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func isOwnedEvent(_ event: CookingEvent) -> Bool {
+        event.ownerId == model.currentOwnerId && event.sharedWithHouseholdId == nil
+    }
+
+    /// Planned → the day's cook session; cooked → edit our own entry.
+    private func openCookEntry(_ event: CookingEvent) {
+        if event.status == .planned {
+            sessionTarget = CookingTrackerView.SessionTarget(dateISO: event.eventDate)
+        } else if isOwnedEvent(event) {
+            editingEvent = RecipeCookEditTarget(event: event, mode: .log)
+        }
+    }
+
+    // MARK: Adaptations
+
+    @ViewBuilder
+    private var adaptationsSection: some View {
+        if !adaptations.isEmpty {
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Adaptations (\(adaptations.count))").font(.title3.bold())
+                VStack(spacing: 0) {
+                    ForEach(Array(adaptations.enumerated()), id: \.element.id) { index, child in
+                        if index > 0 { Divider() }
+                        Button {
+                            openRecipeId = child.id
+                        } label: {
+                            HStack {
+                                Label(child.title, systemImage: "arrow.triangle.branch")
+                                    .foregroundStyle(Color.primary)
+                                if !child.hasContent {
+                                    Text("placeholder").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+
     // MARK: Actions
 
     private func load() {
@@ -559,6 +766,127 @@ struct RecipeDetailView: View {
         }
         tags = (try? repo.listTags(forRecipeId: recipeId)) ?? []
         houseRules = (try? repo.listHouseConversionRules(ownerId: model.currentOwnerId)) ?? []
+        loadRelated(repo)
+    }
+
+    /// Lineage, ingredient links and this recipe's cooking events (all local reads).
+    private func loadRelated(_ repo: LibraryRepository) {
+        let ownerId = model.currentOwnerId
+        attribution.currentUserId = ownerId
+        guard let base = baseRecipe else {
+            parentEntry = nil
+            adaptations = []
+            linkTargets = [:]
+            recipeEvents = []
+            return
+        }
+        // Visibility is scoped to the *active* household so cached rows from
+        // a previous household never surface as lineage or link targets.
+        let householdId = model.session?.householdId
+        parentEntry = base.parentRecipeId.flatMap {
+            try? repo.fetchLineageEntry(recipeId: $0, ownerId: ownerId, householdId: householdId)
+        }
+        adaptations = (try? repo.listChildAdaptations(
+            parentRecipeId: base.id, ownerId: ownerId, householdId: householdId
+        )) ?? []
+        // Dynamic resolution on load: fills same-collection auto-links, drops dead
+        // targets, flags placeholders. Display-only — never written here (the
+        // editor's save path persists links; co-members' recipes are read-only).
+        linkTargets = (try? repo.resolveRecipeIngredientLinks(
+            recipe: base, collectionId: collectionId, ownerId: ownerId, householdId: householdId
+        ))?.targets ?? [:]
+        recipeEvents = ((try? repo.listCookingEvents(ownerId: ownerId)) ?? []).filter { $0.recipeId == base.id }
+    }
+
+    /// Online-only context: original scan pages + household member names.
+    private func loadOnlineContext() async {
+        guard model.isOnlineAccount else {
+            importItems = []
+            attribution.memberNames = [:]
+            return
+        }
+        let fetchedItems = try? await model.supabaseClient.fetchImportItemsForRecipe(recipeId: recipeId)
+        guard !Task.isCancelled else { return }
+        importItems = fetchedItems ?? []
+        let names = await model.loadHouseholdMemberNames()
+        guard !Task.isCancelled else { return }
+        attribution.memberNames = names
+    }
+
+    private func generateAICover() {
+        guard model.isOnlineAccount, !isGeneratingCover else { return }
+        isGeneratingCover = true
+        coverStatus = nil
+        let client = model.supabaseClient
+        let id = recipeId
+        let ownerId = model.currentOwnerId
+        Task {
+            defer { isGeneratingCover = false }
+            do {
+                let queued = try await client.generateRecipeCover(recipeId: id)
+                // The account or recipe may have changed while the enqueue
+                // was in flight; don't start polling on someone else's view.
+                guard model.currentOwnerId == ownerId, recipeId == id else { return }
+                coverStatus = queued > 0
+                    ? "Generating cover… it will appear here once the worker finishes."
+                    : "A cover is already being generated for this recipe."
+                coverPollToken = UUID()
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    /// The worker stamps `cover_image_path` server-side; pull a few times
+    /// (bounded, cancelled when the view goes away) until it lands.
+    /// Keyed by job token + account + recipe so an account switch or
+    /// navigation cancels the loop, and a finished loop (token cleared)
+    /// never restarts on the next appearance.
+    private func pollForGeneratedCover() async {
+        guard let token = coverPollToken else { return }
+        let ownerId = model.currentOwnerId
+        let id = recipeId
+        let before = baseRecipe?.coverImagePath
+        defer {
+            // Clear only our own token — a newer enqueue owns a newer one.
+            if coverPollToken == token { coverPollToken = nil }
+        }
+        for _ in 0..<8 {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard !Task.isCancelled, model.currentOwnerId == ownerId, recipeId == id else { return }
+            await model.syncNow()
+            guard !Task.isCancelled, model.currentOwnerId == ownerId, recipeId == id else { return }
+            load()
+            if baseRecipe?.coverImagePath != before {
+                coverStatus = nil
+                return
+            }
+        }
+        coverStatus = nil
+    }
+
+    /// Clear the cover (local-first save + push). The storage object is
+    /// deliberately NOT deleted here: the push may still fail (leaving the
+    /// server pointing at a deleted object), and this device can't see every
+    /// fork/copy that might reference the same path. Orphan cleanup belongs
+    /// server-side after the recipe update commits.
+    private func removeCover() {
+        guard canEdit, let repo = model.repository else { return }
+        do {
+            guard let current = try repo.fetchRecipeDetail(id: recipeId),
+                  current.isBodyLoaded, !current.isHouseholdShared else {
+                actionError = "This recipe is no longer available to edit."
+                return
+            }
+            guard let path = current.recipe.coverImagePath, !path.isEmpty else { return }
+            var fields = RecipeFields(current.recipe)
+            fields.coverImagePath = nil
+            try repo.saveRecipe(fields.recipe, collectionId: current.collectionId)
+            model.syncCookingChanges()
+            load()
+        } catch {
+            actionError = error.localizedDescription
+        }
     }
 
     /// Runs a local write, surfacing repository refusals (read-only household content,
@@ -769,4 +1097,245 @@ private struct MoveCopyRecipeSheet: View {
             errorMessage = error.localizedDescription
         }
     }
+}
+
+// MARK: - Ingredient cross-reference link
+
+/// An ingredient linked to another recipe. Placeholder targets (a TOC stub with
+/// no ingredients/steps yet) render muted with a dashed underline so they read
+/// as "not imported yet" rather than as a full recipe.
+private struct RecipeIngredientLinkButton: View {
+    let name: String
+    let target: IngredientLinkTarget
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(name)
+                    .underline(target.isPlaceholder, pattern: .dash, color: Color.secondary)
+                Image(systemName: target.isPlaceholder ? "doc.badge.ellipsis" : "link")
+                    .font(.caption)
+            }
+            .foregroundStyle(target.isPlaceholder ? Color.secondary : Color.orange)
+        }
+        .buttonStyle(.plain)
+        .help(target.isPlaceholder
+            ? "\(target.title) — placeholder, not imported yet"
+            : "Open \(target.title)")
+        .accessibilityLabel(name)
+        .accessibilityHint(target.isPlaceholder
+            ? "Opens \(target.title), a placeholder recipe that hasn't been imported yet"
+            : "Opens \(target.title)")
+    }
+}
+
+// MARK: - Cooking history row
+
+struct RecipeCookEditTarget: Identifiable {
+    let event: CookingEvent
+    let mode: LogOrPlanCookSheet.Mode
+    var id: String { event.id + mode.rawValue }
+}
+
+/// One past or planned cook on the recipe page (web `CookEntryCard`): date,
+/// meal slot, who, notes, adjustments and photos.
+private struct RecipeCookEntryRow: View {
+    let event: CookingEvent
+    let attributedTo: String
+    let canEdit: Bool
+    let onOpen: () -> Void
+    let onEdit: (LogOrPlanCookSheet.Mode) -> Void
+    let onOpenSession: () -> Void
+
+    private var isPlanned: Bool { event.status == .planned }
+
+    var body: some View {
+        Button(action: onOpen) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: isPlanned ? "calendar" : "checkmark.seal.fill")
+                        .foregroundStyle(isPlanned ? Color.blue : Color.orange)
+                    Text(CookingDay.display(event.eventDate)).font(.subheadline.weight(.semibold))
+                    if let slot = event.mealSlot {
+                        Label(slot.label, systemImage: slot.symbol)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer(minLength: 0)
+                    Label(attributedTo, systemImage: attributedTo == "You" ? "person" : "person.2")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let note = event.occasionNote, !note.isEmpty {
+                    Text(note).font(.callout)
+                }
+                if let notes = event.notes, !notes.isEmpty {
+                    Text(notes).font(.callout).foregroundStyle(.secondary).lineLimit(4)
+                }
+                if !event.adjustments.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(event.adjustments.prefix(4).enumerated()), id: \.offset) { _, adj in
+                            Label(adj.summary, systemImage: adj.symbol)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if event.adjustments.count > 4 {
+                            Text("+\(event.adjustments.count - 4) more adjustments")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                if !event.photoPaths.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(event.photoPaths, id: \.self) { path in
+                                CookingPhotoThumb(path: path, size: 64)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if isPlanned {
+                Button("Open Cook Session", systemImage: "flame", action: onOpenSession)
+            }
+            if canEdit {
+                if isPlanned {
+                    Button("Mark as Cooked…", systemImage: "checkmark.seal") { onEdit(.log) }
+                    Button("Edit Plan…", systemImage: "pencil") { onEdit(.plan) }
+                } else {
+                    Button("Edit Entry…", systemImage: "pencil") { onEdit(.log) }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Original scan viewer (web `RecipeScanDialog`)
+
+/// Full-screen, zoomable view of every scanned page (primary + merged-in
+/// extras, in page order) that produced this recipe.
+struct RecipeScanSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let items: [ImportItem]
+
+    @State private var index = 0
+
+    private struct Page: Hashable {
+        let path: String
+        let thumbPath: String?
+        let pageIndex: Int
+        let itemId: String
+        let sub: Int
+    }
+
+    private var pages: [Page] {
+        items.flatMap { item in
+            ([item.storagePath] + item.extraStoragePaths).enumerated().compactMap { sub, path -> Page? in
+                guard !path.isEmpty else { return nil }
+                return Page(path: path, thumbPath: sub == 0 ? item.thumbPath : nil,
+                            pageIndex: item.pageIndex, itemId: item.id, sub: sub)
+            }
+        }
+    }
+
+    var body: some View {
+        let pages = pages
+        NavigationStack {
+            VStack(spacing: 0) {
+                if pages.isEmpty {
+                    ContentUnavailableView("No scanned pages", systemImage: "doc.viewfinder")
+                } else {
+                    let current = pages[min(max(index, 0), pages.count - 1)]
+                    ImportZoomableContainer(resetID: current) {
+                        ImportStorageThumbnail(path: current.path, fits: true)
+                    }
+                    .background(Color.black)
+                    .clipped()
+
+                    pager(pages: pages, current: current)
+                }
+            }
+            .navigationTitle("Original Scan (\(pages.count) page\(pages.count == 1 ? "" : "s"))")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func pager(pages: [Page], current: Page) -> some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button {
+                    index = max(0, index - 1)
+                } label: {
+                    Label("Previous Page", systemImage: "chevron.left").labelStyle(.iconOnly)
+                }
+                .disabled(index <= 0)
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                Spacer()
+                VStack(spacing: 2) {
+                    Text("Page \(index + 1) of \(pages.count)").font(.subheadline.weight(.semibold))
+                    Text("Scan page \(current.pageIndex + 1)\(current.sub > 0 ? " · part \(current.sub + 1)" : "") · pinch or double-tap to zoom")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    index = min(pages.count - 1, index + 1)
+                } label: {
+                    Label("Next Page", systemImage: "chevron.right").labelStyle(.iconOnly)
+                }
+                .disabled(index >= pages.count - 1)
+                .keyboardShortcut(.rightArrow, modifiers: [])
+            }
+            .buttonStyle(.bordered)
+
+            if pages.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(pages.enumerated()), id: \.element) { i, page in
+                            Button {
+                                index = i
+                            } label: {
+                                ImportStorageThumbnail(path: page.thumbPath ?? page.path)
+                                    .frame(width: 48, height: 64)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(i == index ? Color.orange : Color.clear, lineWidth: 2)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Page \(i + 1)")
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding()
+        .background(.bar)
+    }
+}
+
+/// `.task(id:)` identity for recipe-cover polling: job token + account + recipe.
+private struct CoverPollKey: Hashable {
+    let token: UUID?
+    let ownerId: String
+    let recipeId: String
 }

@@ -1,3 +1,4 @@
+import CookYourBooksData
 import CookYourBooksSync
 import Foundation
 import ImageIO
@@ -173,7 +174,10 @@ extension AppModel {
     }
 }
 
-/// Falls back to the public object when image transforms are unavailable.
+/// A remote `covers` object, served through `ImageCache` (memory + disk) so
+/// covers render without flashing and stay available offline. Tries the
+/// resized render-transform URL first and falls back to the public object
+/// when image transforms are unavailable.
 struct RemoteCoverImage<Placeholder: View>: View {
     @Environment(AppModel.self) private var model
     let path: String
@@ -182,19 +186,157 @@ struct RemoteCoverImage<Placeholder: View>: View {
 
     var body: some View {
         let config = model.supabaseClient.config
-        AsyncImage(url: config.coverImageURL(path: path, width: width)) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().scaledToFill()
-            case .failure:
-                AsyncImage(url: config.url.appendingPathComponent("storage/v1/object/public/covers/\(path)")) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
-                    placeholder()
+        CachedAsyncImage(
+            urls: [
+                config.coverImageURL(path: path, width: width),
+                config.url.appendingPathComponent("storage/v1/object/public/covers/\(path)"),
+            ],
+            // The fallback object can be full size; decode no larger than ~2× the slot.
+            maxPixelSize: max(width, 160) * 2
+        ) { image in
+            image.resizable().scaledToFill()
+        } placeholder: {
+            placeholder()
+        }
+    }
+}
+
+// MARK: - AI cover generation
+
+/// What an AI cover action queued, phrased like the web `GenerateCoversButton`
+/// / `CollectionCoverDialog` status lines.
+enum CoverGenerationOutcome: Equatable {
+    case recipeCoversQueued(Int)
+    case collectionCoverQueued
+
+    var message: String {
+        switch self {
+        case .recipeCoversQueued(let n) where n > 0:
+            "Queued \(n) cover\(n == 1 ? "" : "s") — they'll appear as the worker finishes."
+        case .recipeCoversQueued:
+            "No recipes needed a cover job."
+        case .collectionCoverQueued:
+            "Cover queued — it'll appear here once the worker finishes (usually under a minute)."
+        }
+    }
+}
+
+extension AppModel {
+    var isOnlineSession: Bool { session?.accessToken.isEmpty == false }
+
+    /// Gemini covers for the imported recipes in a collection that have **no
+    /// cover yet**. The server's `cover_jobs_enqueue('collection', …)` scope
+    /// selects every recipe with content — including ones that already have a
+    /// photo, which the worker then deletes and replaces — so this enqueues
+    /// per-recipe jobs only for the cover-less, non-placeholder cards, with
+    /// bounded concurrency, and kicks the worker once at the end.
+    func generateMissingRecipeCovers(cards: [RecipeCard]) async throws -> CoverGenerationOutcome {
+        let missing = Self.recipesMissingCovers(cards)
+        guard !missing.isEmpty else { return .recipeCoversQueued(0) }
+        let client = supabaseClient
+        let queued = try await Self.enqueueMissingCovers(client: client, ids: missing)
+        if queued > 0 { try await client.kickCoverWorker() }
+        return .recipeCoversQueued(queued)
+    }
+
+    private nonisolated static func enqueueMissingCovers(
+        client: SupabaseClient, ids: [String], maxConcurrent: Int = 4
+    ) async throws -> Int {
+        var queued = 0
+        var start = 0
+        while start < ids.count {
+            try Task.checkCancellation()
+            let batch = Array(ids[start..<min(start + maxConcurrent, ids.count)])
+            queued += try await withThrowingTaskGroup(of: Int.self) { group in
+                for id in batch {
+                    group.addTask { try await client.enqueueCoverJobs(scope: .recipe, targetId: id) }
                 }
-            default:
-                placeholder()
+                var sum = 0
+                for try await count in group { sum += count }
+                return sum
             }
+            start += maxConcurrent
+        }
+        return queued
+    }
+
+    /// Ids of cards that are real recipes (not placeholders) with no cover.
+    nonisolated static func recipesMissingCovers(_ cards: [RecipeCard]) -> [String] {
+        var seen = Set<String>()
+        return cards.compactMap { card in
+            guard card.hasContent,
+                  (card.coverImagePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(card.id).inserted
+            else { return nil }
+            return card.id
+        }
+    }
+
+    /// Gemini covers for the whole library (`cover_jobs_enqueue('library')`).
+    func generateLibraryRecipeCovers() async throws -> CoverGenerationOutcome {
+        .recipeCoversQueued(try await supabaseClient.generateCovers(scope: .library))
+    }
+
+    /// One AI cookbook cover from the collection title + table of contents
+    /// (`collection_cover_enqueue`). Any pending local edits to the collection
+    /// are pushed first so the worker sees the current title.
+    func generateCollectionCover(collectionId: String) async throws -> CoverGenerationOutcome {
+        guard let repo = repository else { throw CollectionCoverError.workspaceChanged }
+        let ownerId = currentOwnerId
+        if try repo.hasPendingCollectionWrite(id: collectionId) {
+            try await waitForCurrentSync()
+            try Task.checkCancellation()
+            await syncNow()
+            try Task.checkCancellation()
+            // The account may have switched while we waited; never enqueue
+            // against a different workspace.
+            guard let current = repository, current === repo, currentOwnerId == ownerId else {
+                throw CollectionCoverError.workspaceChanged
+            }
+            // `syncNow()` reports push failures via model state, so check the
+            // outbox directly: if the edit is still queued the server would
+            // render an outdated title (or a collection it has never seen).
+            if try current.hasPendingCollectionWrite(id: collectionId) {
+                throw CollectionCoverError.pendingWrite
+            }
+        }
+        try await supabaseClient.enqueueCollectionCover(collectionId: collectionId)
+        return .collectionCoverQueued
+    }
+
+    /// Polls `recipe_cover_jobs` while covers are in flight and pulls whenever
+    /// one finishes, so generated covers stream in without a manual refresh.
+    /// Stops when nothing is in flight, after ~10 minutes, or on cancellation.
+    func followCoverJobs(pollEvery interval: Duration = .seconds(10), maxPolls: Int = 60) async {
+        var lastDone: Int?
+        for _ in 0..<maxPolls {
+            try? await Task.sleep(for: interval)
+            guard !Task.isCancelled, isOnlineSession,
+                  let progress = try? await supabaseClient.fetchCoverJobProgress() else { return }
+            let finishedSomething = lastDone.map { progress.done + progress.failed > $0 } ?? false
+            lastDone = progress.done + progress.failed
+            if finishedSomething || progress.inFlight == 0 {
+                do { try await waitForCurrentSync() } catch { return }
+                guard !Task.isCancelled, isOnlineSession else { return }
+                await syncNow()
+                guard !Task.isCancelled else { return }
+            }
+            if progress.inFlight == 0 { return }
+        }
+    }
+}
+
+/// Why a collection cover couldn't be queued (both retryable).
+enum CollectionCoverError: LocalizedError, Equatable {
+    case pendingWrite
+    case workspaceChanged
+
+    var errorDescription: String? {
+        switch self {
+        case .pendingWrite:
+            "This collection's latest changes haven't synced yet. Check your connection and try again once sync finishes."
+        case .workspaceChanged:
+            "Your account changed while preparing the cover. Please try again."
         }
     }
 }

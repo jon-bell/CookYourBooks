@@ -72,7 +72,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CookYourBooksSyncTests",
-            dependencies: ["CookYourBooksDomain", "CookYourBooksData", "CookYourBooksSync"]
+            dependencies: ["CookYourBooksDomain", "CookYourBooksData", "CookYourBooksSearch", "CookYourBooksSync"]
         ),
     ]
 )

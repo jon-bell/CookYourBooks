@@ -1,11 +1,13 @@
 import CookYourBooksData
 import CookYourBooksDomain
 import CookYourBooksSync
+import PhotosUI
 import SwiftUI
 
 enum LibrarySort: String, CaseIterable, Identifiable {
     case titleAscending
     case recentlyUpdated
+    case recentlyMade
     case mostRecipes
 
     var id: String { rawValue }
@@ -14,6 +16,7 @@ enum LibrarySort: String, CaseIterable, Identifiable {
         switch self {
         case .titleAscending: "Title A–Z"
         case .recentlyUpdated: "Recently Updated"
+        case .recentlyMade: "Recently Made"
         case .mostRecipes: "Most Recipes"
         }
     }
@@ -22,16 +25,20 @@ enum LibrarySort: String, CaseIterable, Identifiable {
         switch self {
         case .titleAscending: "textformat.abc"
         case .recentlyUpdated: "clock.arrow.circlepath"
+        case .recentlyMade: "frying.pan"
         case .mostRecipes: "number"
         }
     }
 
-    func sorted(_ items: [CollectionSummary]) -> [CollectionSummary] {
+    /// `lastMade` is collection id → newest COOKED `YYYY-MM-DD` (web `lastMadeAt`).
+    func sorted(_ items: [CollectionSummary], lastMade: [String: String] = [:]) -> [CollectionSummary] {
         switch self {
         case .titleAscending:
             items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .recentlyUpdated:
             items.sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .recentlyMade:
+            RecentlyMadeOrder.sorted(items, lastMade: lastMade, id: \.id, title: \.title)
         case .mostRecipes:
             items.sorted { $0.recipeCount != $1.recipeCount ? $0.recipeCount > $1.recipeCount : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
@@ -43,6 +50,7 @@ struct LibraryView: View {
     @State private var filterText = ""
     @State private var selectedSourceType: SourceType?
     @State private var showingNewCollection = false
+    @State private var lastMade: [String: String] = [:]
     @AppStorage("cookyourbooks.library.sort") private var sortRaw = LibrarySort.titleAscending.rawValue
 
     private var sort: LibrarySort { LibrarySort(rawValue: sortRaw) ?? .titleAscending }
@@ -56,7 +64,7 @@ struct LibraryView: View {
             return item.title.localizedCaseInsensitiveContains(filterText)
                 || (item.author?.localizedCaseInsensitiveContains(filterText) ?? false)
         }
-        return sort.sorted(matches)
+        return sort.sorted(matches, lastMade: lastMade)
     }
 
     private let columns = [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 16)]
@@ -81,6 +89,13 @@ struct LibraryView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
+
+                if sort == .recentlyMade && lastMade.isEmpty && !model.collectionSummaries.isEmpty {
+                    Text("Nothing made yet — log a cook with “I Made This” from a recipe page to see your most recent dishes first.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                }
 
                 if filtered.isEmpty {
                     if model.collectionSummaries.isEmpty {
@@ -151,6 +166,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showingNewCollection) {
             NewCollectionSheet()
+        }
+        .onLibraryChanges(model, onError: { _ in }) { repo in
+            lastMade = try repo.lastMadeByCollection(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
         }
     }
 }
@@ -316,10 +334,35 @@ struct NewCollectionSheet: View {
     @State private var tocAttempt = 0
     @State private var seedToc = true
 
+    // ISBN lookup / scan (web `BookMetadataFields`)
+    @State private var isbnScanItem: PhotosPickerItem?
+    /// The in-flight barcode scan. Cancelled on manual ISBN edits, catalog
+    /// picks, source-type changes and dismissal; its result only lands while
+    /// `isbnInputRevision` still matches the value captured at scan start.
+    @State private var isbnScanTask: Task<Void, Never>?
+    @State private var isbnInputRevision = 0
+    /// ISBN value most recently written by code (scan / catalog pick), so the
+    /// `onChange(of: isbn)` handler can tell it apart from a manual edit.
+    @State private var programmaticIsbn: String?
+    /// ISBN lookup has its own task (separate from catalog search) keyed by
+    /// normalized ISBN + source type; a new key cancels the previous lookup.
+    @State private var isbnLookupTask: Task<Void, Never>?
+    @State private var isbnLookupKey: IsbnLookupKey?
+    @State private var isScanningIsbn = false
+    @State private var isbnMessage: String?
+    /// Last ISBN a lookup ran for, so the debounced auto-lookup fires once per ISBN.
+    @State private var lookedUpIsbn: String?
+    /// The Open Library cover staged automatically (cleared if the ISBN changes
+    /// and the user hasn't replaced it).
+    @State private var autoCover: PreparedCover?
+    @State private var autoCoverIsbn: String?
+
     @State private var isSaving = false
     @State private var errorMessage: String?
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var normalizedIsbn: String? { SupabaseClient.normalizeIsbn(isbn) }
+    private var canUseServer: Bool { model.isOnlineSession }
     private var isLoadingToc: Bool {
         sourceType == .publishedBook && seedToc && tocError == nil
             && selectedCatalogBook.map { $0.id != loadedTocId } == true
@@ -350,15 +393,29 @@ struct NewCollectionSheet: View {
                     case .publishedBook:
                         TextField("Author", text: $author)
                         HStack {
-                            TextField("ISBN", text: $isbn)
+                            TextField("ISBN-10 or ISBN-13 (optional)", text: $isbn)
                                 #if os(iOS)
                                 .keyboardType(.numbersAndPunctuation)
                                 #endif
-                            if SupabaseClient.normalizeIsbn(isbn) != nil {
+                            if normalizedIsbn != nil {
                                 Button("Look Up") { lookUpIsbn() }
                                     .buttonStyle(.borderless)
-                                    .disabled(isSearchingCatalog)
+                                    .disabled(isbnLookupKey != nil && isbnLookupKey == currentIsbnLookupKey)
                             }
+                            if isScanningIsbn || isbnLookupKey != nil {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                PhotosPicker(selection: $isbnScanItem, matching: .images) {
+                                    Label("Scan Barcode", systemImage: "barcode.viewfinder")
+                                        .labelStyle(.iconOnly)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(!canUseServer || isSearchingCatalog)
+                                .accessibilityLabel("Scan ISBN from a cover or barcode photo")
+                            }
+                        }
+                        if let isbnMessage {
+                            Text(isbnMessage).font(.caption).foregroundStyle(.secondary)
                         }
                         TextField("Publisher", text: $publisher)
                         TextField("Year", text: $publicationYear)
@@ -428,17 +485,50 @@ struct NewCollectionSheet: View {
             }
         }
         .interactiveDismissDisabled(isSaving)
-        .onDisappear { catalogTask?.cancel() }
+        .onDisappear {
+            catalogTask?.cancel()
+            cancelIsbnLookup()
+            cancelIsbnScan()
+        }
         .onChange(of: catalogQuery) { _, _ in clearCatalogResults() }
-        .onChange(of: sourceType) { _, _ in clearCatalogResults() }
+        .onChange(of: sourceType) { _, _ in
+            clearCatalogResults()
+            cancelIsbnLookup()
+            cancelIsbnScan()
+        }
         .onChange(of: isbn) { _, newValue in
-            if let book = selectedCatalogBook, SupabaseClient.normalizeIsbn(newValue) != book.isbn {
+            let normalized = SupabaseClient.normalizeIsbn(newValue)
+            if let programmaticIsbn, programmaticIsbn == newValue {
+                self.programmaticIsbn = nil
+            } else {
+                // A manual edit supersedes any scan still in flight.
+                programmaticIsbn = nil
+                cancelIsbnScan()
+            }
+            if let key = isbnLookupKey, key.isbn != normalized { cancelIsbnLookup() }
+            if let book = selectedCatalogBook, normalized != book.isbn {
                 selectedCatalogBook = nil
                 catalogCoverPath = nil
                 tocEntries = []
                 loadedTocId = nil
                 tocError = nil
             }
+            if let autoCoverIsbn, normalized != autoCoverIsbn {
+                if stagedCover == autoCover { stagedCover = nil }
+                autoCover = nil
+                self.autoCoverIsbn = nil
+            }
+        }
+        // Debounced auto-lookup once a valid ISBN is typed (web `useBookMetadataLookup`).
+        .task(id: currentIsbnLookupKey) {
+            guard sourceType == .publishedBook, let isbnValue = normalizedIsbn,
+                  isbnValue != lookedUpIsbn, selectedCatalogBook?.isbn != isbnValue else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            guard !Task.isCancelled, normalizedIsbn == isbnValue, sourceType == .publishedBook else { return }
+            lookUpIsbn()
+        }
+        .onChange(of: isbnScanItem) { _, item in
+            if let item { scanIsbn(from: item) }
         }
         .task(id: [selectedCatalogBook?.id ?? "", String(tocAttempt)]) { await loadToc() }
         #if os(macOS)
@@ -523,41 +613,183 @@ struct NewCollectionSheet: View {
         }
     }
 
+    /// Catalog first, then Open Library (web `lookupBookMetadata`). Fills only
+    /// empty fields so it never clobbers what the user typed, selects a catalog
+    /// match for TOC seeding, and auto-stages an Open Library cover.
+    private var currentIsbnLookupKey: IsbnLookupKey {
+        IsbnLookupKey(isbn: normalizedIsbn, sourceType: sourceType)
+    }
+
+    private func cancelIsbnLookup() {
+        isbnLookupTask?.cancel()
+        isbnLookupTask = nil
+        isbnLookupKey = nil
+    }
+
+    /// True while `key` is still the lookup the form wants.
+    private func isbnLookupIsCurrent(_ key: IsbnLookupKey) -> Bool {
+        !Task.isCancelled && isbnLookupKey == key && currentIsbnLookupKey == key
+    }
+
     private func lookUpIsbn() {
         let raw = isbn
-        guard !isSearchingCatalog else { return }
+        guard sourceType == .publishedBook, let normalized = SupabaseClient.normalizeIsbn(raw) else { return }
+        let key = IsbnLookupKey(isbn: normalized, sourceType: sourceType)
+        cancelIsbnLookup()
         clearCatalogResults()
-        isSearchingCatalog = true
-        catalogTask = Task {
-            defer { if !Task.isCancelled { isSearchingCatalog = false } }
-            do {
-                let book = try await model.supabaseClient.findGlobalCookbook(isbn: raw)
-                guard !Task.isCancelled, isbn == raw else { return }
-                if let book {
-                    catalogResults = [book]
-                    apply(book)
-                } else {
-                    catalogMessage = "That ISBN isn't in the catalog yet."
+        isbnMessage = nil
+        isbnLookupKey = key
+        isbnLookupTask = Task {
+            defer {
+                if isbnLookupKey == key {
+                    isbnLookupKey = nil
+                    isbnLookupTask = nil
                 }
-            } catch {
-                if !Task.isCancelled { catalogMessage = error.localizedDescription }
+            }
+            var book: GlobalCookbookSummary?
+            var catalogError: String?
+            if canUseServer {
+                do {
+                    book = try await model.supabaseClient.findGlobalCookbook(isbn: raw)
+                } catch {
+                    catalogError = error.localizedDescription
+                }
+            }
+            guard isbnLookupIsCurrent(key) else { return }
+            if let book {
+                lookedUpIsbn = normalized
+                catalogResults = [book]
+                apply(book, fillOnlyEmpty: true)
+                isbnMessage = "Found “\(book.title)” in the cookbook catalog."
+                if (book.coverImagePath ?? "").isEmpty { await stageOpenLibraryCover(isbn: normalized) }
+                return
+            }
+            let metadata = await OpenLibrary.lookup(isbn: normalized)
+            guard isbnLookupIsCurrent(key) else { return }
+            // Record completion only once a result applies to the current ISBN.
+            lookedUpIsbn = normalized
+            if let metadata {
+                if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let t = metadata.title { title = t }
+                if author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let a = metadata.author { author = a }
+                if publisher.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let p = metadata.publisher { publisher = p }
+                if publicationYear.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let y = metadata.publicationYear {
+                    publicationYear = String(y)
+                }
+                isbnMessage = "Not in the catalog yet — filled in from Open Library\(metadata.title.map { ": “\($0)”" } ?? ".")"
+                await stageOpenLibraryCover(isbn: normalized)
+            } else {
+                isbnMessage = catalogError.map { "Lookup failed: \($0)" }
+                    ?? "No match for \(normalized) in the catalog or on Open Library. Enter the details by hand."
             }
         }
     }
 
-    private func apply(_ book: GlobalCookbookSummary) {
+    /// Downloads the Open Library cover and stages it for upload to the
+    /// `covers` bucket on create — only when signed in (the upload needs the
+    /// server) and the user hasn't already picked or inherited a cover.
+    private func stageOpenLibraryCover(isbn normalized: String) async {
+        guard canUseServer, stagedCover == nil, (catalogCoverPath ?? "").isEmpty else { return }
+        guard let data = await OpenLibrary.cover(isbn: normalized) else { return }
+        let prepared = await Task.detached(priority: .userInitiated) { PreparedCover.prepare(from: data) }.value
+        guard !Task.isCancelled, let prepared, SupabaseClient.normalizeIsbn(isbn) == normalized,
+              stagedCover == nil, (catalogCoverPath ?? "").isEmpty else { return }
+        stagedCover = prepared
+        removeCover = false
+        autoCover = prepared
+        autoCoverIsbn = normalized
+    }
+
+    /// Reads the ISBN off a cover / barcode photo via the `isbn-scan` Edge
+    /// Function, then runs the normal lookup (web `scanIsbnFromImage`).
+    private func scanIsbn(from item: PhotosPickerItem) {
+        guard canUseServer, !isScanningIsbn, sourceType == .publishedBook else { return }
+        isbnInputRevision += 1
+        let revision = isbnInputRevision
+        isScanningIsbn = true
+        isbnMessage = nil
+        isbnScanTask = Task {
+            defer {
+                if isbnInputRevision == revision {
+                    isScanningIsbn = false
+                    isbnScanItem = nil
+                    isbnScanTask = nil
+                }
+            }
+            func isCurrent() -> Bool {
+                !Task.isCancelled && isbnInputRevision == revision && sourceType == .publishedBook
+            }
+            do {
+                guard let raw = try await item.loadTransferable(type: Data.self),
+                      let prepared = await Task.detached(priority: .userInitiated, operation: { PreparedCover.prepare(from: raw) }).value
+                else {
+                    if isCurrent() { isbnMessage = "Couldn't read that photo." }
+                    return
+                }
+                guard isCurrent() else { return }
+                let result = try await model.supabaseClient.scanIsbn(imageBase64: prepared.full.base64EncodedString())
+                // The user may have typed an ISBN or picked a cookbook meanwhile.
+                guard isCurrent() else { return }
+                guard let found = result.isbn else {
+                    isbnMessage = "No ISBN found in that photo. Try the barcode on the back."
+                    return
+                }
+                programmaticIsbn = found
+                isbn = found
+                lookedUpIsbn = nil
+                lookUpIsbn()
+            } catch let error as ImportFunctionError where error.code == "NO_GEMINI_KEY" {
+                if isCurrent() { isbnMessage = "Scanning needs a Gemini API key — add one in Settings → AI / OCR." }
+            } catch {
+                if isCurrent() { isbnMessage = error.localizedDescription }
+            }
+        }
+    }
+
+    /// Cancels any in-flight scan and invalidates its result.
+    private func cancelIsbnScan() {
+        guard isbnScanTask != nil || isScanningIsbn else { return }
+        isbnInputRevision += 1
+        isbnScanTask?.cancel()
+        isbnScanTask = nil
+        isScanningIsbn = false
+        isbnScanItem = nil
+    }
+
+    /// Explicit catalog picks overwrite the form; ISBN lookups (`fillOnlyEmpty`)
+    /// only fill blanks, like the web `applyMatch`.
+    private func apply(_ book: GlobalCookbookSummary, fillOnlyEmpty: Bool = false) {
+        // An explicit catalog pick supersedes a scan still in flight.
+        if !fillOnlyEmpty { cancelIsbnScan() }
         if selectedCatalogBook?.id != book.id {
             tocEntries = []
             tocError = nil
             loadedTocId = nil
             selectedCatalogBook = book
         }
-        title = book.title
-        author = book.author ?? ""
-        isbn = book.isbn ?? ""
-        publisher = book.publisher ?? ""
-        publicationYear = book.publicationYear.map(String.init) ?? ""
+        func fill(_ field: inout String, _ value: String?) {
+            if !fillOnlyEmpty || field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { field = value ?? "" }
+        }
+        fill(&title, book.title)
+        fill(&author, book.author)
+        if let bookIsbn = book.isbn {
+            lookedUpIsbn = bookIsbn
+            if !fillOnlyEmpty || isbn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, isbn != bookIsbn {
+                programmaticIsbn = bookIsbn
+                isbn = bookIsbn
+            }
+        } else if !fillOnlyEmpty, !isbn.isEmpty {
+            programmaticIsbn = ""
+            isbn = ""
+        }
+        fill(&publisher, book.publisher)
+        fill(&publicationYear, book.publicationYear.map(String.init))
         catalogCoverPath = book.coverImagePath
+        if !(book.coverImagePath ?? "").isEmpty, stagedCover != nil, stagedCover == autoCover {
+            // The catalog cover beats an auto-fetched Open Library one.
+            stagedCover = nil
+            autoCover = nil
+            autoCoverIsbn = nil
+        }
         if stagedCover == nil { removeCover = false }
     }
 
@@ -613,7 +845,7 @@ struct NewCollectionSheet: View {
                 try repo.createCollectionWithToc(
                     col, ownerId: owner, entries: entries.map { ($0.title, $0.pageNumber) }
                 )
-                model.refreshOutboxCount()
+                model.scheduleLibraryPush()
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
@@ -624,45 +856,290 @@ struct NewCollectionSheet: View {
 
 // MARK: - Recipe lists
 
+/// Library-wide sort (web `GallerySortMode`); `.views` keeps the query's
+/// native most-viewed order.
+enum GallerySort: String, CaseIterable, Identifiable {
+    case views, name, made
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .views: "Most Viewed"
+        case .name: "Name (A–Z)"
+        case .made: "Recently Made"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .views: "eye"
+        case .name: "textformat.abc"
+        case .made: "frying.pan"
+        }
+    }
+}
+
+enum GalleryViewMode: String, CaseIterable, Identifiable {
+    case covers, list
+    var id: String { rawValue }
+    var label: String { self == .covers ? "Covers" : "List" }
+    var systemImage: String { self == .covers ? "square.grid.2x2" : "list.bullet" }
+}
+
+/// Library-wide recipe gallery (web `AllRecipesPage`): every imported recipe
+/// you can see (own + household-shared), default-sorted by how often / how
+/// recently you've opened it on this device. Search matches the recipe title
+/// OR its book (collection title / author). The Favorites tile opens it with
+/// the favorites filter on.
 struct AllRecipesView: View {
     @Environment(AppModel.self) private var model
     let starredOnly: Bool
-    @State private var cards: [RecipeCard] = []
-    @State private var filterText = ""
-    @State private var loadError: String?
 
-    private var visible: [RecipeCard] {
-        filterText.isEmpty ? cards : cards.filter { $0.title.localizedCaseInsensitiveContains(filterText) }
+    @State private var items: [GalleryRecipeCard] = []
+    @State private var lastMade: [String: String] = [:]
+    @State private var filterText = ""
+    @State private var favoritesOnly: Bool
+    @State private var loadError: String?
+    @State private var actionError: String?
+    @State private var didLoad = false
+    @AppStorage("cookyourbooks.sort.recipes.v1") private var sortRaw = GallerySort.views.rawValue
+    @AppStorage("cookyourbooks.recipes.viewMode") private var viewModeRaw = GalleryViewMode.covers.rawValue
+
+    init(starredOnly: Bool) {
+        self.starredOnly = starredOnly
+        _favoritesOnly = State(initialValue: starredOnly)
     }
 
+    private var sort: GallerySort { GallerySort(rawValue: sortRaw) ?? .views }
+    private var viewMode: GalleryViewMode { GalleryViewMode(rawValue: viewModeRaw) ?? .covers }
+
+    /// Co-members' collections are read-only, so their hearts aren't toggles.
+    private var writableCollectionIds: Set<String> {
+        Set(model.collectionSummaries.filter { $0.ownerId == model.currentOwnerId && !$0.isHouseholdShared }.map(\.id))
+    }
+
+    /// Imported recipes, plus starred TOC placeholders while filtering to favorites.
+    private var baseItems: [GalleryRecipeCard] {
+        items.filter { $0.card.hasContent || (favoritesOnly && $0.card.starred) }
+    }
+
+    private var trimmedQuery: String { filterText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var visible: [GalleryRecipeCard] {
+        let query = trimmedQuery
+        var result = baseItems
+        if !query.isEmpty {
+            result = result.filter { item in
+                item.card.title.localizedCaseInsensitiveContains(query)
+                    || (item.card.collectionTitle?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (item.collectionAuthor?.localizedCaseInsensitiveContains(query) ?? false)
+            }
+        }
+        if favoritesOnly { result = result.filter(\.card.starred) }
+        switch sort {
+        case .views:
+            return result
+        case .name:
+            return result.sorted { $0.card.title.localizedStandardCompare($1.card.title) == .orderedAscending }
+        case .made:
+            return RecentlyMadeOrder.sorted(result, lastMade: lastMade, id: \.id, title: \.card.title)
+        }
+    }
+
+    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 260), spacing: 12, alignment: .top)]
+
     var body: some View {
-        List(visible) { card in
-            NavigationLink {
-                RecipeDetailView(recipeId: card.id)
-            } label: {
-                RecipeCardRow(card: card)
+        let shown = visible
+        Group {
+            switch viewMode {
+            case .covers:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        controls(shownCount: shown.count)
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                            ForEach(shown) { item in galleryCell(item) }
+                        }
+                    }
+                    .padding()
+                }
+            case .list:
+                List {
+                    controls(shownCount: shown.count)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowBackground(Color.clear)
+                    ForEach(shown) { item in
+                        NavigationLink {
+                            RecipeDetailView(recipeId: item.id)
+                        } label: {
+                            RecipeCardRow(card: item.card)
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if writableCollectionIds.contains(item.card.collectionId) {
+                                Button {
+                                    toggleFavorite(item)
+                                } label: {
+                                    Label(item.card.starred ? "Unstar" : "Star", systemImage: item.card.starred ? "heart.slash" : "heart")
+                                }
+                                .tint(.pink)
+                            }
+                        }
+                        .contextMenu { favoriteMenu(item) }
+                    }
+                }
             }
         }
-        .overlay {
-            if let loadError {
-                ContentUnavailableView("Couldn't Load Recipes", systemImage: "exclamationmark.triangle", description: Text(loadError))
-            } else if cards.isEmpty {
-                ContentUnavailableView(
-                    starredOnly ? "No Favorites Yet" : "No Recipes Yet",
-                    systemImage: starredOnly ? "heart" : "fork.knife",
-                    description: Text(starredOnly ? "Tap the heart on any recipe to save it here." : "Recipes you add or import appear here.")
-                )
-            } else if visible.isEmpty {
-                ContentUnavailableView.search(text: filterText)
-            }
-        }
+        .overlay { emptyState(shownCount: shown.count) }
         .navigationTitle(starredOnly ? "Favorites" : "All Recipes")
-        .searchable(text: $filterText, prompt: "Filter recipes")
+        .searchable(text: $filterText, prompt: "Search recipes or cookbooks")
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Picker("Sort", selection: $sortRaw) {
+                        ForEach(GallerySort.allCases) { option in
+                            Label(option.label, systemImage: option.systemImage).tag(option.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    Picker("View", selection: $viewModeRaw) {
+                        ForEach(GalleryViewMode.allCases) { mode in
+                            Label(mode.label, systemImage: mode.systemImage).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("Sort", systemImage: "arrow.up.arrow.down")
+                }
+            }
+        }
+        .alert("Couldn't Update Favorite", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(actionError ?? "")
+        }
         .onLibraryChanges(model, onError: { loadError = $0 }) { repo in
-            let visibleCollections = try repo.visibleCollectionIDs(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
-            cards = try repo.listAllRecipeCards(ownerId: model.currentOwnerId, starredOnly: starredOnly, limit: -1)
-                .filter { visibleCollections.contains($0.collectionId) }
+            let householdId = model.session?.householdId
+            items = try repo.listGalleryRecipes(
+                ownerId: model.currentOwnerId, householdId: householdId, hasContentOnly: false
+            )
+            lastMade = try repo.lastMadeByRecipe(ownerId: model.currentOwnerId, householdId: householdId)
             loadError = nil
+            didLoad = true
+        }
+    }
+
+    private func controls(shownCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    favoritesOnly.toggle()
+                } label: {
+                    Label("Favorites", systemImage: favoritesOnly ? "heart.fill" : "heart")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(favoritesOnly ? Color.pink : Color.secondary.opacity(0.12), in: Capsule())
+                        .foregroundStyle(favoritesOnly ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
+
+                Spacer()
+
+                Picker("View", selection: $viewModeRaw) {
+                    ForEach(GalleryViewMode.allCases) { mode in
+                        Image(systemName: mode.systemImage).tag(mode.rawValue).accessibilityLabel(mode.label)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            let total = baseItems.count
+            let countLabel = "\(total) \(total == 1 ? "recipe" : "recipes")"
+            Text(trimmedQuery.isEmpty && !favoritesOnly ? countLabel : "\(shownCount) of \(countLabel)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if sort == .made && lastMade.isEmpty && !items.isEmpty {
+                Text("Nothing made yet — log a cook with “I Made This” from a recipe page to see your most recent dishes first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, viewMode == .list ? 16 : 0)
+    }
+
+    private func galleryCell(_ item: GalleryRecipeCard) -> some View {
+        NavigationLink {
+            RecipeDetailView(recipeId: item.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Color.clear
+                    .aspectRatio(3 / 2, contentMode: .fit)
+                    .overlay { RecipeCoverArt(card: item.card, width: 480) }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Text(item.card.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let pages = formattedPages(item.card) {
+                    Text(pages).font(.caption2).foregroundStyle(.secondary)
+                }
+                if let book = item.card.collectionTitle, !book.isEmpty {
+                    Text(book).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            FavoriteHeart(
+                starred: item.card.starred,
+                title: item.card.title,
+                editable: writableCollectionIds.contains(item.card.collectionId)
+            ) {
+                toggleFavorite(item)
+            }
+        }
+        .contextMenu { favoriteMenu(item) }
+    }
+
+    @ViewBuilder
+    private func favoriteMenu(_ item: GalleryRecipeCard) -> some View {
+        if writableCollectionIds.contains(item.card.collectionId) {
+            Button(item.card.starred ? "Remove Favorite" : "Favorite", systemImage: item.card.starred ? "heart.slash" : "heart") {
+                toggleFavorite(item)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyState(shownCount: Int) -> some View {
+        if let loadError {
+            ContentUnavailableView("Couldn't Load Recipes", systemImage: "exclamationmark.triangle", description: Text(loadError))
+        } else if didLoad && baseItems.isEmpty {
+            ContentUnavailableView(
+                favoritesOnly ? "No Favorites Yet" : "No Recipes Yet",
+                systemImage: favoritesOnly ? "heart" : "fork.knife",
+                description: Text(favoritesOnly ? "Tap the ♡ on any recipe to save it here." : "Scan a cookbook or import from a link to start your gallery.")
+            )
+        } else if didLoad && shownCount == 0 {
+            if trimmedQuery.isEmpty {
+                ContentUnavailableView("No Favorites Yet", systemImage: "heart", description: Text("Tap the ♡ on a recipe to add one."))
+            } else {
+                ContentUnavailableView.search(text: trimmedQuery)
+            }
+        }
+    }
+
+    private func toggleFavorite(_ item: GalleryRecipeCard) {
+        guard let repo = model.repository, writableCollectionIds.contains(item.card.collectionId) else { return }
+        do {
+            _ = try repo.toggleStarred(recipeId: item.id)
+            model.scheduleLibraryPush()
+        } catch {
+            actionError = error.localizedDescription
         }
     }
 }
@@ -765,4 +1242,10 @@ extension View {
             }
         }
     }
+}
+
+/// Identity of an ISBN metadata lookup: normalized ISBN + source type.
+private struct IsbnLookupKey: Hashable {
+    let isbn: String?
+    let sourceType: SourceType
 }

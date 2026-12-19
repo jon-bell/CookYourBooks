@@ -404,4 +404,115 @@ struct LibraryParityTests {
         #expect(try repo.listAllTagSummaries(ownerId: "owner").map(\.label) == ["new"])
     }
 
+    // MARK: - Browse parity
+
+    private func cooked(_ id: String, recipe: String?, date: String, owner: String = "me",
+                        status: String = "COOKED", household: String? = nil, deleted: Bool = false) -> CookingEventRecord {
+        CookingEventRecord(id: id, ownerId: owner, recipeId: recipe, status: status, eventDate: date,
+                           sharedWithHouseholdId: household, updatedAt: 1000, deleted: deleted)
+    }
+
+    @Test("lastMadeByRecipe / lastMadeByCollection keep the newest COOKED date per visible recipe")
+    func lastMade() throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.personal(id: "a", ownerId: "me", title: "A"), ownerId: "me")
+        try repo.saveCollection(.personal(id: "b", ownerId: "me", title: "B"), ownerId: "me")
+        try repo.saveRecipe(Recipe(id: "r1", title: "One"), collectionId: "a")
+        try repo.saveRecipe(Recipe(id: "r2", title: "Two"), collectionId: "a")
+        try repo.saveRecipe(Recipe(id: "r3", title: "Three"), collectionId: "b")
+        _ = try repo.applyPulledCookingEvents([
+            cooked("e1", recipe: "r1", date: "2026-01-05"),
+            cooked("e2", recipe: "r1", date: "2026-03-01"),
+            cooked("e3", recipe: "r1", date: "2026-12-31", status: "PLANNED"),
+            cooked("e4", recipe: "r2", date: "2026-02-10"),
+            cooked("e5", recipe: "r3", date: "2026-04-01", deleted: true),
+            cooked("e6", recipe: "r3", date: "2026-02-01", owner: "partner", household: "hh"),
+            cooked("e7", recipe: "r3", date: "2026-05-01", owner: "stranger"),
+            cooked("e8", recipe: nil, date: "2026-06-01"),
+        ])
+
+        #expect(try repo.lastMadeByRecipe(ownerId: "me") == ["r1": "2026-03-01", "r2": "2026-02-10"])
+        #expect(try repo.lastMadeByRecipe(ownerId: "me", householdId: "hh")["r3"] == "2026-02-01")
+        #expect(try repo.lastMadeByCollection(ownerId: "me", householdId: "hh") == ["a": "2026-03-01", "b": "2026-02-01"])
+
+        // A deleted recipe no longer contributes to its collection.
+        try repo.deleteRecipe(id: "r1")
+        #expect(try repo.lastMadeByCollection(ownerId: "me")["a"] == "2026-02-10")
+
+        struct Item { let id: String; let title: String }
+        let sorted = RecentlyMadeOrder.sorted(
+            [Item(id: "x", title: "Zed"), Item(id: "r2", title: "Two"), Item(id: "y", title: "Alpha"), Item(id: "r1", title: "One")],
+            lastMade: ["r1": "2026-03-01", "r2": "2026-02-10"],
+            id: \.id, title: \.title
+        )
+        #expect(sorted.map(\.id) == ["r1", "r2", "y", "x"])
+    }
+
+    @Test("searchCollectionRecipeIds matches title or ingredient name, literally and case-insensitively")
+    func collectionIngredientSearch() throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.personal(id: "c", ownerId: "me", title: "C"), ownerId: "me")
+        try repo.saveCollection(.personal(id: "other", ownerId: "me", title: "Other"), ownerId: "me")
+        try repo.saveRecipe(Recipe(
+            id: "chicken", title: "Roast Chicken",
+            ingredients: [.measured(name: "Buttermilk", quantity: try .makeExact(2, unit: "cup"))]
+        ), collectionId: "c")
+        try repo.saveRecipe(Recipe(
+            id: "pancakes", title: "Pancakes",
+            ingredients: [.measured(name: "buttermilk", quantity: try .makeExact(1, unit: "cup"))]
+        ), collectionId: "c")
+        try repo.saveRecipe(Recipe(id: "creme", title: "Crème Brûlée 100%"), collectionId: "c")
+        try repo.saveRecipe(Recipe(
+            id: "elsewhere", title: "Buttermilk Biscuits",
+            ingredients: [.measured(name: "buttermilk", quantity: try .makeExact(1, unit: "cup"))]
+        ), collectionId: "other")
+
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "  BUTTERMILK ") == ["chicken", "pancakes"])
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "chick") == ["chicken"])
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "CRÈME") == ["creme"])
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "100%") == ["creme"])
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "%").count == 1)
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "").count == 3)
+        try repo.deleteRecipe(id: "pancakes")
+        #expect(try repo.searchCollectionRecipeIds(collectionId: "c", query: "buttermilk") == ["chicken"])
+    }
+
+    @Test("listGalleryRecipes orders by local views, honours visibility, placeholders and favorites")
+    func gallery() throws {
+        let repo = try makeRepo()
+        try repo.saveCollection(.cookbook(id: "book", ownerId: "me", title: "Salt Fat", author: "Samin"), ownerId: "me")
+        try repo.saveRecipe(Recipe(
+            id: "full-a", title: "Apple Pie",
+            ingredients: [.measured(name: "apple", quantity: try .makeExact(3, unit: "whole"))]
+        ), collectionId: "book")
+        try repo.saveRecipe(Recipe(
+            id: "full-b", title: "Bread",
+            ingredients: [.measured(name: "flour", quantity: try .makeExact(3, unit: "cup"))]
+        ), collectionId: "book")
+        try repo.saveRecipe(Recipe(
+            id: "full-c", title: "Cake",
+            ingredients: [.measured(name: "sugar", quantity: try .makeExact(1, unit: "cup"))]
+        ), collectionId: "book")
+        try repo.saveRecipe(Recipe(id: "toc", title: "Placeholder"), collectionId: "book")
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "shared", ownerId: "partner", title: "Partner", sourceType: "PERSONAL", sharedWithHouseholdId: "hh", updatedAt: 1),
+        ])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "partner-r", collectionId: "shared", title: "Partner Pho", hasContent: true, updatedAt: 1),
+        ])
+        for id in ["full-c", "full-c", "full-b"] { try repo.recordRecipeView(recipeId: id) }
+        _ = try repo.toggleStarred(recipeId: "full-a")
+
+        let all = try repo.listGalleryRecipes(ownerId: "me")
+        #expect(all.map(\.id) == ["full-c", "full-b", "full-a"])
+        #expect(all.first?.viewCount == 2)
+        #expect(all.first?.collectionAuthor == "Samin")
+        #expect(all.last?.lastViewedAt == nil)
+        #expect(all.last?.card.starred == true)
+
+        #expect(try repo.listGalleryRecipes(ownerId: "me", householdId: "hh").map(\.id).contains("partner-r"))
+        #expect(try repo.listGalleryRecipes(ownerId: "me", hasContentOnly: false).map(\.id).contains("toc"))
+        #expect(try repo.listGalleryRecipes(ownerId: "me", starredOnly: true).map(\.id) == ["full-a"])
+    }
 }
+

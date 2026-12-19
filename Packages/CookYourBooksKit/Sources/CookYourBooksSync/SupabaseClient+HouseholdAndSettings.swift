@@ -537,6 +537,68 @@ public struct UserOcrPrefs: Sendable, Codable, Hashable {
     }
 }
 
+// MARK: - Household shared OCR
+
+/// A row of `household_ocr_config` (`20260622000000_household_ocr_config.sql`,
+/// web `HouseholdOcrConfig` in `apps/web/src/import/api.ts`). Carries only a
+/// `key_owner_id` pointer — the key itself never leaves Vault.
+public struct HouseholdOcrConfig: Sendable, Codable, Hashable {
+    public let householdId: String
+    public let ocrShareEnabled: Bool
+    public let provider: OcrProvider
+    public let model: String
+    public let prompt: String?
+    public let fallbackProvider: OcrProvider?
+    public let fallbackModel: String?
+    public let keyOwnerId: String
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case householdId = "household_id"
+        case ocrShareEnabled = "ocr_share_enabled"
+        case provider, model, prompt
+        case fallbackProvider = "fallback_provider"
+        case fallbackModel = "fallback_model"
+        case keyOwnerId = "key_owner_id"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        householdId = try c.decode(String.self, forKey: .householdId)
+        ocrShareEnabled = try c.decodeIfPresent(Bool.self, forKey: .ocrShareEnabled) ?? false
+        provider = OcrProvider(rawValue: try c.decodeIfPresent(String.self, forKey: .provider) ?? "") ?? .gemini
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt)
+        fallbackProvider = try c.decodeIfPresent(String.self, forKey: .fallbackProvider).flatMap(OcrProvider.init(rawValue:))
+        fallbackModel = try c.decodeIfPresent(String.self, forKey: .fallbackModel)
+        keyOwnerId = try c.decodeIfPresent(String.self, forKey: .keyOwnerId) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    public init(
+        householdId: String,
+        ocrShareEnabled: Bool,
+        provider: OcrProvider,
+        model: String,
+        prompt: String? = nil,
+        fallbackProvider: OcrProvider? = nil,
+        fallbackModel: String? = nil,
+        keyOwnerId: String,
+        updatedAt: String? = nil
+    ) {
+        self.householdId = householdId
+        self.ocrShareEnabled = ocrShareEnabled
+        self.provider = provider
+        self.model = model
+        self.prompt = prompt
+        self.fallbackProvider = fallbackProvider
+        self.fallbackModel = fallbackModel
+        self.keyOwnerId = keyOwnerId
+        self.updatedAt = updatedAt
+    }
+}
+
 // MARK: - Feedback models
 
 public enum FeedbackKind: String, Sendable, Codable, Hashable, CaseIterable, Identifiable {
@@ -1025,6 +1087,52 @@ extension SupabaseClient {
         ]
         if let attestation { params["p_attestation"] = .string(attestation) }
         try await callRPC("set_library_sharing", params)
+    }
+
+    // MARK: Household shared OCR
+
+    /// The caller's household OCR config, if any — RLS scopes the table to
+    /// the caller's household (`getHouseholdOcrConfig`).
+    public func fetchHouseholdOcrConfig() async throws -> HouseholdOcrConfig? {
+        let data = try await restSelect(table: "household_ocr_config", queryItems: [
+            URLQueryItem(name: "select", value: "household_id,ocr_share_enabled,provider,model,prompt,fallback_provider,fallback_model,key_owner_id,updated_at"),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        return try decode([HouseholdOcrConfig].self, data).first
+    }
+
+    /// Owner-only `set_household_ocr_config`. Mirrors the web form: a blank
+    /// model falls back to the provider default, a blank prompt / missing
+    /// fallback / nil key owner are omitted so the RPC defaults apply
+    /// (`p_key_owner_id` null ⇒ the owner). Enabling fails server-side when
+    /// the key owner has no key for `provider`.
+    public func setHouseholdOcrConfig(
+        householdId: String,
+        enabled: Bool,
+        provider: OcrProvider,
+        model: String,
+        prompt: String? = nil,
+        fallbackProvider: OcrProvider? = nil,
+        fallbackModel: String? = nil,
+        keyOwnerId: String? = nil
+    ) async throws {
+        func blankToNil(_ value: String?) -> String? {
+            guard let t = value?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+        var params: [String: JSONValue] = [
+            "p_household_id": .string(householdId),
+            "p_enabled": .bool(enabled),
+            "p_provider": .string(provider.rawValue),
+            "p_model": .string(blankToNil(model) ?? provider.defaultModel),
+        ]
+        if let prompt = blankToNil(prompt) { params["p_prompt"] = .string(prompt) }
+        if let fallbackProvider {
+            params["p_fallback_provider"] = .string(fallbackProvider.rawValue)
+            if let fallbackModel = blankToNil(fallbackModel) { params["p_fallback_model"] = .string(fallbackModel) }
+        }
+        if let keyOwnerId = blankToNil(keyOwnerId) { params["p_key_owner_id"] = .string(keyOwnerId) }
+        try await callRPC("set_household_ocr_config", params)
     }
 
     // MARK: Terms of Service

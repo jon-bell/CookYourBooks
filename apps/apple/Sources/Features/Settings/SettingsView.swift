@@ -11,6 +11,8 @@ struct SettingsView: View {
     enum SettingsRoute: Hashable {
         case llm
         case conversions
+        case syncDebug
+        case activity
         case usage
         case feedback
         case legal
@@ -87,11 +89,17 @@ struct SettingsView: View {
                     Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(model.isSyncing || model.session?.accessToken.isEmpty != false)
+                NavigationLink(value: SettingsRoute.syncDebug) {
+                    Label("Sync Diagnostics", systemImage: "stethoscope")
+                }
             } header: {
                 Text("Sync & Storage")
             }
 
             Section("Usage & Reports") {
+                NavigationLink(value: SettingsRoute.activity) {
+                    Label("Background Activity", systemImage: "waveform.path.ecg")
+                }
                 NavigationLink(value: SettingsRoute.usage) {
                     Label("LLM Cost & Data Usage", systemImage: "chart.bar")
                 }
@@ -116,6 +124,8 @@ struct SettingsView: View {
             switch route {
             case .llm: LlmSettingsView()
             case .conversions: ConversionsSettingsView()
+            case .syncDebug: SyncDebugView()
+            case .activity: ActivityView()
             case .usage: CostAndDataUsageView()
             case .feedback: FeedbackView()
             case .legal: LegalDocsView()

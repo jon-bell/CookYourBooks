@@ -68,6 +68,18 @@ public enum ImportPageKind: String, Sendable, Codable, Hashable, CaseIterable {
     case recipe = "RECIPE"
     case toc = "TOC"
     case notes = "NOTES"
+
+    public var label: String {
+        switch self {
+        case .recipe: "Recipe"
+        case .toc: "Contents"
+        case .notes: "Notes"
+        }
+    }
+
+    public init(wire: String?) {
+        self = wire.flatMap { ImportPageKind(rawValue: $0.uppercased()) } ?? .recipe
+    }
 }
 
 public enum ImportSourceKind: String, Sendable, Codable, Hashable {
@@ -452,11 +464,17 @@ public struct ImportBatchUploadInput: Sendable {
     public var sourceKind: ImportSourceKind
     public var pages: [ImportPageUpload]
     /// Call `ocr_kick` after the rows land (best-effort; pg_cron picks it up otherwise).
+    /// Ignored when `awaitGrouping` is true.
     public var kick: Bool
+    /// When true, every page uploads as its own `AWAITING_GROUPING` item (both full
+    /// + thumb) without folding `joinsPrevious`, and the worker is NOT kicked until
+    /// `finalizeImportGrouping` releases the groups to `PENDING`.
+    public var awaitGrouping: Bool
 
     public init(
         ownerId: String, name: String, targetCollectionId: String?, config: OcrBatchConfig,
-        sourceKind: ImportSourceKind = .images, pages: [ImportPageUpload], kick: Bool = true
+        sourceKind: ImportSourceKind = .images, pages: [ImportPageUpload], kick: Bool = true,
+        awaitGrouping: Bool = false
     ) {
         self.ownerId = ownerId
         self.name = name
@@ -465,6 +483,7 @@ public struct ImportBatchUploadInput: Sendable {
         self.sourceKind = sourceKind
         self.pages = pages
         self.kick = kick
+        self.awaitGrouping = awaitGrouping
     }
 }
 
@@ -503,6 +522,89 @@ public enum ImportPagePlanner {
             }
         }
         return out.enumerated().map { ImportPagePlanEntry(leaderIndex: $1.leader, pageIndex: $0, extraIndices: $1.extras) }
+    }
+}
+
+/// Hardware volume button direction when scanning cookbook pages on iOS.
+/// Mirrors `apps/mobile/ios/App/App/CybVolumeButtonPlugin.swift` + `CameraScanner.tsx`:
+/// - `down`: capture a new recipe page (`joinsPrevious = false`)
+/// - `up`: capture and continue the previous recipe (`joinsPrevious = true` when a previous page exists)
+public enum VolumeShutterDirection: String, Sendable, Hashable {
+    case up
+    case down
+
+    public func joinsPrevious(existingPageCount: Int) -> Bool {
+        self == .up && existingPageCount > 0
+    }
+}
+
+/// Pure grouping model mirroring `apps/web/src/import/groupingModel.ts`.
+/// `removedSplits` holds boundary indices `i` (between page `i` and page `i + 1`)
+/// whose split has been REMOVED — merging those adjacent pages into one recipe group.
+public enum ImportGroupingModel {
+    /// Convert capture-time `joinsPrevious` flags into initial `removedSplits`.
+    /// Page `i` joining its predecessor removes split `i - 1`. Leading `true` is ignored.
+    public static func initialRemovedSplits(joinsPrevious: [Bool]) -> Set<Int> {
+        var splits: Set<Int> = []
+        for i in joinsPrevious.indices.dropFirst() where joinsPrevious[i] {
+            splits.insert(i - 1)
+        }
+        return splits
+    }
+
+    public static func toggleSplit(_ set: Set<Int>, at index: Int) -> Set<Int> {
+        var next = set
+        if next.contains(index) {
+            next.remove(index)
+        } else {
+            next.insert(index)
+        }
+        return next
+    }
+
+    public static func mergeAllSplits(pageCount: Int) -> Set<Int> {
+        guard pageCount > 1 else { return [] }
+        return Set(0..<(pageCount - 1))
+    }
+
+    public static func deriveGroups<T>(_ items: [T], removedSplits: Set<Int>) -> [[T]] {
+        guard let first = items.first else { return [] }
+        var groups: [[T]] = [[first]]
+        for i in 1..<items.count {
+            if removedSplits.contains(i - 1) {
+                groups[groups.count - 1].append(items[i])
+            } else {
+                groups.append([items[i]])
+            }
+        }
+        return groups
+    }
+
+    public static func buildFinalizePayload(_ groups: [[ImportItem]]) -> [[String]] {
+        groups.map { $0.map(\.id) }
+    }
+
+    /// Whether `absorbing` may be folded into another item by
+    /// `import_merge_items`. That RPC moves only each absorbed item's primary
+    /// `storage_path`, so an item that already carries continuation pages
+    /// (`extraStoragePaths`) would lose them — it has to be ungrouped first.
+    public static func canAbsorb(_ absorbing: [ImportItem]) -> Bool {
+        absorbing.allSatisfy { $0.extraStoragePaths.isEmpty }
+    }
+
+    /// Whether `import_split_item` can safely ungroup `leader`. The RPC only
+    /// revives existing `DISCARDED` rows for the continuation pages and then
+    /// clears `extra_storage_paths` unconditionally, so every extra path must
+    /// have a matching discarded row in the batch — otherwise (older native
+    /// uploads that never had per-page rows) Ungroup would drop those pages.
+    public static func canUngroup(_ leader: ImportItem, batchItems: [ImportItem]) -> Bool {
+        guard !leader.extraStoragePaths.isEmpty else { return false }
+        let discardedPaths = Set(
+            batchItems
+                .filter { $0.id != leader.id && $0.batchId == leader.batchId && $0.status == .discarded }
+                .map(\.storagePath)
+        )
+        return leader.extraStoragePaths.allSatisfy(discardedPaths.contains)
     }
 }
 
@@ -1018,7 +1120,11 @@ extension SupabaseClient {
         }
         let owner = input.ownerId
         let pageIds = input.pages.map { _ in makeId() }
-        let plan = ImportPagePlanner.plan(input.pages)
+        // In group-first mode (`awaitGrouping`), every page uploads as its own
+        // AWAITING_GROUPING item so chaining remains undoable on the organizer screen.
+        let plan: [ImportPagePlanEntry] = input.awaitGrouping
+            ? input.pages.indices.map { ImportPagePlanEntry(leaderIndex: $0, pageIndex: $0, extraIndices: []) }
+            : ImportPagePlanner.plan(input.pages)
 
         let cfg = input.config
         let prompt = cfg.prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1120,6 +1226,7 @@ extension SupabaseClient {
 
         onProgress?(ImportUploadProgress(phase: .finalizing, done: 0, total: 1))
         // 3. Item rows (same shape as web `buildImportItemInsertPayload`).
+        let initialStatus = input.awaitGrouping ? ImportItemStatus.awaitingGrouping : .pending
         let itemRows: [[String: Any]] = plan.map { entry in
             let page = input.pages[entry.leaderIndex]
             let id = pageIds[entry.leaderIndex]
@@ -1137,7 +1244,7 @@ extension SupabaseClient {
                 "assigned_recipe_id": NSNull(),
                 "is_toc": page.kind == .toc,
                 "kind": page.kind.rawValue,
-                "status": ImportItemStatus.pending.rawValue,
+                "status": initialStatus.rawValue,
                 "extra_storage_paths": entry.extraIndices.map {
                     Self.importPagePath(ownerId: owner, batchId: batchId, itemId: pageIds[$0])
                 },
@@ -1150,9 +1257,9 @@ extension SupabaseClient {
             returnRepresentation: false
         )
 
-        // 4. Nudge the worker (best-effort; pg_cron's tick picks the batch up otherwise).
+        // 4. Nudge the worker (best-effort; skipped when awaiting grouping).
         var kickError: String?
-        if input.kick {
+        if input.kick && !input.awaitGrouping {
             onProgress?(ImportUploadProgress(phase: .kicking, done: 0, total: 1))
             do {
                 try await kickOcr(batchId: batchId)
@@ -1260,7 +1367,12 @@ extension SupabaseClient {
     /// then the household's shared config, then own prefs / any key. Nil means
     /// nothing is configured (show onboarding). `fallback` is the device-local
     /// "Fallback model" setting (web keeps it in localStorage).
-    public func getEffectiveOcrConfig(fallback: SavedOcrModel? = nil) async throws -> OcrBatchConfig? {
+    ///
+    /// `fallbackDisabled` is the user's explicit "None" choice for that
+    /// setting: the snapshot then carries no fallback at all. Without it a nil
+    /// `fallback` means "unset" and resolves to the GPT-5.4 default, which
+    /// would silently re-enable a fallback the user turned off.
+    public func getEffectiveOcrConfig(fallback: SavedOcrModel? = nil, fallbackDisabled: Bool = false) async throws -> OcrBatchConfig? {
         async let prefsData = try? restSelect(table: "user_ocr_prefs", queryItems: [
             URLQueryItem(name: "select", value: "provider,model,prompt,updated_at"),
         ])
@@ -1273,9 +1385,9 @@ extension SupabaseClient {
         func own(provider: String, model: String, endpoint: String? = nil, prompt: String?, isConfigured: Bool = true) -> OcrBatchConfig {
             OcrBatchConfig(
                 provider: provider, model: model, endpoint: endpoint, prompt: prompt,
-                fallbackProvider: fallback?.provider.rawValue ?? OcrProvider.openaiCompatible.rawValue,
-                fallbackModel: fallback?.model ?? "gpt-5.4",
-                fallbackEndpoint: fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
+                fallbackProvider: fallbackDisabled ? nil : (fallback?.provider.rawValue ?? OcrProvider.openaiCompatible.rawValue),
+                fallbackModel: fallbackDisabled ? nil : (fallback?.model ?? "gpt-5.4"),
+                fallbackEndpoint: fallbackDisabled ? nil : fallback.flatMap { $0.endpoint == "default" ? nil : $0.endpoint },
                 keyOwnerId: nil, source: .own, isConfigured: isConfigured
             )
         }
@@ -1318,6 +1430,98 @@ extension SupabaseClient {
     /// Short-lived signed URL for a page/thumb image in the private `imports` bucket.
     public func importImageURL(path: String, expiresIn: Int = 3600) async throws -> URL {
         try await storageSignedURL(bucket: Self.importsBucket, path: path, expiresIn: expiresIn)
+    }
+
+    /// Download raw bytes of a stored import page/thumb from the private `imports` bucket.
+    public func downloadImportImage(path: String) async throws -> Data {
+        try await storageDownload(bucket: Self.importsBucket, path: path)
+    }
+
+    /// Overwrite a page's stored full + thumb JPEGs in place (used after rotating a page).
+    /// The thumbnail goes first: it is derived from the full image, so if the
+    /// full upload then fails the stored full is still the original and a
+    /// retry (re-download → rotate → replace) converges. Uploading the full
+    /// first would leave a rotated full behind a stale thumb, and a retry
+    /// would rotate it twice.
+    public func replaceImportItemImage(
+        storagePath: String,
+        thumbPath: String?,
+        fullJpeg: Data,
+        thumbJpeg: Data
+    ) async throws {
+        if let thumbPath, !thumbPath.isEmpty {
+            try await storageUpload(bucket: Self.importsBucket, path: thumbPath, data: thumbJpeg, contentType: "image/jpeg", upsert: true)
+        }
+        try await storageUpload(bucket: Self.importsBucket, path: storagePath, data: fullJpeg, contentType: "image/jpeg", upsert: true)
+    }
+
+    // MARK: Grouping & Reorganize
+
+    /// Persist a changed page kind (RECIPE / TOC / NOTES) on an `AWAITING_GROUPING`
+    /// item before `finalizeImportGrouping` releases it to `PENDING`.
+    public func updateImportItemKindPreOcr(itemId: String, kind: ImportPageKind) async throws {
+        let payload: [String: Any] = [
+            "kind": kind.rawValue,
+            "is_toc": kind == .toc,
+        ]
+        try await restUpdate(
+            table: "import_items",
+            filterQuery: [
+                URLQueryItem(name: "id", value: "eq.\(itemId)"),
+                URLQueryItem(name: "status", value: "eq.AWAITING_GROUPING"),
+            ],
+            jsonBody: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        )
+    }
+
+    /// `import_finalize_grouping`: confirm groups for an `AWAITING_GROUPING` batch.
+    /// Each inner array is `[primaryId, ...absorbedIds]`.
+    public func finalizeImportGrouping(batchId: String, groups: [[String]]) async throws {
+        try await importRPC("import_finalize_grouping", [
+            "p_batch_id": batchId,
+            "p_groups": groups,
+        ])
+    }
+
+    /// `import_set_item_kind`: re-tag an already-OCR'd item's page kind (RECIPE / TOC / NOTES)
+    /// and re-arm it for a fresh OCR pass server-side.
+    public func setImportItemKind(itemId: String, kind: ImportPageKind) async throws {
+        try await importRPC("import_set_item_kind", [
+            "p_item_id": itemId,
+            "p_kind": kind.rawValue,
+        ])
+    }
+
+    /// Validated `import_merge_items`: refuses to absorb an item that is
+    /// already a multi-page group. The RPC only carries each absorbed item's
+    /// `storage_path` across, so absorbing `B+C` would silently drop `C` from
+    /// OCR — the user must Ungroup it first.
+    public func mergeImportItems(primary: ImportItem, absorbing: [ImportItem]) async throws {
+        guard ImportGroupingModel.canAbsorb(absorbing) else {
+            throw ImportFunctionError(
+                code: "GROUPED_ITEM",
+                message: "One of these pages is already grouped with other pages. Ungroup it before merging."
+            )
+        }
+        try await mergeImportItems(primaryId: primary.id, absorbIds: absorbing.map(\.id))
+    }
+
+    /// `import_merge_items`: absorb continuation items into `primaryId` and re-OCR together.
+    /// Prefer `mergeImportItems(primary:absorbing:)`, which validates that no
+    /// absorbed item carries its own continuation pages.
+    public func mergeImportItems(primaryId: String, absorbIds: [String]) async throws {
+        guard !absorbIds.isEmpty else { return }
+        try await importRPC("import_merge_items", [
+            "p_primary_id": primaryId,
+            "p_absorb_ids": absorbIds,
+        ])
+    }
+
+    /// `import_split_item`: break a committed multi-page recipe back into standalone pages.
+    public func splitImportItem(primaryId: String) async throws {
+        try await importRPC("import_split_item", [
+            "p_primary_id": primaryId,
+        ])
     }
 
     // MARK: Retry / Re-OCR
@@ -1414,8 +1618,10 @@ extension SupabaseClient {
 
     /// Accept draft(s) that were saved locally as `recipeIds`: append to
     /// `created_recipe_ids`, drop the promoted drafts, and mark REVIEWED once
-    /// no drafts remain.
-    public func markImportItemAccepted(_ item: ImportItem, acceptedDraftIndices: Set<Int>, recipeIds: [String]) async throws {
+    /// no drafts remain. Returns the post-accept row (its `updatedAt` is the
+    /// revision an Undo must match).
+    @discardableResult
+    public func markImportItemAccepted(_ item: ImportItem, acceptedDraftIndices: Set<Int>, recipeIds: [String]) async throws -> ImportItem {
         guard item.status == .ocrDone, !acceptedDraftIndices.isEmpty,
               acceptedDraftIndices.count == recipeIds.count,
               acceptedDraftIndices.allSatisfy(item.recipeDrafts.indices.contains)
@@ -1432,7 +1638,7 @@ extension SupabaseClient {
         var query = [
             URLQueryItem(name: "id", value: "eq.\(item.id)"),
             URLQueryItem(name: "status", value: "eq.OCR_DONE"),
-            URLQueryItem(name: "select", value: "id"),
+            URLQueryItem(name: "select", value: "*"),
         ]
         if let revision = item.updatedAt {
             query.append(URLQueryItem(name: "updated_at", value: "eq.\(revision)"))
@@ -1441,9 +1647,40 @@ extension SupabaseClient {
         let response = try await send(method: "PATCH", url: url, extraHeaders: ["Prefer": "return=representation"],
                                       body: JSONSerialization.data(withJSONObject: payload), requireAuth: true)
         let changed: [ImportItem] = try decodeRows(response.body)
-        guard !changed.isEmpty else {
+        guard let updated = changed.first else {
             throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it before reviewing again.")
         }
+        return updated
+    }
+
+    /// Revision-checked PATCH on one `import_items` row: matches `id`, the
+    /// expected status set and (when known) the exact `updated_at`, asks for
+    /// the changed row back, and throws `REVIEW_CHANGED` when nothing matched
+    /// — a `return=minimal` update would report a 0-row no-op as success.
+    private func conditionalImportItemPatch(
+        itemId: String, statuses: [ImportItemStatus], updatedAt: String?, payload: [String: Any]
+    ) async throws -> ImportItem {
+        var query = [
+            URLQueryItem(name: "id", value: "eq.\(itemId)"),
+            URLQueryItem(
+                name: "status",
+                value: statuses.count == 1
+                    ? "eq.\(statuses[0].rawValue)"
+                    : "in.(\(statuses.map(\.rawValue).joined(separator: ",")))"
+            ),
+        ]
+        if let updatedAt { query.append(URLQueryItem(name: "updated_at", value: "eq.\(updatedAt)")) }
+        query.append(URLQueryItem(name: "select", value: "*"))
+        let url = Self.restURL(base: config.url, path: "rest/v1/import_items", queryItems: query)
+        let response = try await send(
+            method: "PATCH", url: url, extraHeaders: ["Prefer": "return=representation"],
+            body: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), requireAuth: true
+        )
+        let changed: [ImportItem] = try decodeRows(response.body)
+        guard let updated = changed.first else {
+            throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it and try again.")
+        }
+        return updated
     }
 
     public func discardImportItem(itemId: String) async throws {
@@ -1628,4 +1865,275 @@ extension SupabaseClient {
             throw SupabaseError.invalidResponse("Could not decode \(T.self) rows: \(error)")
         }
     }
+}
+
+// MARK: - ToC entries, notes, batch management
+
+/// `import_toc_entries` row (`supabase/migrations/20260522000000_imports.sql`):
+/// one extracted Table-of-Contents line, written by the worker.
+public struct ImportTocEntry: Sendable, Codable, Hashable, Identifiable {
+    public let id: String
+    public let batchId: String
+    public let itemId: String
+    public let ownerId: String
+    public let title: String
+    public let pageNumber: Int?
+    public let confidence: Double
+
+    public init(id: String, batchId: String, itemId: String, ownerId: String = "", title: String, pageNumber: Int? = nil, confidence: Double = 0) {
+        self.id = id
+        self.batchId = batchId
+        self.itemId = itemId
+        self.ownerId = ownerId
+        self.title = title
+        self.pageNumber = pageNumber
+        self.confidence = confidence
+    }
+
+    /// The pure-domain projection `TocMatcher` works on.
+    public var tocEntry: TocEntry { TocEntry(id: id, title: title, pageNumber: pageNumber) }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, confidence
+        case batchId = "batch_id"
+        case itemId = "item_id"
+        case ownerId = "owner_id"
+        case pageNumber = "page_number"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        batchId = (try? c.decode(String.self, forKey: .batchId)) ?? ""
+        itemId = (try? c.decode(String.self, forKey: .itemId)) ?? ""
+        ownerId = (try? c.decode(String.self, forKey: .ownerId)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        pageNumber = (try? c.decodeIfPresent(Int.self, forKey: .pageNumber)) ?? nil
+        confidence = (try? c.decode(Double.self, forKey: .confidence)) ?? 0
+    }
+}
+
+/// Status filter chips on the batch board (native superset of web `Filter`:
+/// grouping / refused split out so each recovery action has its own tab).
+public enum ImportBatchFilter: String, Sendable, Hashable, CaseIterable, Identifiable {
+    case all, grouping, processing, ready, refused, failed, toc, notes, done
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .all: "All"
+        case .grouping: "Grouping"
+        case .processing: "Processing"
+        case .ready: "Ready"
+        case .refused: "Refused"
+        case .failed: "Failed"
+        case .toc: "ToC"
+        case .notes: "Notes"
+        case .done: "Done"
+        }
+    }
+
+    /// `refused` decides recitation refusals (it may also consult attempts).
+    public func matches(_ item: ImportItem, refused: (ImportItem) -> Bool = { $0.isRecitationRefusal }) -> Bool {
+        switch self {
+        case .all: return item.status != .discarded
+        case .grouping: return item.status == .awaitingGrouping
+        case .processing: return item.status.isInFlight
+        case .ready:
+            // Filed notes live in the Notes tab, not the review queue (web NEEDS_REVIEW).
+            return item.kind != ImportPageKind.notes.rawValue && (item.status == .ocrDone || item.status == .bakeoffReady)
+        case .refused: return refused(item)
+        case .failed: return item.status == .ocrFailed && !refused(item)
+        case .toc: return item.kind == ImportPageKind.toc.rawValue && item.status != .discarded
+        case .notes: return item.kind == ImportPageKind.notes.rawValue && item.status != .discarded
+        case .done: return item.status == .reviewed
+        }
+    }
+
+    /// Merge-absorbed pages are DISCARDED with their storage path folded into
+    /// another item's extras — hidden from the grid and counts (web `isMergeAbsorbed`).
+    public static func isMergeAbsorbed(_ item: ImportItem, absorbedPaths: Set<String>) -> Bool {
+        item.status == .discarded && absorbedPaths.contains(item.storagePath)
+    }
+}
+
+/// Port of `isDraftAutoAcceptable` / `autoAcceptableDraftIndices`
+/// (`packages/domain/src/services/draftPromotion.ts`, `promoteDraft.ts`).
+public enum ImportAutoAccept {
+    public static let minIngredients = 3
+    public static let minInstructions = 1
+
+    public static func isDraftAutoAcceptable(_ draft: ParsedRecipeDraft) -> Bool {
+        if draft.complete == false { return false }
+        guard let title = draft.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if draft.ingredients.count < minIngredients { return false }
+        if draft.instructions.count < minInstructions { return false }
+        return draft.leftover.isEmpty
+    }
+
+    /// Indices of the drafts on `item` that clear the bar; empty when the item
+    /// itself is ineligible (not OCR_DONE, a ToC/notes page, or nowhere to file).
+    public static func draftIndices(_ item: ImportItem, batchTargetCollectionId: String?) -> [Int] {
+        guard item.status == .ocrDone, item.kind == ImportPageKind.recipe.rawValue,
+              (item.assignedCollectionId ?? batchTargetCollectionId) != nil else { return [] }
+        return item.parsedDrafts.indices.filter { isDraftAutoAcceptable(item.parsedDrafts[$0]) }
+    }
+}
+
+/// Scope for `clear_my_import_storage` (web `StorageDeleteScope`).
+public enum ImportStorageScope: Sendable, Hashable {
+    case item(String)
+    case batch(String)
+    case all
+
+    var wire: (scope: String, id: String?) {
+        switch self {
+        case .item(let id): ("item", id)
+        case .batch(let id): ("batch", id)
+        case .all: ("all", nil)
+        }
+    }
+}
+
+extension SupabaseClient {
+    /// ToC lines for a batch (optionally one item), ordered like web
+    /// `listTocEntries`: page asc (missing pages last), then title.
+    public func listImportTocEntries(batchId: String, itemId: String? = nil) async throws -> [ImportTocEntry] {
+        var q = [
+            URLQueryItem(name: "select", value: "id,batch_id,item_id,owner_id,title,page_number,confidence"),
+            URLQueryItem(name: "batch_id", value: "eq.\(batchId)"),
+            URLQueryItem(name: "order", value: "page_number.asc.nullslast,title.asc,id.asc"),
+        ]
+        if let itemId { q.append(URLQueryItem(name: "item_id", value: "eq.\(itemId)")) }
+        // Paginated: a whole-batch read can exceed PostgREST's 1,000-row cap.
+        return try await listImportRows(table: "import_toc_entries", query: q)
+    }
+
+    /// The note the worker auto-filed for a NOTES page (`import_complete_notes`
+    /// upserts one `collection_notes` row per `import_item_id`). Nil until OCR
+    /// finishes.
+    public func fetchImportNote(itemId: String) async throws -> CollectionNote? {
+        struct Row: Decodable {
+            let id: String
+            let collection_id: String?
+            let owner_id: String?
+            let import_item_id: String?
+            let title: String?
+            let body: String?
+            let source_image_text: String?
+            let page_numbers: [Int]?
+            let sort_order: Int?
+        }
+        let data = try await restSelect(table: "collection_notes", queryItems: [
+            URLQueryItem(name: "select", value: "id,collection_id,owner_id,import_item_id,title,body,source_image_text,page_numbers,sort_order"),
+            URLQueryItem(name: "import_item_id", value: "eq.\(itemId)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        guard let row = try JSONDecoder().decode([Row].self, from: data).first else { return nil }
+        return CollectionNote(
+            id: row.id, collectionId: row.collection_id, ownerId: row.owner_id ?? "",
+            importItemId: row.import_item_id ?? itemId, title: row.title, body: row.body ?? "",
+            pageNumbers: (row.page_numbers ?? []).isEmpty ? nil : row.page_numbers,
+            sourceImageText: row.source_image_text, sortOrder: row.sort_order ?? 0
+        )
+    }
+
+    /// Close out a ToC / notes page: REVIEWED, remembering the chosen cookbook.
+    /// Only moves the row out of a reviewable status (`OCR_DONE`, or an
+    /// already-`REVIEWED` page being re-filed) at the exact revision the user
+    /// was looking at, so a page that was reset to `PENDING` or re-claimed by
+    /// the worker meanwhile is never forced to `REVIEWED`. Throws
+    /// `REVIEW_CHANGED` when the row moved on.
+    @discardableResult
+    public func markImportItemReviewed(
+        itemId: String, assignedCollectionId: String?,
+        expectedStatus: ImportItemStatus, expectedUpdatedAt: String?
+    ) async throws -> ImportItem {
+        guard Self.reviewableStatuses.contains(expectedStatus) else {
+            throw ImportFunctionError(code: "INVALID_REVIEW", message: "This page isn't ready for review yet.")
+        }
+        var payload: [String: Any] = ["status": ImportItemStatus.reviewed.rawValue]
+        if let assignedCollectionId { payload["assigned_collection_id"] = assignedCollectionId }
+        return try await conditionalImportItemPatch(
+            itemId: itemId, statuses: [expectedStatus], updatedAt: expectedUpdatedAt, payload: payload
+        )
+    }
+
+    /// Convenience over `markImportItemReviewed(itemId:…)` for a loaded row.
+    @discardableResult
+    public func markImportItemReviewed(_ item: ImportItem, assignedCollectionId: String?) async throws -> ImportItem {
+        try await markImportItemReviewed(
+            itemId: item.id, assignedCollectionId: assignedCollectionId,
+            expectedStatus: item.status, expectedUpdatedAt: item.updatedAt
+        )
+    }
+
+    /// Statuses a client may move to `REVIEWED`.
+    public static let reviewableStatuses: Set<ImportItemStatus> = [.ocrDone, .reviewed]
+
+    /// Inline batch rename (web `updateBatch({ name })`).
+    public func renameImportBatch(batchId: String, name: String) async throws {
+        try await restUpdate(
+            table: "import_batches",
+            filterQuery: [URLQueryItem(name: "id", value: "eq.\(batchId)")],
+            jsonBody: JSONSerialization.data(withJSONObject: ["name": name.trimmingCharacters(in: .whitespacesAndNewlines)])
+        )
+    }
+
+    /// Port of `deleteOcrStorage`: `clear_my_import_storage` nulls the path
+    /// references server-side and returns them; then remove the bucket objects
+    /// in chunks of 500. Batch metadata and accepted recipes are kept.
+    /// Returns the number of objects removed.
+    @discardableResult
+    public func clearImportStorage(_ scope: ImportStorageScope) async throws -> Int {
+        let wire = scope.wire
+        var body: [String: Any] = ["p_scope": wire.scope]
+        if let id = wire.id { body["p_id"] = id }
+        let data = try await importRPCData("clear_my_import_storage", body)
+        let paths = ((try? JSONSerialization.jsonObject(with: data)) as? [String]) ?? []
+        var removed = 0
+        for start in stride(from: 0, to: paths.count, by: 500) {
+            let slice = Array(paths[start..<min(start + 500, paths.count)])
+            do {
+                try await storageRemove(bucket: Self.importsBucket, paths: slice)
+            } catch {
+                throw ImportFunctionError(
+                    code: "STORAGE_PARTIAL",
+                    message: "Cleared \(start) of \(paths.count) bucket objects, then storage delete failed: \(importErrorText(error))"
+                )
+            }
+            removed += slice.count
+        }
+        return removed
+    }
+
+    /// Undo an auto-accept: put the drafts and created ids back and re-open the
+    /// item for review. Requires the exact post-accept row — `acceptedStatus`
+    /// and `acceptedUpdatedAt` as returned by `markImportItemAccepted` — so a
+    /// later manual accept, a fresh OCR pass, or another device's change is
+    /// never overwritten with the stale snapshot. Throws `REVIEW_CHANGED` when
+    /// the row no longer matches; callers must run this BEFORE touching the
+    /// promoted local recipes.
+    @discardableResult
+    public func restoreImportItemAfterUndo(
+        itemId: String, drafts: [ImportRecipeDraft], createdRecipeIds: [String],
+        acceptedStatus: ImportItemStatus, acceptedUpdatedAt: String?
+    ) async throws -> ImportItem {
+        guard acceptedStatus == .reviewed || acceptedStatus == .ocrDone else {
+            throw ImportFunctionError(code: "REVIEW_CHANGED", message: "This page changed on the server. Refresh it and try again.")
+        }
+        let payload: [String: Any] = [
+            "parsed_drafts_json": try JSONSerialization.jsonObject(with: JSONEncoder().encode(drafts)),
+            "created_recipe_ids": createdRecipeIds,
+            "status": ImportItemStatus.ocrDone.rawValue,
+        ]
+        return try await conditionalImportItemPatch(
+            itemId: itemId, statuses: [acceptedStatus], updatedAt: acceptedUpdatedAt, payload: payload
+        )
+    }
+}
+
+private func importErrorText(_ error: Error) -> String {
+    (error as? LocalizedError)?.errorDescription ?? String(describing: error)
 }

@@ -76,6 +76,10 @@ struct LlmSettingsView: View {
                             Button("Load Defaults") { Task { await run { await loadPrefs() } } }
                         }
                     }
+                    FallbackModelSection(savedModels: savedModels, endpoints: oaiKeys.map(\.endpoint))
+                    AIJobPrefsSection(kind: .rewrite)
+                    AIJobPrefsSection(kind: .remix)
+                    CoverPrefsSection()
                 } else {
                     Section { ProgressView() }
                 }
@@ -468,4 +472,379 @@ struct LlmSettingsView: View {
             savedPrefs = draftPrefs
         }
     }
+}
+
+// MARK: - Fallback model (per device)
+
+/// Port of web `FallbackModelSection`: the provider/model the worker retries a
+/// recitation-blocked page with. Device-local (`UserDefaults`, same key + JSON
+/// shape as the web's localStorage) and snapshotted onto each new batch.
+private struct FallbackModelSection: View {
+    let savedModels: [SavedOcrModel]
+    let endpoints: [String]
+
+    @State private var draft = FallbackModelPrefs.load()
+    @State private var saved = FallbackModelPrefs.load()
+
+    private var providerBinding: Binding<OcrProvider?> {
+        Binding(
+            get: { draft.ocrProvider },
+            set: { draft.provider = $0?.rawValue ?? "" }
+        )
+    }
+
+    var body: some View {
+        Section {
+            if !savedModels.isEmpty {
+                Menu {
+                    ForEach(savedModels) { saved in
+                        Button(saved.displayName) {
+                            draft = FallbackModelPrefs(
+                                provider: saved.provider,
+                                model: saved.model,
+                                endpoint: saved.provider == .openaiCompatible && saved.endpoint != "default" ? saved.endpoint : ""
+                            )
+                        }
+                    }
+                } label: {
+                    Label("Use a Saved Model", systemImage: "tray.full")
+                }
+            }
+            Picker("Provider", selection: providerBinding) {
+                Text("None").tag(OcrProvider?.none)
+                ForEach(OcrProvider.allCases) { p in Text(p.label).tag(Optional(p)) }
+            }
+            TextField("Model (blank = \(FallbackModelPrefs.defaultModel))", text: $draft.model)
+                .settingsPlainInput()
+                .disabled(draft.ocrProvider == nil)
+            if draft.ocrProvider == .openaiCompatible {
+                TextField("Endpoint (blank = default)", text: $draft.endpoint)
+                    .settingsPlainInput()
+                if !endpoints.isEmpty {
+                    Text("Your endpoints: \(endpoints.joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                if let resolved = draft.resolved {
+                    Text("Retries use \(resolved.model)\(resolved.endpoint == "default" ? "" : " · \(resolved.endpoint)")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No fallback — refused pages stay failed.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(draft == saved ? "Saved" : "Save Fallback") {
+                    draft.save()
+                    saved = draft
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft == saved)
+            }
+        } header: {
+            Text("Fallback model")
+        } footer: {
+            Text("When a batch hits copyright recitation on the default model and you opt in to retry, the worker uses this provider/model. Stored on this device and snapshotted onto each new batch, so changes only affect future batches.")
+        }
+    }
+}
+
+// MARK: - Rewrite / remix prefs
+
+private extension AIProvider {
+    var settingsLabel: String {
+        switch self {
+        case .gemini: "Google Gemini"
+        case .openAICompatible: "OpenAI-compatible"
+        }
+    }
+}
+
+/// Ports of web `RewriteSettingsSection` / `RemixSettingsSection`: the
+/// account-level default provider/model/prompt for "Improve instructions" and
+/// "Remix". API keys are shared with OCR (above).
+private struct AIJobPrefsSection: View {
+    enum Kind {
+        case rewrite, remix
+
+        var title: String { self == .rewrite ? "Instruction rewriter" : "Recipe remix" }
+        var defaultPrompt: String { self == .rewrite ? AISettingsDefaults.rewritePrompt : AISettingsDefaults.remixPrompt }
+        var saveLabel: String { self == .rewrite ? "Save Rewriter Settings" : "Save Remix Settings" }
+        var modelHint: String {
+            "Text-only is enough. Examples: gemini-2.5-flash, gpt-4o-mini."
+        }
+        var footer: String {
+            switch self {
+            case .rewrite:
+                "When you tap Improve Instructions on a recipe, the worker uses these defaults to rewrite dense steps into atomic ones for Cook Mode. The API key is shared with OCR import."
+            case .remix:
+                "Remix transforms a recipe per your request (\u{201C}make it a sheet-pan dinner\u{201D}). This is the system prompt; the request itself is typed at remix time. The API key is shared with OCR import."
+            }
+        }
+        /// Rewrite requires a nonblank prompt (`rewrite_start`); remix falls back to the worker default.
+        var requiresPrompt: Bool { self == .rewrite }
+    }
+
+    @Environment(AppModel.self) private var model
+    let kind: Kind
+
+    @State private var provider: AIProvider = .gemini
+    @State private var modelName = AIProvider.gemini.defaultModel
+    @State private var prompt: String
+    @State private var saved: AIJobPrefs?
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var error: String?
+    @State private var didSave = false
+
+    init(kind: Kind) {
+        self.kind = kind
+        _prompt = State(initialValue: kind.defaultPrompt)
+    }
+
+    private var draft: AIJobPrefs {
+        AIJobPrefs(provider: provider, model: modelName.trimmingCharacters(in: .whitespacesAndNewlines), prompt: prompt)
+    }
+
+    private var canSave: Bool {
+        loaded && !busy && !(kind.requiresPrompt && prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && draft != saved
+    }
+
+    var body: some View {
+        Section {
+            if let error { SettingsMessage(text: error) }
+            Picker("Provider", selection: Binding(
+                get: { provider },
+                set: { next in
+                    if modelName == provider.defaultModel || modelName.isEmpty { modelName = next.defaultModel }
+                    provider = next
+                }
+            )) {
+                ForEach(AIProvider.allCases, id: \.self) { p in Text(p.settingsLabel).tag(p) }
+            }
+            TextField("Model", text: $modelName)
+                .settingsPlainInput()
+            Text(kind.modelHint).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Prompt").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $prompt)
+                    .font(.caption.monospaced())
+                    .frame(minHeight: 180)
+            }
+            HStack {
+                Button("Reset Prompt") { prompt = kind.defaultPrompt }
+                    .disabled(prompt == kind.defaultPrompt)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button(didSave && draft == saved ? "Saved" : kind.saveLabel) { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+            }
+        } header: {
+            Text(kind.title)
+        } footer: {
+            Text(kind.footer)
+        }
+        .disabled(!loaded)
+        .task { await load() }
+    }
+
+    private func load() async {
+        guard !loaded else { return }
+        do {
+            let prefs = kind == .rewrite
+                ? try await model.supabaseClient.fetchUserRewritePrefs()
+                : try await model.supabaseClient.fetchUserRemixPrefs()
+            guard !Task.isCancelled else { return }
+            if let prefs {
+                provider = prefs.provider
+                modelName = prefs.model.isEmpty ? prefs.provider.defaultModel : prefs.model
+                prompt = prefs.prompt.isEmpty ? kind.defaultPrompt : prefs.prompt
+                saved = draft
+            }
+            loaded = true
+        } catch {
+            if !Task.isCancelled {
+                self.error = supabaseUserMessage(error)
+                loaded = true
+            }
+        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        busy = true
+        error = nil
+        defer { busy = false }
+        let next = draft
+        do {
+            if kind == .rewrite {
+                try await model.supabaseClient.setUserRewritePrefs(next)
+            } else {
+                try await model.supabaseClient.setUserRemixPrefs(next)
+            }
+            saved = next
+            didSave = true
+        } catch {
+            self.error = supabaseUserMessage(error)
+        }
+    }
+}
+
+// MARK: - Cover generation prefs
+
+/// Port of web `CoverSettingsSection`: the Gemini image model + prompt template
+/// used by the cover worker, plus the whole-library "Generate covers" button.
+private struct CoverPrefsSection: View {
+    @Environment(AppModel.self) private var model
+
+    @State private var modelName = AISettingsDefaults.coverModel
+    @State private var prompt = AISettingsDefaults.coverPrompt
+    @State private var saved: UserCoverPrefs?
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var queuing = false
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var confirmingLibraryCovers = false
+    /// Non-nil while covers are in flight; drives the view-owned polling
+    /// `.task(id:)` so dismissal cancels it and completion clears it.
+    @State private var coverFollowToken: UUID?
+
+    private var draft: UserCoverPrefs {
+        UserCoverPrefs(model: modelName.trimmingCharacters(in: .whitespacesAndNewlines), prompt: prompt)
+    }
+
+    private var isDirty: Bool {
+        saved.map { $0.model != draft.model || $0.prompt != draft.prompt } ?? true
+    }
+
+    var body: some View {
+        Section {
+            if let error { SettingsMessage(text: error) }
+            if let notice { SettingsMessage(text: notice, kind: .success) }
+            TextField("Image model", text: $modelName)
+                .settingsPlainInput()
+            Text("Must be an image-output Gemini model. Default: \(AISettingsDefaults.coverModel).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Cover prompt").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $prompt)
+                    .font(.caption.monospaced())
+                    .frame(minHeight: 120)
+                Text("Tokens RECIPE NAME, <INGREDIENTS>, and <INSTRUCTIONS> are filled in per recipe.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Reset Prompt") { prompt = AISettingsDefaults.coverPrompt }
+                    .disabled(prompt == AISettingsDefaults.coverPrompt)
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                Button(isDirty ? "Save Cover Settings" : "Saved") { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!loaded || busy || !isDirty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Button(role: .destructive) {
+                confirmingLibraryCovers = true
+            } label: {
+                if queuing {
+                    ProgressView()
+                } else {
+                    Label("Generate Covers for My Whole Library", systemImage: "sparkles")
+                }
+            }
+            .disabled(queuing)
+            .confirmationDialog(
+                "Generate covers for every recipe?",
+                isPresented: $confirmingLibraryCovers,
+                titleVisibility: .visible
+            ) {
+                Button("Generate and Replace Covers", role: .destructive) {
+                    Task { await generateLibraryCovers() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This queues an AI cover for every recipe in your library, including recipes that already have a cover. Existing recipe covers and photos can be permanently replaced. This uses your Gemini key for each recipe.")
+            }
+        } header: {
+            Text("Recipe covers")
+        } footer: {
+            Text("Generate a cover image for any recipe with Gemini — from a recipe, a collection's Actions menu, or the whole-library button above (not-yet-imported placeholders are skipped). The API key is shared with OCR import.")
+        }
+        .disabled(!loaded)
+        .task { await load() }
+        .task(id: CoverFollowKey(token: coverFollowToken, ownerId: model.currentOwnerId)) {
+            guard let token = coverFollowToken else { return }
+            await model.followCoverJobs()
+            // Clear only our own token (completion, timeout, or cancellation);
+            // a cancelled loop from an account switch must not restart later.
+            if coverFollowToken == token { coverFollowToken = nil }
+        }
+    }
+
+    private func load() async {
+        guard !loaded else { return }
+        do {
+            let prefs = try await model.supabaseClient.fetchUserCoverPrefs()
+            guard !Task.isCancelled else { return }
+            if let prefs {
+                modelName = prefs.effectiveModel
+                prompt = prefs.effectivePrompt
+                saved = draft
+            }
+            loaded = true
+        } catch {
+            if !Task.isCancelled {
+                self.error = supabaseUserMessage(error)
+                loaded = true
+            }
+        }
+    }
+
+    private func save() async {
+        busy = true
+        error = nil
+        notice = nil
+        defer { busy = false }
+        let next = draft
+        do {
+            try await model.supabaseClient.setUserCoverPrefs(model: next.model, prompt: next.prompt)
+            saved = UserCoverPrefs(model: next.effectiveModel, prompt: next.prompt)
+            modelName = next.effectiveModel
+            notice = "Cover settings saved."
+        } catch {
+            self.error = supabaseUserMessage(error)
+        }
+    }
+
+    private func generateLibraryCovers() async {
+        guard !queuing else { return }
+        queuing = true
+        error = nil
+        notice = nil
+        defer { queuing = false }
+        let ownerId = model.currentOwnerId
+        do {
+            let outcome = try await model.generateLibraryRecipeCovers()
+            guard model.currentOwnerId == ownerId else { return }
+            notice = outcome.message
+            if case .recipeCoversQueued(let n) = outcome, n > 0 {
+                coverFollowToken = UUID()
+            }
+        } catch {
+            self.error = supabaseUserMessage(error)
+        }
+    }
+}
+
+/// `.task(id:)` identity for cover-job polling: job token + account.
+private struct CoverFollowKey: Hashable {
+    let token: UUID?
+    let ownerId: String
 }

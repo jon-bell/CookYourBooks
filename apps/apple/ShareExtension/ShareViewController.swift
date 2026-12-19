@@ -2,8 +2,14 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-/// Stages a share in the App Group. The Import tab consumes completed shares
-/// after the user opens CookYourBooks.
+/// Stages a share in the App Group (`SharedImports/<uuid>/share.json` + files)
+/// and completes. The atomically-written manifest is the whole delivery
+/// mechanism: the Import tab consumes it the next time CookYourBooks is
+/// opened. There is deliberately no app launch from here — opening the host
+/// app from a Share Extension is unsupported (the responder-chain `openURL`
+/// trick calls an extension-unavailable API), and carrying shared text/URLs
+/// inline in a custom-scheme URL would expose them to any app that registers
+/// the same scheme.
 final class ShareViewController: UIViewController {
     private static let appGroup = "group.app.cookyourbooks"
     private nonisolated static let fileLimit = 64 * 1024 * 1024
@@ -11,6 +17,9 @@ final class ShareViewController: UIViewController {
     private static let maxImages = 10
 
     private var finished = false
+    /// Set once `share.json` is on disk. From then on the share is delivered:
+    /// nothing may delete the manifest folder.
+    private var published = false
     private var timeout: Task<Void, Never>?
     private var shareDirectory: URL?
     private var preparation: Task<Void, Never>?
@@ -63,16 +72,32 @@ final class ShareViewController: UIViewController {
             }
             do {
                 try JSONEncoder().encode(target).write(to: directory.appendingPathComponent("share.json"), options: .atomic)
-                self.showResult("Ready to import. Open CookYourBooks and tap Import.", success: true)
             } catch {
                 self.showResult("The share could not be saved.", success: false)
+                return
             }
+            // Published: stop the preparation timeout right away so no later
+            // event can treat this as a failure and delete the manifest.
+            self.published = true
+            self.timeout?.cancel()
+            self.timeout = nil
+            self.showResult(Self.confirmation(for: target), success: true)
         }
     }
 
     private struct ShareTarget: Encodable {
         let kind: String
         let values: [String]
+    }
+
+    private static func confirmation(for target: ShareTarget) -> String {
+        let what = switch target.kind {
+        case "pdf": "PDF"
+        case "images": target.values.count == 1 ? "photo" : "\(target.values.count) photos"
+        case "link": "link"
+        default: "text"
+        }
+        return "Your \(what) is ready to import. Open CookYourBooks to finish."
     }
 
     private static func resolveTarget(_ providers: [NSItemProvider], in directory: URL) async -> ShareTarget? {
@@ -243,7 +268,9 @@ final class ShareViewController: UIViewController {
         guard !finished else { return }
         finished = true
         timeout?.cancel()
-        if !success {
+        // Only an unpublished (partial) share is cleaned up; once share.json
+        // exists the share belongs to the app and is never deleted here.
+        if !success && !published {
             preparation?.cancel()
             if let shareDirectory { try? FileManager.default.removeItem(at: shareDirectory) }
         }

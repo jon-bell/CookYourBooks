@@ -72,7 +72,7 @@ struct FeedbackView: View {
                     }
                 }
             } footer: {
-                Text("Diagnostics include the app version, OS, sync status and the last sync summary. No recipe content is sent.")
+                Text("Diagnostics include the app version, OS, sync status, the last sync summary, recent screens and taps, the sync log, recent errors, and the last search's timing. No recipe content is sent.")
             }
 
             if let error { Section { SettingsMessage(text: error) } }
@@ -165,7 +165,15 @@ struct FeedbackView: View {
             "language": .string(Locale.current.identifier),
             "timeZone": .string(TimeZone.current.identifier),
             "localTime": .string(supabaseTimestampString(Date())),
+            "online": .bool(model.isOnline),
+            "environment": .string(SentryTelemetry.environment),
         ]
+        let sentry = SentryTelemetry.status
+        device["sentry"] = .object([
+            "initialized": .bool(sentry.initialized),
+            "dsnHost": sentry.dsnHost.map(JSONValue.string) ?? .null,
+            "skipReason": sentry.skipReason.map(JSONValue.string) ?? .null,
+        ])
         #if os(iOS)
         device["idiom"] = "ios"
         #elseif os(macOS)
@@ -176,6 +184,9 @@ struct FeedbackView: View {
             "isSyncing": .bool(model.isSyncing),
             "hasHouseholdClaim": .bool(model.session?.householdId != nil),
             "lastSyncHadError": .bool(model.lastSyncError != nil),
+            // Sanitized: status + recognized code only, never a raw server response body.
+            "lastSyncError": model.lastSyncError.map { JSONValue.string(AppDiagnostics.sanitizeErrorMessage($0)) } ?? .null,
+            "realtime": .string(String(describing: model.realtimeState)),
         ]
         if let r = model.lastSyncReport {
             sync["lastReport"] = .object([
@@ -190,21 +201,30 @@ struct FeedbackView: View {
                 "durationMs": .number(r.durationMs.rounded()),
                 "pushFailed": .bool(r.pushError != nil),
                 "warningCount": .number(Double(r.warnings.count)),
+                "bytesPushed": .number(Double(r.transfer?.totalUp ?? 0)),
+                "requests": .number(Double(r.transfer?.totalRequests ?? 0)),
             ])
         }
-        return .object([
+        let diag = AppDiagnostics.shared
+        var payload: [String: JSONValue] = [
             "device": .object(device),
             "sync": .object(sync),
-            "breadcrumbs": .array([]),
-            "syncLog": .array([]),
-            "consoleTail": .array([]),
-        ])
+            "breadcrumbs": diag.breadcrumbsJSON,
+            "syncLog": diag.syncLogJSON,
+            "consoleTail": diag.consoleTailJSON,
+        ]
+        if let search = diag.lastSearchJSON { payload["search"] = search }
+        return .object(payload)
+    }
+
+    private static func encode(_ value: JSONValue, pretty: Bool) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys]
+        return try? encoder.encode(value)
     }
 
     private var diagnosticsPreview: String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(diagnostics), let s = String(data: data, encoding: .utf8) else { return "" }
+        guard let data = Self.encode(diagnostics, pretty: true), let s = String(data: data, encoding: .utf8) else { return "" }
         return s
     }
 
@@ -216,20 +236,40 @@ struct FeedbackView: View {
         error = nil
         notice = nil
         defer { submitting = false }
+        let route = "settings/feedback"
+        let body = reportBody
+        // Snapshot once so Sentry and the durable row carry identical evidence.
+        let payload: JSONValue? = includeDiagnostics ? diagnostics : nil
+        AppDiagnostics.shared.track("feedback.submit", data: ["kind": kind.rawValue])
+        // Two sinks, like the web client: Sentry first (never throws; nil when it's off),
+        // then the durable `feedback_submit` row linked by the returned event id.
+        let sentryEventId = await SentryTelemetry.captureFeedback(
+            kind: kind.rawValue,
+            body: body,
+            route: route,
+            payload: payload.flatMap { Self.encode($0, pretty: true) },
+            context: [
+                "online": String(model.isOnline),
+                "breadcrumbCount": String(AppDiagnostics.shared.breadcrumbs().count),
+                "lastSyncError": model.lastSyncError.map(AppDiagnostics.sanitizeErrorMessage) ?? "",
+            ]
+        )
         do {
             try await model.supabaseClient.submitFeedback(
                 kind: kind,
-                body: reportBody,
-                payload: includeDiagnostics ? diagnostics : nil,
+                body: body,
+                payload: payload,
                 release: AppBuildInfo.release,
                 platform: AppBuildInfo.platform,
-                route: "settings/feedback"
+                route: route,
+                sentryEventId: sentryEventId
             )
             title = ""
             message = ""
             notice = "Thanks! Your report was sent."
             await loadReports()
         } catch {
+            AppDiagnostics.shared.recordError(error, context: "feedback submit")
             self.error = supabaseUserMessage(error)
         }
     }

@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CookYourBooksSync
 import CryptoKit
 import SwiftUI
 
@@ -10,6 +11,7 @@ struct AuthView: View {
     }
 
     @Environment(AppModel.self) private var model
+    @Environment(\.webAuthenticationSession) private var webAuthenticationSession
     @State private var mode: Mode = .signIn
     @State private var email = ""
     @State private var password = ""
@@ -21,10 +23,11 @@ struct AuthView: View {
     @State private var recoveryGrant: PasswordRecoveryGrant?
     @State private var appleNonce: String?
     @State private var authorizingApple = false
+    @State private var authorizingGoogle = false
     @FocusState private var focus: Field?
 
     private enum Field: Hashable { case email, password, confirmation }
-    private var credentialsLocked: Bool { isBusy || authorizingApple }
+    private var credentialsLocked: Bool { isBusy || authorizingApple || authorizingGoogle }
     private var recovery: PasswordRecovery { PasswordRecovery(config: model.supabaseClient.config) }
 
     private var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -72,6 +75,8 @@ struct AuthView: View {
                 .frame(maxWidth: 340, minHeight: 44, maxHeight: 44)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .disabled(credentialsLocked)
+
+                googleButton
 
                 Button("Continue Offline (Local Library)") {
                     isBusy = true
@@ -121,6 +126,31 @@ struct AuthView: View {
         .onChange(of: email) { _, _ in errorMessage = nil }
         .onChange(of: password) { _, _ in errorMessage = nil }
         .onChange(of: confirmPassword) { _, _ in errorMessage = nil }
+    }
+
+    private var googleButton: some View {
+        Button(action: signInWithGoogle) {
+            HStack(spacing: 8) {
+                if authorizingGoogle {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("G")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.blue)
+                }
+                Text("Continue with Google")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Color.primary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 340)
+        .disabled(credentialsLocked)
+        .accessibilityLabel("Continue with Google")
     }
 
     private var header: some View {
@@ -279,6 +309,50 @@ struct AuthView: View {
     static func validEmail(_ input: String) -> Bool {
         let parts = input.split(separator: "@", omittingEmptySubsequences: false)
         return parts.count == 2 && parts.allSatisfy { !$0.isEmpty } && !input.contains(where: \.isWhitespace)
+    }
+
+    /// Google OAuth via GoTrue's PKCE flow in an `ASWebAuthenticationSession`
+    /// (works on iOS and macOS). The callback (`cookyourbooks://auth/callback`)
+    /// is intercepted by the session itself, so it never reaches `onOpenURL`.
+    private func signInWithGoogle() {
+        guard !credentialsLocked else { return }
+        authorizingGoogle = true
+        errorMessage = nil
+        infoMessage = nil
+        focus = nil
+        let request = model.supabaseClient.makeOAuthRequest(provider: .google)
+        let session = webAuthenticationSession
+        // Claimed before the browser opens: any sign-in / sign-out / offline switch that
+        // finishes meanwhile (e.g. from another macOS window) supersedes this callback.
+        let attempt = model.beginExternalAuthAttempt()
+        Task {
+            defer { authorizingGoogle = false }
+            do {
+                let callback: URL
+                if #available(iOS 17.4, macOS 14.4, *) {
+                    callback = try await session.authenticate(
+                        using: request.authorizeURL,
+                        callback: .customScheme(request.callbackURLScheme),
+                        preferredBrowserSession: .shared,
+                        additionalHeaderFields: [:]
+                    )
+                } else {
+                    callback = try await session.authenticate(
+                        using: request.authorizeURL,
+                        callbackURLScheme: request.callbackURLScheme,
+                        preferredBrowserSession: .shared
+                    )
+                }
+                let code = try SupabaseClient.oauthAuthCode(fromCallback: callback, expectedRedirect: request.redirectURL)
+                try await model.signInWithGoogle(authCode: code, codeVerifier: request.codeVerifier, attempt: attempt)
+            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                errorMessage = Self.friendly(error)
+            }
+        }
     }
 
     private func startAppleSignIn(_ request: ASAuthorizationAppleIDRequest) {

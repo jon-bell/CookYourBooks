@@ -20,6 +20,10 @@ public struct SyncCycleReport: Sendable, Hashable {
     public let pushError: String?
     /// Non-fatal problems (e.g. a skipped delete reconciliation).
     public let warnings: [String]
+    /// Per-phase bytes/requests measured by the engine's `TransferMeter` (nil when unmetered).
+    public let transfer: TransferMeterSnapshot?
+    /// The `cycle_id` the transfer rows were recorded under (nil when unmetered).
+    public let cycleId: String?
 
     public init(
         usedSnapshot: Bool,
@@ -32,7 +36,9 @@ public struct SyncCycleReport: Sendable, Hashable {
         auxiliaryRowsPulled: Int = 0,
         rowsRemoved: Int = 0,
         pushError: String? = nil,
-        warnings: [String] = []
+        warnings: [String] = [],
+        transfer: TransferMeterSnapshot? = nil,
+        cycleId: String? = nil
     ) {
         self.usedSnapshot = usedSnapshot
         self.collectionsPulled = collectionsPulled
@@ -45,6 +51,8 @@ public struct SyncCycleReport: Sendable, Hashable {
         self.rowsRemoved = rowsRemoved
         self.pushError = pushError
         self.warnings = warnings
+        self.transfer = transfer
+        self.cycleId = cycleId
     }
 }
 
@@ -81,6 +89,7 @@ public actor SyncEngine {
     private let repository: LibraryRepository
     private let searchEngine: HybridSearchEngine?
     private let reconcileIntervalMs: Int64
+    private let transferMeter: TransferMeter?
     private var operationTail: Task<Void, Never>?
     private var boundOwnerId: String?
     public private(set) var phase: SyncPhase = .idle
@@ -100,12 +109,34 @@ public actor SyncEngine {
         client: SupabaseClient,
         repository: LibraryRepository,
         searchEngine: HybridSearchEngine? = nil,
-        reconcileIntervalMs: Int64 = SyncEngine.defaultReconcileIntervalMs
+        reconcileIntervalMs: Int64 = SyncEngine.defaultReconcileIntervalMs,
+        transferMeter: TransferMeter? = nil
     ) {
         self.client = client
         self.repository = repository
         self.searchEngine = searchEngine
         self.reconcileIntervalMs = reconcileIntervalMs
+        self.transferMeter = transferMeter
+    }
+
+    /// Tag subsequent requests with a `/data-usage` phase label.
+    private func meterPhase(_ name: String) {
+        transferMeter?.setPhase(name)
+    }
+
+    /// Close the meter window and best-effort record one `sync_transfer_events` row per
+    /// metered phase via `record_sync_transfer(p_cycle_id, p_events)`. Runs after the
+    /// window closes so it doesn't measure itself; any failure is swallowed — metrics
+    /// must never surface as a sync error.
+    private func finishMetering(cycleId: String) async -> TransferMeterSnapshot? {
+        guard let meter = transferMeter else { return nil }
+        let snap = meter.endWindow()
+        let events = snap.recordSyncTransferEvents()
+        guard !events.isEmpty, !Task.isCancelled else { return snap }
+        if let body = try? JSONSerialization.data(withJSONObject: ["p_cycle_id": cycleId, "p_events": events]) {
+            _ = try? await client.rpc("record_sync_transfer", jsonBody: body)
+        }
+        return snap
     }
 
     /// Execute one full sync cycle: prune tombstones -> drain outbox -> pull own ->
@@ -156,6 +187,8 @@ public actor SyncEngine {
         let ownerId = session.userId
         let start = ContinuousClock.now
         var tally = PullTally()
+        let cycleId = UUID().uuidString.lowercased()
+        transferMeter?.beginWindow()
 
         do {
             let household = try await resolveHousehold(session: session, tally: &tally)
@@ -163,7 +196,9 @@ public actor SyncEngine {
 
             // 1. Drain local outbox first so pending edits land before pulling.
             phase = .pushingOutbox
+            meterPhase(TransferMeter.Phase.push)
             let push = await drainOutbox(ownerId: ownerId)
+            transferMeter?.addRows(push.pushed)
             if let error = push.error as? CancellationError { throw error }
             try Task.checkCancellation()
 
@@ -172,6 +207,7 @@ public actor SyncEngine {
 
             // 3. Own tail topics.
             phase = .pullingAuxiliary
+            meterPhase(TransferMeter.Phase.tail)
             try await pullOwnAuxiliary(ownerId: ownerId, tally: &tally)
 
             // 4. Household shared content (JWT `household_id` claim).
@@ -188,6 +224,7 @@ public actor SyncEngine {
             }
 
             phase = .completed
+            let transfer = await finishMetering(cycleId: cycleId)
             let dur = start.duration(to: .now)
             let ms = Double(dur.components.seconds) * 1000.0 + Double(dur.components.attoseconds) / 1e15
             return SyncCycleReport(
@@ -201,10 +238,17 @@ public actor SyncEngine {
                 auxiliaryRowsPulled: tally.auxiliary,
                 rowsRemoved: tally.removed,
                 pushError: push.error.map { $0.localizedDescription },
-                warnings: tally.warnings
+                warnings: tally.warnings,
+                transfer: transfer,
+                cycleId: transfer == nil ? nil : cycleId
             )
         } catch {
             phase = .failed
+            if error is CancellationError {
+                transferMeter?.endWindow()
+            } else {
+                _ = await finishMetering(cycleId: cycleId)
+            }
             if tally.recipes > 0 || tally.bodies > 0 || tally.auxiliary > 0 || tally.removed > 0 {
                 await searchEngine?.invalidateVectors()
             }
@@ -249,8 +293,10 @@ public actor SyncEngine {
         }
 
         phase = .pullingIncremental
+        meterPhase(TransferMeter.Phase.collections)
         let ownFilter = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
         tally.collections += try await pullCollections(filters: ownFilter, topic: collectionTopic, sharedHouseholdId: nil, tally: &tally)
+        meterPhase(TransferMeter.Phase.recipes)
         tally.recipes += try await pullRecipes(filters: ownFilter, topic: recipeTopic, tally: &tally)
         onMetaHydrated?()
     }
@@ -329,10 +375,12 @@ public actor SyncEngine {
         }
         if !snapshotDone {
             phase = .pullingHousehold
+            meterPhase(TransferMeter.Phase.household)
             tally.collections += try await pullCollections(filters: ctx.filters, topic: collectionTopic, sharedHouseholdId: householdId, tally: &tally)
             tally.recipes += try await pullRecipes(filters: ctx.filters, topic: recipeTopic, tally: &tally)
         }
 
+        meterPhase(TransferMeter.Phase.household)
         let suffix = "\(ownerId):\(householdId)"
         tally.auxiliary += try await pullRecipeTags(filters: ctx.filters, topic: "household_recipe_tags:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
         tally.auxiliary += try await pullCookingEvents(filters: ctx.filters, topic: "household_cooking_events:\(suffix)", sharedHouseholdId: householdId, tally: &tally)
@@ -379,6 +427,7 @@ public actor SyncEngine {
         guard force || last > now || now - last >= reconcileIntervalMs else { return }
 
         phase = .reconcilingDeletes
+        meterPhase(TransferMeter.Phase.reconcile)
         let own = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
         var specs: [(ReconcileScope, String, String, [URLQueryItem])] = [
             (.ownCollections(ownerId: ownerId), "recipe_collections", "id", own),
@@ -462,6 +511,7 @@ public actor SyncEngine {
         onMetaHydrated: (@Sendable () -> Void)?
     ) async throws -> (collections: Int, recipes: Int, bodies: Int, bytes: Int) {
         phase = .pullingSnapshotMeta
+        meterPhase(scope == "household" ? TransferMeter.Phase.householdSnapshot : TransferMeter.Phase.snapshotMeta)
         var metaPayload: [String: Any] = ["stage": "meta", "scope": scope]
         if let householdId { metaPayload["householdId"] = householdId }
         if let coMemberIds { metaPayload["coMemberIds"] = coMemberIds }
@@ -477,6 +527,7 @@ public actor SyncEngine {
 
         try repository.upsertCollectionsBatch(collections)
         try repository.upsertRecipeCardsBatch(recipeCards)
+        transferMeter?.addRows(collections.count + recipeCards.count)
 
         // Progressive first-load: UI can render the library grid immediately.
         // (Cards without bodies are read-only until stage 2 lands — see RecipeRecord.isBodyLoaded.)
@@ -484,6 +535,7 @@ public actor SyncEngine {
 
         // Stage 2: recipe bodies (ingredients + instructions JSONB)
         phase = .pullingSnapshotBodies
+        if scope != "household" { meterPhase(TransferMeter.Phase.snapshotBodies) }
         var bodiesPayload: [String: Any] = ["stage": "bodies", "scope": scope]
         if let householdId { bodiesPayload["householdId"] = householdId }
         if let coMemberIds { bodiesPayload["coMemberIds"] = coMemberIds }
@@ -494,6 +546,7 @@ public actor SyncEngine {
         let bodyRows = try Self.snapshotRows(from: bodiesMsg, table: "recipeBodies")
         let bodyUpdates = bodyRows.compactMap { Self.recipeBodyUpdate(from: $0) }
         try repository.updateRecipeBodiesBatch(bodyUpdates)
+        transferMeter?.addRows(bodyUpdates.count)
 
         // Advance both keyset cursors so subsequent pulls are incremental.
         let colCursor = Self.maxCursor(colRows.map { ($0["updated_at"]?.stringValue ?? "", $0["id"]?.stringValue ?? "") })
@@ -580,6 +633,7 @@ public actor SyncEngine {
                 if order < 0 || (order == 0 && id <= state.highWaterId) { break }
             }
             try apply(rows)
+            transferMeter?.addRows(rows.count)
             total += rows.count
             state = SyncStateRecord(topic: topic, highWaterMark: Self.parseTimestampMs(ts), highWaterTs: ts, highWaterId: id)
             try repository.saveSyncState(state)

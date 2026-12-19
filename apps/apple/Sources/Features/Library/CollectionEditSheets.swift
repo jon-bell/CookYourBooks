@@ -42,6 +42,13 @@ struct EditCollectionSheet: View {
     private var isOnline: Bool { !(model.session?.accessToken.isEmpty ?? true) }
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Hard rule mirrored at the DB layer (web `CollectionPage.isbnBlocksPublic`):
+    /// a published book with an ISBN contains copyrighted material and can
+    /// never be made public. Reads the live field so typing an ISBN blocks it too.
+    private var isbnBlocksPublic: Bool {
+        collection.sourceType == .publishedBook && !isbn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -80,12 +87,18 @@ struct EditCollectionSheet: View {
 
                 Section {
                     Toggle("Public on Discover", isOn: $isPublic)
-                        .disabled(!isOnline || collection.moderationState == .takenDown)
+                        // With an ISBN the toggle may only be turned *off* (never on).
+                        .disabled(!isOnline || collection.moderationState == .takenDown || (isbnBlocksPublic && !isPublic))
                 } header: {
                     Text("Sharing")
                 } footer: {
                     if collection.moderationState == .takenDown {
                         Text("This collection was unpublished by a moderator\(collection.moderationReason.map { ": \($0)" } ?? ".")")
+                    } else if isbnBlocksPublic && isPublic {
+                        Text("A public cookbook can't have an ISBN. Turn off Public on Discover to save the ISBN, or remove the ISBN to stay public.")
+                            .foregroundStyle(.red)
+                    } else if isbnBlocksPublic {
+                        Text("Cookbooks with an ISBN can't be made public — those recipes belong to the publisher. Remove the ISBN to publish a personal adaptation.")
                     } else if !isOnline {
                         Text("Sign in to publish collections.")
                     } else {
@@ -111,7 +124,7 @@ struct EditCollectionSheet: View {
                         ProgressView()
                     } else {
                         Button("Save") { save() }
-                            .disabled(trimmedTitle.isEmpty || isPreparingCover || (isPublic != collection.isPublic && model.isSyncing))
+                            .disabled(trimmedTitle.isEmpty || isPreparingCover || (isbnBlocksPublic && isPublic) || (isPublic != collection.isPublic && model.isSyncing))
                     }
                 }
             }
@@ -148,6 +161,12 @@ struct EditCollectionSheet: View {
         .frame(minWidth: 420, minHeight: 480)
         #endif
         .onAppear(perform: seed)
+        .onChange(of: isbn) { _, _ in
+            // Only auto-clear a toggle the user turned on in this sheet; an
+            // already-public cookbook must be unpublished explicitly (Save is
+            // blocked until then) rather than silently.
+            if isbnBlocksPublic && !collection.isPublic { isPublic = false }
+        }
     }
 
     private func seed() {
@@ -200,11 +219,29 @@ struct EditCollectionSheet: View {
         guard let repo = model.repository, !trimmedTitle.isEmpty, !isSaving, !isPreparingCover else { return }
         let owner = model.currentOwnerId
         let requestedVisibility = isPublic == collection.isPublic ? nil : isPublic
+        // DB rule (no_public_isbn): a public cookbook can never carry an ISBN.
+        // Queuing one would be rejected server-side and wedge the FIFO outbox.
+        guard !(isbnBlocksPublic && isPublic) else {
+            errorMessage = "A public cookbook can't have an ISBN. Turn off Public on Discover first, or remove the ISBN."
+            return
+        }
         isSaving = true
         errorMessage = nil
         Task {
             defer { isSaving = false }
             do {
+                // Unpublishing goes FIRST and must be verified before any field
+                // edit (e.g. a newly added ISBN) is queued — otherwise the
+                // outbox would push a public+ISBN row the server rejects.
+                if requestedVisibility == false {
+                    let before = try currentCollection(in: repo, owner: owner)
+                    if before.isPublic {
+                        try await applyVisibility(false, in: repo, owner: owner, flush: true)
+                        guard !(try currentCollection(in: repo, owner: owner)).isPublic else {
+                            throw SupabaseError.invalidResponse("Couldn't unpublish this collection. Your changes weren't saved — try again.")
+                        }
+                    }
+                }
                 let initial = try currentCollection(in: repo, owner: owner)
                 let cover = try await model.resolveCoverPath(
                     ownerId: owner,
@@ -216,17 +253,21 @@ struct EditCollectionSheet: View {
                 let current = try currentCollection(in: repo, owner: owner)
                 let newCover = stagedCover == nil && !removeCover ? current.coverImagePath : cover
                 let update = edited(current, coverPath: newCover)
+                if update.isPublic, update.sourceType == .publishedBook,
+                   !(update.isbn ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw SupabaseError.invalidResponse("A public cookbook can't have an ISBN. Turn off Public on Discover first, or remove the ISBN.")
+                }
                 if update != current {
                     try repo.saveCollection(update, ownerId: owner)
-                    model.refreshOutboxCount()
+                    model.scheduleLibraryPush()
                 }
                 lastSavedFields = update
                 savedCoverPath = newCover
                 stagedCover = nil
                 removeCover = false
 
-                if let requestedVisibility, requestedVisibility != current.isPublic {
-                    try await applyVisibility(requestedVisibility, in: repo, owner: owner, flush: true)
+                if requestedVisibility == true, !current.isPublic {
+                    try await applyVisibility(true, in: repo, owner: owner, flush: true)
                 } else if isOnline, current.coverImagePath != newCover, !model.isSyncing {
                     await model.syncNow()
                 }
@@ -412,7 +453,7 @@ struct CollectionNoteEditor: View {
         do {
             try verifyWritableCollection(repo, owner: owner)
             try repo.saveCollectionNote(note, ownerId: owner)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -424,7 +465,7 @@ struct CollectionNoteEditor: View {
         do {
             try verifyWritableCollection(repo, owner: model.currentOwnerId)
             try repo.deleteCollectionNote(id: existing.id)
-            model.refreshOutboxCount()
+            model.scheduleLibraryPush()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

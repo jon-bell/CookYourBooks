@@ -10,6 +10,12 @@ options:
 packages:
   CookYourBooksKit:
     path: ../../Packages/CookYourBooksKit
+  # Native crash / error / feedback reporting to the self-hosted Sentry
+  # (`cyb-capacitor` project, see SentryTelemetry.swift). Imported behind
+  # `#if canImport(Sentry)` so package-less builds still compile.
+  Sentry:
+    url: https://github.com/getsentry/sentry-cocoa
+    from: 8.40.0
 
 settings:
   base:
@@ -103,6 +109,8 @@ targets:
         product: CookYourBooksSearch
       - package: CookYourBooksKit
         product: CookYourBooksSync
+      - package: Sentry
+        product: Sentry
       - target: ShareToCookYourBooks
         destinationFilters: [iOS]
 

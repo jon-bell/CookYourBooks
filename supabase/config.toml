@@ -153,7 +153,7 @@ enabled = true
 # in emails.
 site_url = "http://127.0.0.1:3000"
 # A list of *exact* URLs that auth providers are permitted to redirect to post authentication.
-additional_redirect_urls = ["https://127.0.0.1:3000"]
+additional_redirect_urls = ["https://127.0.0.1:3000", "cookyourbooks://auth/callback"]
 # How long tokens are valid for, in seconds. Defaults to 3600 (1 hour), maximum 604,800 (1 week).
 jwt_expiry = 3600
 # JWT issuer URL. If not set, defaults to the local API URL (http://127.0.0.1:<port>/auth/v1).
@@ -425,6 +425,12 @@ verify_jwt = false
 # the caller's JWT so RLS enforces own/household visibility — verify_jwt off
 # so the CORS preflight reaches the function (same rationale as above).
 [functions.library-snapshot]
+verify_jwt = false
+
+# embed-query computes a 384d gte-small query vector via Supabase.ai for hybrid
+# semantic search on native clients. Validates the caller's JWT inside the
+# function so OPTIONS preflights and non-legacy JWT signing keys work cleanly.
+[functions.embed-query]
 verify_jwt = false
 
 # Disabled: the analytics (Logflare) container and its `vector` log-shipper

@@ -52,6 +52,9 @@ struct SearchView: View {
     @State private var query = ""
     @State private var searchResult: SearchResult?
     @State private var libraryRevision = 0
+    /// Bumped when connectivity returns while a literal-only fallback is on screen, so
+    /// the same query re-runs and picks up semantic results.
+    @State private var retryRevision = 0
     @State private var topTagsError: String?
     @State private var visibleCollections: Set<String> = []
     @State private var scope: SearchScope = .all
@@ -64,6 +67,12 @@ struct SearchView: View {
         let text: String
         let ownerId: String
         let revision: Int
+        var retry = 0
+
+        /// Same results, ignoring the retry counter (a retry keeps showing the old hits).
+        func showsSameResults(as other: SearchRequest) -> Bool {
+            text == other.text && ownerId == other.ownerId && revision == other.revision
+        }
     }
 
     private struct SearchResult {
@@ -73,11 +82,17 @@ struct SearchView: View {
     }
 
     private var request: SearchRequest {
-        SearchRequest(text: query.trimmingCharacters(in: .whitespacesAndNewlines), ownerId: model.currentOwnerId, revision: libraryRevision)
+        SearchRequest(
+            text: query.trimmingCharacters(in: .whitespacesAndNewlines),
+            ownerId: model.currentOwnerId,
+            revision: libraryRevision,
+            retry: retryRevision
+        )
     }
 
     private var currentResult: SearchResult? {
-        searchResult?.request == request ? searchResult : nil
+        guard let searchResult, searchResult.request.showsSameResults(as: request) else { return nil }
+        return searchResult
     }
 
     private var filteredHits: [RecipeSearchHit] {
@@ -97,10 +112,13 @@ struct SearchView: View {
             filterBar
 
             if currentResult?.response != nil, !request.text.isEmpty {
-                HStack {
+                HStack(spacing: 8) {
                     Text("\(filteredHits.count) results")
                         .font(.caption.weight(.medium))
                     Spacer()
+                    if let timing = currentResult?.response?.timing {
+                        SearchModeBadge(timing: timing)
+                    }
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 6)
@@ -139,6 +157,14 @@ struct SearchView: View {
         }
         .onSubmit(of: .search) { remember(query) }
         .task(id: request) { await runSearch(request) }
+        .onChange(of: model.searchRecoveryRevision) { _, _ in
+            // Back online with the embedder cooldown reset: re-run a query that was
+            // served by the literal fallback so semantic results replace it.
+            guard !request.text.isEmpty,
+                  currentResult?.response?.timing.mode == SearchMode.fts5Fallback
+            else { return }
+            retryRevision += 1
+        }
         .onChange(of: model.currentOwnerId, initial: true) { _, owner in
             recent = RecentSearchStore.load(ownerId: owner)
             collectionFilter = nil
@@ -273,6 +299,7 @@ struct SearchView: View {
 
     private func runSearch(_ input: SearchRequest) async {
         guard !input.text.isEmpty else { return }
+        let diagnosticsGeneration = AppDiagnostics.shared.sessionGeneration
         do {
             try await Task.sleep(for: .milliseconds(150))
             guard let engine = model.searchEngine, let repo = model.repository else {
@@ -285,12 +312,14 @@ struct SearchView: View {
             let result = try await engine.search(ownerId: input.ownerId, query: input.text, limit: limit)
             guard !Task.isCancelled, input == request else { return }
             searchResult = SearchResult(request: input, response: result, error: nil)
+            AppDiagnostics.shared.recordSearch(result.timing, generation: diagnosticsGeneration)
             if !result.hits.isEmpty {
                 try await Task.sleep(for: .seconds(2))
                 if input == request { remember(input.text) }
             }
         } catch {
             guard !Task.isCancelled, input == request else { return }
+            AppDiagnostics.shared.recordError(error, context: "search", generation: diagnosticsGeneration)
             searchResult = SearchResult(request: input, response: nil, error: error.localizedDescription)
         }
     }
@@ -299,6 +328,86 @@ struct SearchView: View {
         var errorDescription: String? { "The library is still opening." }
     }
 
+}
+
+/// Which path served the results: hybrid (FTS5 + gte-small vectors) or literal text only,
+/// with the vector count and wall-clock time — the native `search/perf.ts` readout.
+private struct SearchModeBadge: View {
+    let timing: SearchTiming
+    @State private var showDetails = false
+
+    private var isHybrid: Bool { timing.mode == SearchMode.hybrid }
+    private var isFallback: Bool { timing.mode == SearchMode.fts5Fallback }
+
+    private var title: String { isHybrid ? "Hybrid AI + Text" : "Text Search" }
+    private var icon: String { isHybrid ? "sparkles" : (isFallback ? "text.magnifyingglass" : "textformat") }
+    private var tint: Color { isHybrid ? .purple : (isFallback ? .orange : .secondary) }
+
+    private var metrics: String {
+        let ms = timing.totalMs < 10 ? String(format: "%.1f ms", timing.totalMs) : "\(Int(timing.totalMs.rounded())) ms"
+        if isHybrid {
+            return "\(timing.vectorsScanned.formatted()) vectors · \(ms)"
+        }
+        return ms
+    }
+
+    private var helpText: String {
+        if isHybrid {
+            return "Matched titles and ingredients, plus recipes with similar meaning (gte-small embeddings)."
+        }
+        if isFallback {
+            return "AI search is unavailable right now (\(timing.fallbackReason ?? "offline")), so these are text matches only."
+        }
+        return timing.vectorsScanned == 0
+            ? "Text matches only — no recipe embeddings are on this device yet."
+            : "Text matches only."
+    }
+
+    var body: some View {
+        Button {
+            showDetails.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                Text(title).fontWeight(.semibold)
+                Text(metrics).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .font(.caption2)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.12), in: Capsule())
+            .foregroundStyle(tint == .secondary ? Color.primary : tint)
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel("\(title), \(metrics)")
+        .accessibilityHint(helpText)
+        .popover(isPresented: $showDetails) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(title, systemImage: icon).font(.headline)
+                Text(helpText).font(.callout).foregroundStyle(.secondary)
+                Divider()
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                    stageRow("Text (FTS5)", timing.literalMs)
+                    if timing.embedMs > 0 { stageRow(isFallback ? "Embed (failed)" : "Embed query", timing.embedMs) }
+                    if timing.cosineMs > 0 { stageRow("Vector scan", timing.cosineMs) }
+                    if timing.metadataMs > 0 { stageRow("Metadata", timing.metadataMs) }
+                    stageRow("Total", timing.totalMs)
+                }
+                .font(.caption.monospacedDigit())
+            }
+            .padding()
+            .frame(minWidth: 240)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func stageRow(_ label: String, _ ms: Double) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(String(format: "%.1f ms", ms))
+        }
+    }
 }
 
 private struct SearchHitRow: View {
