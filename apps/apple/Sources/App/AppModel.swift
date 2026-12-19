@@ -3,6 +3,7 @@ import CookYourBooksDomain
 import CookYourBooksSearch
 import CookYourBooksSync
 import Foundation
+import Network
 import Observation
 import OSLog
 import Security
@@ -13,7 +14,10 @@ import Security
 /// - Keychain-persisted `AuthSession`
 /// - Per-account GRDB WAL `CookYourBooksDatabase`
 /// - Live `ValueObservation` subscription on `collectionSummaries`
-/// - `HybridSearchEngine` and `SyncEngine`
+/// - `HybridSearchEngine` (with the `embed-query` gte-small embedder when signed in) and `SyncEngine`
+/// - Live updates: Supabase Realtime subscription, `NWPathMonitor` reachability
+///   auto-sync, and a slow foreground household poll
+/// - Data-transfer metering (`TransferMeter`) and diagnostics wiring (`AppDiagnostics`)
 @Observable
 @MainActor
 public final class AppModel {
@@ -34,9 +38,22 @@ public final class AppModel {
     public var lastSyncReport: SyncCycleReport?
     public var lastSyncError: String?
     public var pendingOutboxCount = 0
+    public private(set) var isOnline = true
+    public private(set) var realtimeState: RealtimeSubscriber.State = .idle
+    public private(set) var lastSyncFinishedAt: Date?
 
-    public var selectedSidebarItem: SidebarItem? = .library
-    public var selectedIOSTab: IOSTab = .library
+    public var selectedSidebarItem: SidebarItem? = .library {
+        didSet {
+            if oldValue != selectedSidebarItem, let item = selectedSidebarItem {
+                AppDiagnostics.shared.trackRoute(Self.routeLabel(item))
+            }
+        }
+    }
+    public var selectedIOSTab: IOSTab = .library {
+        didSet {
+            if oldValue != selectedIOSTab { AppDiagnostics.shared.trackRoute("tab/\(selectedIOSTab)") }
+        }
+    }
     public var selectedShoppingRecipeIds: Set<String> = [] {
         didSet { persistShoppingRecipeIds() }
     }
@@ -53,7 +70,24 @@ public final class AppModel {
     @ObservationIgnored private var authAttempt = UUID()
     @ObservationIgnored private let sessionPersistence = SessionPersistence()
     @ObservationIgnored private var lastSyncStartedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var resyncRequested = false
+    @ObservationIgnored private var resyncForceReconcile = false
+    @ObservationIgnored private var queryEmbedder: SupabaseQueryEmbedder?
+    @ObservationIgnored private var realtime: RealtimeSubscriber?
+    @ObservationIgnored private var realtimeKey: String?
+    @ObservationIgnored private var realtimeGeneration: UUID?
+    @ObservationIgnored private var householdPollTask: Task<Void, Never>?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var isForeground = true
+    @ObservationIgnored private let reachability = ReachabilityFlag()
     private static let shoppingDefaultsKey = "cookyourbooks.shoppingRecipeIds"
+
+    /// One meter for the app: every client's transport reports into it, but it only
+    /// counts while a sync cycle has its window open.
+    nonisolated static let transferMeter = TransferMeter()
+    /// Foreground re-pull cadence for co-members' content (no per-row realtime signal
+    /// reaches us for a freshly-shared back-catalog) and the fallback when realtime is down.
+    static let householdPollInterval: Duration = .seconds(90)
 
     public enum IOSTab: Hashable, Sendable {
         case library
@@ -122,21 +156,39 @@ public final class AppModel {
     }
 
     public init(config: SupabaseConfig = AppModel.defaultSupabaseConfig()) {
-        self.supabaseClient = SupabaseClient(config: config)
+        self.supabaseClient = Self.makeClient(config: config)
+        startMonitoringReachability()
         if let restored = KeychainSessionStore.load(backend: config.url) {
             isRestoringSession = true
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.isRestoringSession = false }
                 do {
-                    let client = SupabaseClient(config: config, session: restored.accessToken.isEmpty ? nil : restored)
+                    let client = Self.makeClient(config: config, session: restored.accessToken.isEmpty ? nil : restored)
                     try await self.activateSession(restored, client: client, attempt: self.authAttempt, restoring: true)
                 } catch is CancellationError {
                     return
                 } catch {
                     self.sessionSetupError = error.localizedDescription
+                    AppDiagnostics.shared.recordError(error, context: "session restore")
                 }
             }
+        }
+    }
+
+    /// Every client meters its traffic so sync cycles can report bytes to `/data-usage`.
+    static func makeClient(config: SupabaseConfig, session: AuthSession? = nil) -> SupabaseClient {
+        SupabaseClient(
+            config: config,
+            transport: MeteredHTTPTransport(wrapping: URLSessionHTTPTransport(), meter: transferMeter),
+            session: session
+        )
+    }
+
+    private static func routeLabel(_ item: SidebarItem) -> String {
+        switch item {
+        case .collection: "collection"
+        default: String(describing: item)
         }
     }
 
@@ -208,7 +260,7 @@ public final class AppModel {
         let attempt = UUID()
         authAttempt = attempt
         sessionSetupError = nil
-        let client = SupabaseClient(config: supabaseClient.config)
+        let client = Self.makeClient(config: supabaseClient.config)
         guard let newSession = try await signIn(client) else { return false }
         try await activateSession(newSession, client: client, attempt: attempt)
         return true
@@ -227,7 +279,7 @@ public final class AppModel {
             email: "Local Library"
         )
         do {
-            let client = SupabaseClient(config: supabaseClient.config)
+            let client = Self.makeClient(config: supabaseClient.config)
             try await activateSession(localSession, client: client, attempt: attempt)
         } catch is CancellationError {
             return
@@ -240,7 +292,7 @@ public final class AppModel {
         authAttempt = UUID()
         let client = supabaseClient
         let runningSync = syncTask
-        supabaseClient = SupabaseClient(config: client.config)
+        supabaseClient = Self.makeClient(config: client.config)
         resetWorkspace()
         sessionSetupError = nil
         pendingSharedURL = nil
@@ -258,6 +310,11 @@ public final class AppModel {
         sessionUpdatesTask = nil
         syncTask?.cancel()
         syncTask = nil
+        stopLiveUpdates()
+        queryEmbedder = nil
+        resyncRequested = false
+        resyncForceReconcile = false
+        if session != nil { SentryTelemetry.setUser(id: nil) }
         session = nil
         database = nil
         repository = nil
@@ -271,6 +328,7 @@ public final class AppModel {
         lastSyncStartedAt = nil
         lastSyncReport = nil
         lastSyncError = nil
+        lastSyncFinishedAt = nil
         pendingOutboxCount = 0
     }
 
@@ -287,7 +345,13 @@ public final class AppModel {
         let dbDir = appSupport.appendingPathComponent("CookYourBooks/Databases", isDirectory: true)
         let db = try CookYourBooksDatabase.open(directory: dbDir, accountId: newSession.userId)
         let repo = LibraryRepository(database: db)
-        let search = HybridSearchEngine(repository: repo)
+        // Signed-in sessions embed queries server-side (gte-small via `embed-query`);
+        // the engine degrades to literal FTS5 whenever that's offline/slow/undeployed.
+        let embedder = newSession.accessToken.isEmpty ? nil : SupabaseQueryEmbedder(client: client)
+        let search = HybridSearchEngine(
+            repository: repo,
+            embedder: embedder.map { ReachabilityGatedEmbedder(inner: $0, reachability: reachability) }
+        )
 
         let (updates, continuation) = AsyncStream.makeStream(of: AuthSession.self, bufferingPolicy: .bufferingNewest(1))
         let persistence = sessionPersistence
@@ -310,10 +374,17 @@ public final class AppModel {
         database = db
         repository = repo
         searchEngine = search
+        queryEmbedder = embedder
         if !newSession.accessToken.isEmpty {
-            syncEngine = SyncEngine(client: client, repository: repo, searchEngine: search)
+            syncEngine = SyncEngine(client: client, repository: repo, searchEngine: search, transferMeter: Self.transferMeter)
         }
         session = newSession
+        SentryTelemetry.setUser(id: newSession.accessToken.isEmpty ? nil : newSession.userId)
+        AppDiagnostics.shared.logSync(.info, "session activated", data: [
+            "restoring": String(restoring),
+            "offline": String(newSession.accessToken.isEmpty),
+            "householdClaim": String(newSession.householdId != nil),
+        ])
         persistence.activate(newSession, backend: backend, attempt: attempt)
 
         let defaults = UserDefaults.standard
@@ -339,12 +410,24 @@ public final class AppModel {
         }
 
         await previousClient.setSession(nil)
-        if client === supabaseClient { startSync() }
+        if client === supabaseClient {
+            startSync()
+            startLiveUpdates()
+        }
     }
 
     private func publishRefreshedSession(_ refreshed: AuthSession) {
         guard session?.userId == refreshed.userId, session != refreshed else { return }
+        let householdChanged = session?.householdId != refreshed.householdId
         session = refreshed
+        if householdChanged {
+            // The JWT household claim moved: re-subscribe with the new household bindings.
+            AppDiagnostics.shared.logSync(.info, "household claim changed")
+            if realtime != nil { startRealtime() }
+        } else if let realtime {
+            let token = refreshed.accessToken
+            Task { await realtime.updateAccessToken(token) }
+        }
     }
 
     private func startObservingCollections(repo: LibraryRepository, ownerId: String) {
@@ -376,32 +459,219 @@ public final class AppModel {
         startSync()
     }
 
-    private func startSync() {
+    /// Start a sync now, or — if one is already running — queue exactly one follow-up
+    /// so a change signalled mid-cycle (realtime, reachability, poll) is never dropped.
+    private func requestSync(forceReconcile: Bool = false) {
+        guard syncEngine != nil, session?.accessToken.isEmpty == false else { return }
+        if syncTask != nil {
+            resyncRequested = true
+            resyncForceReconcile = resyncForceReconcile || forceReconcile
+            return
+        }
+        startSync(forceReconcile: forceReconcile)
+    }
+
+    private func startSync(forceReconcile: Bool = false) {
         guard syncTask == nil, let syncEngine, canSync else { return }
         isSyncing = true
         lastSyncError = nil
         lastSyncStartedAt = .now
         let client = supabaseClient
+        AppDiagnostics.shared.logSync(.info, "cycle start", data: forceReconcile ? ["forceReconcile": "true"] : [:])
         syncTask = Task { [weak self] in
             defer {
                 if let self, client === self.supabaseClient {
                     self.syncTask = nil
                     self.isSyncing = false
+                    self.lastSyncFinishedAt = Date()
                     self.refreshOutboxCount()
+                    if self.resyncRequested {
+                        let force = self.resyncForceReconcile
+                        self.resyncRequested = false
+                        self.resyncForceReconcile = false
+                        self.startSync(forceReconcile: force)
+                    }
                 }
             }
             do {
-                let report = try await syncEngine.syncNow()
+                let report = try await syncEngine.syncNow(forceReconcile: forceReconcile)
                 guard let self, !Task.isCancelled, client === self.supabaseClient else { return }
                 self.lastSyncReport = report
+                AppDiagnostics.shared.logSyncCycle(report)
                 if let pushError = report.pushError {
                     self.lastSyncError = "Some changes couldn't be uploaded yet: \(pushError)"
                 }
             } catch {
                 guard let self, !Task.isCancelled, client === self.supabaseClient else { return }
+                if error is CancellationError { return }
                 self.lastSyncError = error.localizedDescription
+                AppDiagnostics.shared.logSync(.error, "cycle failed", data: [
+                    "error": AppDiagnostics.truncate(error.localizedDescription, AppDiagnostics.maxText),
+                    "online": String(self.isOnline),
+                ])
+                AppDiagnostics.shared.track("sync.failed")
             }
         }
+    }
+
+    // MARK: - Live updates (realtime, reachability, household poll)
+
+    /// Foreground: realtime channel + household poll. Called on session activation,
+    /// on `scenePhase == .active`, and when the network comes back.
+    private func startLiveUpdates() {
+        guard isForeground, let session, !session.accessToken.isEmpty else { return }
+        startRealtime()
+        startHouseholdPoll()
+    }
+
+    private func stopLiveUpdates() {
+        stopRealtime()
+        householdPollTask?.cancel()
+        householdPollTask = nil
+    }
+
+    func appDidBecomeActive() {
+        isForeground = true
+        AppDiagnostics.shared.track("app.active")
+        syncOnForeground()
+        startLiveUpdates()
+    }
+
+    func appDidEnterBackground() {
+        isForeground = false
+        AppDiagnostics.shared.track("app.background")
+        stopLiveUpdates()
+    }
+
+    /// Drop and re-open the realtime channel (Sync Debug "Reconnect").
+    func restartRealtime() {
+        stopRealtime()
+        startLiveUpdates()
+    }
+
+    private func startRealtime() {
+        guard let session, !session.accessToken.isEmpty else {
+            stopRealtime()
+            return
+        }
+        let key = "\(session.userId)|\(session.householdId ?? "")"
+        if realtime != nil, realtimeKey == key { return }
+        stopRealtime()
+        let client = supabaseClient
+        let generation = UUID()
+        let subscriber = RealtimeSubscriber(
+            config: client.config,
+            ownerId: session.userId,
+            householdId: session.householdId,
+            tokenProvider: { try await client.validSession().accessToken },
+            onStateChange: { [weak self] state in
+                Task { @MainActor in self?.handleRealtimeState(state, generation: generation) }
+            },
+            onChanges: { [weak self] batch in
+                await self?.handleRealtimeBatch(batch, generation: generation)
+            }
+        )
+        realtime = subscriber
+        realtimeKey = key
+        realtimeGeneration = generation
+        Task { await subscriber.start() }
+    }
+
+    private func stopRealtime() {
+        if let realtime {
+            Task { await realtime.stop() }
+        }
+        realtime = nil
+        realtimeKey = nil
+        realtimeGeneration = nil
+        realtimeState = .idle
+    }
+
+    private func handleRealtimeState(_ state: RealtimeSubscriber.State, generation: UUID) {
+        guard realtimeGeneration == generation else { return }
+        realtimeState = state
+        switch state {
+        case .subscribed:
+            AppDiagnostics.shared.logSync(.info, "realtime subscribed")
+        case .reconnecting(let attempt, let delay):
+            AppDiagnostics.shared.logSync(.info, "realtime reconnecting", data: [
+                "attempt": String(attempt), "delayS": String(format: "%.1f", delay),
+            ])
+        default:
+            break
+        }
+    }
+
+    private func handleRealtimeBatch(_ batch: RealtimeChangeBatch, generation: UUID) async {
+        guard realtimeGeneration == generation, let repo = repository, let ownerId = session?.userId else { return }
+        AppDiagnostics.shared.logSync(.info, "realtime changes", data: [
+            "count": String(batch.changes.count),
+            "tables": batch.tables.sorted().joined(separator: ","),
+            "resubscribed": String(batch.resubscribed),
+        ])
+        // A recipe DELETE is unfiltered (PK-only payload); only act on rows we mirror.
+        // Keyset pulls never see deletes, so force the reconcile pass for those.
+        let forceReconcile = batch.deletedRecipeIds.contains { (try? repo.containsRecipe(id: $0)) == true }
+        let relevant = batch.resubscribed || forceReconcile || batch.householdMembershipChanged
+            || batch.changes.contains { !($0.table == "recipes" && $0.type == "DELETE") }
+        guard relevant else { return }
+        if batch.householdMembershipChanged {
+            // Membership / sharing changed: full household re-pull (a fresh share's
+            // back-catalog has old updated_at) under a refreshed household claim.
+            try? repo.resetHouseholdWatermarks(ownerId: ownerId)
+            try? await refreshSession()
+            guard session?.userId == ownerId else { return }
+        }
+        requestSync(forceReconcile: forceReconcile)
+    }
+
+    private func startHouseholdPoll() {
+        householdPollTask?.cancel()
+        householdPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: AppModel.householdPollInterval)
+                guard !Task.isCancelled, let self else { return }
+                guard self.isOnline, self.isForeground else { continue }
+                // Co-members' content has no reliable per-row signal; and if realtime is
+                // down, this poll is the only thing keeping the library fresh.
+                if self.session?.householdId != nil || self.realtimeState != .subscribed {
+                    self.requestSync()
+                }
+            }
+        }
+    }
+
+    private func startMonitoringReachability() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = Self.makePathHandler { [weak self] online in
+            Task { @MainActor in self?.handleReachability(online: online) }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.cookyourbooks.reachability", qos: .utility))
+        pathMonitor = monitor
+    }
+
+    /// Built outside the main actor so the handler NWPathMonitor calls on its own
+    /// queue isn't inferred as main-actor-isolated.
+    private nonisolated static func makePathHandler(
+        _ sink: @escaping @Sendable (Bool) -> Void
+    ) -> @Sendable (NWPath) -> Void {
+        { path in sink(path.status == .satisfied) }
+    }
+
+    private func handleReachability(online: Bool) {
+        reachability.set(online)
+        guard online != isOnline else { return }
+        isOnline = online
+        AppDiagnostics.shared.logSync(online ? .info : .warn, online ? "network online" : "network offline")
+        guard online else { return }
+        if let queryEmbedder {
+            Task { await queryEmbedder.resetCooldown() }
+        }
+        guard isForeground else { return }
+        requestSync()
+        // Skip the realtime backoff wait: reconnect right away.
+        restartRealtime()
     }
 
     public func handleDeepLink(_ url: URL) {
@@ -476,6 +746,28 @@ public final class AppModel {
               (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         else { return nil }
         return file
+    }
+}
+
+// MARK: - Reachability-gated embedder
+
+/// Lock-protected online flag readable from any isolation domain.
+final class ReachabilityFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var online = true
+    var isOnline: Bool { lock.withLock { online } }
+    func set(_ value: Bool) { lock.withLock { online = value } }
+}
+
+/// Fails fast while the device is offline, so a search typed on a plane goes straight
+/// to the literal FTS5 fallback instead of waiting out the embedder's timeout.
+private struct ReachabilityGatedEmbedder: QueryEmbedder {
+    let inner: SupabaseQueryEmbedder
+    let reachability: ReachabilityFlag
+
+    func embed(_ text: String) async throws -> [Float] {
+        guard reachability.isOnline else { throw QueryEmbedderError.unavailable("offline") }
+        return try await inner.embed(text)
     }
 }
 

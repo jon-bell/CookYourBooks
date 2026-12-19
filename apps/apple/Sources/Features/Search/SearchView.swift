@@ -97,10 +97,13 @@ struct SearchView: View {
             filterBar
 
             if currentResult?.response != nil, !request.text.isEmpty {
-                HStack {
+                HStack(spacing: 8) {
                     Text("\(filteredHits.count) results")
                         .font(.caption.weight(.medium))
                     Spacer()
+                    if let timing = currentResult?.response?.timing {
+                        SearchModeBadge(timing: timing)
+                    }
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 6)
@@ -285,12 +288,14 @@ struct SearchView: View {
             let result = try await engine.search(ownerId: input.ownerId, query: input.text, limit: limit)
             guard !Task.isCancelled, input == request else { return }
             searchResult = SearchResult(request: input, response: result, error: nil)
+            AppDiagnostics.shared.recordSearch(result.timing)
             if !result.hits.isEmpty {
                 try await Task.sleep(for: .seconds(2))
                 if input == request { remember(input.text) }
             }
         } catch {
             guard !Task.isCancelled, input == request else { return }
+            AppDiagnostics.shared.recordError(error, context: "search")
             searchResult = SearchResult(request: input, response: nil, error: error.localizedDescription)
         }
     }
@@ -299,6 +304,86 @@ struct SearchView: View {
         var errorDescription: String? { "The library is still opening." }
     }
 
+}
+
+/// Which path served the results: hybrid (FTS5 + gte-small vectors) or literal text only,
+/// with the vector count and wall-clock time — the native `search/perf.ts` readout.
+private struct SearchModeBadge: View {
+    let timing: SearchTiming
+    @State private var showDetails = false
+
+    private var isHybrid: Bool { timing.mode == SearchMode.hybrid }
+    private var isFallback: Bool { timing.mode == SearchMode.fts5Fallback }
+
+    private var title: String { isHybrid ? "Hybrid AI + Text" : "Text Search" }
+    private var icon: String { isHybrid ? "sparkles" : (isFallback ? "text.magnifyingglass" : "textformat") }
+    private var tint: Color { isHybrid ? .purple : (isFallback ? .orange : .secondary) }
+
+    private var metrics: String {
+        let ms = timing.totalMs < 10 ? String(format: "%.1f ms", timing.totalMs) : "\(Int(timing.totalMs.rounded())) ms"
+        if isHybrid {
+            return "\(timing.vectorsScanned.formatted()) vectors · \(ms)"
+        }
+        return ms
+    }
+
+    private var helpText: String {
+        if isHybrid {
+            return "Matched titles and ingredients, plus recipes with similar meaning (gte-small embeddings)."
+        }
+        if isFallback {
+            return "AI search is unavailable right now (\(timing.fallbackReason ?? "offline")), so these are text matches only."
+        }
+        return timing.vectorsScanned == 0
+            ? "Text matches only — no recipe embeddings are on this device yet."
+            : "Text matches only."
+    }
+
+    var body: some View {
+        Button {
+            showDetails.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                Text(title).fontWeight(.semibold)
+                Text(metrics).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .font(.caption2)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.12), in: Capsule())
+            .foregroundStyle(tint == .secondary ? Color.primary : tint)
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel("\(title), \(metrics)")
+        .accessibilityHint(helpText)
+        .popover(isPresented: $showDetails) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(title, systemImage: icon).font(.headline)
+                Text(helpText).font(.callout).foregroundStyle(.secondary)
+                Divider()
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                    stageRow("Text (FTS5)", timing.literalMs)
+                    if timing.embedMs > 0 { stageRow(isFallback ? "Embed (failed)" : "Embed query", timing.embedMs) }
+                    if timing.cosineMs > 0 { stageRow("Vector scan", timing.cosineMs) }
+                    if timing.metadataMs > 0 { stageRow("Metadata", timing.metadataMs) }
+                    stageRow("Total", timing.totalMs)
+                }
+                .font(.caption.monospacedDigit())
+            }
+            .padding()
+            .frame(minWidth: 240)
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private func stageRow(_ label: String, _ ms: Double) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(String(format: "%.1f ms", ms))
+        }
+    }
 }
 
 private struct SearchHitRow: View {

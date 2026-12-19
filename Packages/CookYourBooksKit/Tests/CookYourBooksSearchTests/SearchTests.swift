@@ -9,6 +9,11 @@ struct MockEmbedder: QueryEmbedder {
     func embed(_ text: String) async throws -> [Float] { vector }
 }
 
+struct FailingEmbedder: QueryEmbedder {
+    let error: any Error
+    func embed(_ text: String) async throws -> [Float] { throw error }
+}
+
 @Suite("CookYourBooksSearch Hybrid & SIMD Vector Tests")
 struct SearchTests {
     @Test("Adaptive floor and literal-first hybrid merge")
@@ -53,6 +58,53 @@ struct SearchTests {
         #expect(response.timing.mode == "hybrid")
         #expect(response.hits.map(\.recipeId) == ["r-literal", "r-semantic"])
         #expect(!response.hits.contains { $0.recipeId == "r-unrelated" })
+    }
+
+    @Test("Embedder failure degrades to literal FTS5 hits instead of throwing")
+    func embedderFailureFallsBackToLiteral() async throws {
+        let db = try CookYourBooksDatabase.inMemory()
+        let repo = LibraryRepository(database: db)
+        let ownerId = "u1"
+        try repo.saveCollection(.personal(id: "c1", ownerId: ownerId, title: "Favorites"), ownerId: ownerId)
+        try repo.saveRecipe(Recipe(id: "r-literal", title: "Crispy Tofu Bowl"), collectionId: "c1")
+        try repo.saveRecipe(Recipe(id: "r-semantic", title: "Silken Bean Curd Stir-Fry"), collectionId: "c1")
+        var v = [Float](repeating: 0, count: 384)
+        v[0] = 1.0
+        try repo.upsertEmbeddingsBatch([RecipeEmbeddingRecord(recipeId: "r-semantic", vector: v, textHash: "h1")])
+
+        for error: any Error in [
+            QueryEmbedderError.unavailable("offline"),
+            QueryEmbedderError.timedOut,
+            URLError(.notConnectedToInternet),
+        ] {
+            let engine = HybridSearchEngine(repository: repo, embedder: FailingEmbedder(error: error))
+            let response = try await engine.search(ownerId: ownerId, query: "tofu")
+            #expect(response.timing.mode == SearchMode.fts5Fallback)
+            #expect(response.timing.fallbackReason != nil)
+            #expect(response.timing.vectorsScanned == 1)
+            #expect(response.hits.map(\.recipeId) == ["r-literal"])
+        }
+
+        // A wrong-dimension vector is treated the same way rather than scoring garbage.
+        let short = HybridSearchEngine(repository: repo, embedder: MockEmbedder(vector: [1, 0, 0]))
+        let r = try await short.search(ownerId: ownerId, query: "tofu")
+        #expect(r.timing.mode == SearchMode.fts5Fallback)
+        #expect(r.hits.map(\.recipeId) == ["r-literal"])
+    }
+
+    @Test("Embedder cancellation still propagates")
+    func embedderCancellationPropagates() async throws {
+        let db = try CookYourBooksDatabase.inMemory()
+        let repo = LibraryRepository(database: db)
+        try repo.saveCollection(.personal(id: "c1", ownerId: "u1", title: "F"), ownerId: "u1")
+        try repo.saveRecipe(Recipe(id: "r1", title: "Tofu"), collectionId: "c1")
+        var v = [Float](repeating: 0, count: 384)
+        v[0] = 1
+        try repo.upsertEmbeddingsBatch([RecipeEmbeddingRecord(recipeId: "r1", vector: v, textHash: "h")])
+        let engine = HybridSearchEngine(repository: repo, embedder: FailingEmbedder(error: CancellationError()))
+        await #expect(throws: CancellationError.self) {
+            _ = try await engine.search(ownerId: "u1", query: "tofu")
+        }
     }
 
     @Test("16,000 × 384d SIMD vector cosine scoring benchmark")
