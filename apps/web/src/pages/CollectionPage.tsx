@@ -1,10 +1,11 @@
-import type { RecipeCollection } from '@cookyourbooks/domain';
-import { useState } from 'react';
+import { findRecipeTitleCleanups, type RecipeCollection } from '@cookyourbooks/domain';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { useAuth } from '../auth/AuthProvider.js';
 import { CollectionCoverDialog } from '../books/CollectionCoverDialog.js';
 import { EditBookDetailsDialog } from '../books/EditBookDetailsDialog.js';
+import { CleanRecipeTitlesDialog } from '../components/CleanRecipeTitlesDialog.js';
 import { CollectionNotesSection } from '../components/CollectionNotesSection.js';
 import { CollectionRecipeBrowser } from '../components/CollectionRecipeBrowser.js';
 import { CoverImageEditor } from '../components/CoverImageEditor.js';
@@ -39,7 +40,12 @@ export function CollectionPage() {
   const [showPublishWarning, setShowPublishWarning] = useState(false);
   const [editingDetails, setEditingDetails] = useState(false);
   const [generatingCover, setGeneratingCover] = useState(false);
+  const [cleaningTitles, setCleaningTitles] = useState(false);
   const [tab, setTab] = useState<'recipes' | 'notes'>('recipes');
+  const titleCleanupCount = useMemo(
+    () => findRecipeTitleCleanups(recipeSummaries ?? []).length,
+    [recipeSummaries],
+  );
 
   if (isLoading) return <LoadingState surface="collection" />;
   if (error) return <p className="text-red-700 dark:text-red-300">{error.message}</p>;
@@ -146,6 +152,15 @@ export function CollectionPage() {
         </Link>
         {recipes.length > 0 && (
           <GenerateCoversButton scope="collection" targetId={c.id} label="Generate covers" />
+        )}
+        {recipes.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setCleaningTitles(true)}
+            className="rounded-md border border-stone-300 dark:border-stone-600 px-3 py-1.5 text-sm hover:bg-stone-100 dark:hover:bg-stone-800"
+          >
+            Clean up titles{titleCleanupCount > 0 ? ` (${titleCleanupCount})` : ''}
+          </button>
         )}
         {c.sourceType === 'PUBLISHED_BOOK' && (
           <button
@@ -264,6 +279,13 @@ export function CollectionPage() {
         onCancel={() => setShowPublishWarning(false)}
         onConfirm={() => void togglePublic()}
         isPending={saveCollection.isPending}
+      />
+      <CleanRecipeTitlesDialog
+        open={cleaningTitles}
+        onClose={() => setCleaningTitles(false)}
+        collectionId={c.id}
+        collectionTitle={c.title}
+        recipes={recipes}
       />
     </div>
   );

@@ -614,6 +614,22 @@ struct SyncReviewFixesTests {
         #expect(!bodyString(patch).contains("ingredients"))
     }
 
+    @Test("A bulk rename of a progressive card sends its new title without replacing the body")
+    func bodylessRenameUsesPatch() async throws {
+        let repo = LibraryRepository(database: try CookYourBooksDatabase.inMemory())
+        try repo.upsertCollectionsBatch([
+            CollectionRecord(id: "c1", ownerId: "user-42", title: "One"),
+        ])
+        try repo.upsertRecipeCardsBatch([RecipeRecord(id: "r1", collectionId: "c1", title: "OLD TITLE", hasContent: true)])
+        try repo.renameRecipes(collectionId: "c1", renames: [(recipeId: "r1", title: "Old Title")], ownerId: "user-42")
+        let transport = RoutingTransport(route: emptyServer)
+        _ = try await engine(transport, repo).pushOutbox(ownerId: "user-42")
+        let patch = try #require(await transport.requests.first)
+        #expect(patch.method == "PATCH")
+        #expect(bodyString(patch).contains("\"title\":\"Old Title\""))
+        #expect(!bodyString(patch).contains("ingredients"))
+    }
+
     @Test("A newly filed note respects the queued creation of its collection")
     func noteFilingRespectsDependencyOrder() async throws {
         let repo = LibraryRepository(database: try CookYourBooksDatabase.inMemory())

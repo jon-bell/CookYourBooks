@@ -103,8 +103,8 @@ export function OcrKeysSection() {
           service role) can decrypt them. The browser never reads the key back. The same keys power
           every way you add recipes — scanning, links, and PDFs.
         </p>
-        <p className="mt-1 text-sm text-stone-600">
-          Need a key? Create a free Google Gemini key at{' '}
+        <p className="mt-1 text-sm text-stone-600 dark:text-stone-300">
+          Need a key? Create a Gemini API key at{' '}
           <a
             href="https://aistudio.google.com/apikey"
             target="_blank"
@@ -115,6 +115,11 @@ export function OcrKeysSection() {
           </a>
           , or add any number of OpenAI-compatible endpoints (OpenAI, Groq, Together, OpenRouter…) —
           each endpoint keeps its own key and base URL, so a retry can hop providers.
+        </p>
+        <p className="mt-1.5 text-xs text-stone-500 dark:text-stone-400">
+          When you use AI import, rewrite/remix, or cover generation, uploaded page photos, PDFs, or
+          recipe text are sent to the third-party AI provider you configure (Google Gemini or your
+          chosen OpenAI-compatible endpoint).
         </p>
       </div>
 

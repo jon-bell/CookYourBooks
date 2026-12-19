@@ -95,7 +95,21 @@ final class ScreenshotDriver {
                     await model.signOut()
                 }
                 await client.log("signing in as \(script.email)")
-                try await model.signIn(email: script.email, password: script.password)
+                var lastSignInError: Error?
+                for attempt in 1...3 {
+                    do {
+                        try await model.signIn(email: script.email, password: script.password)
+                        lastSignInError = nil
+                        break
+                    } catch {
+                        lastSignInError = error
+                        await client.log("sign-in attempt \(attempt) failed: \(error.localizedDescription)")
+                        if attempt < 3 {
+                            try await Task.sleep(for: .seconds(attempt * 3))
+                        }
+                    }
+                }
+                if let lastSignInError { throw lastSignInError }
             }
 
             // Wait for the first sync cycle to hydrate local SQLite.
@@ -125,7 +139,7 @@ final class ScreenshotDriver {
                 }
 
                 if let shot = step.shot, !shot.isEmpty {
-                    let settleMs = step.settleMs ?? 1200
+                    let settleMs = step.settleMs ?? 4000
                     try await Task.sleep(for: .milliseconds(settleMs))
                     try await client.shot(name: shot)
                 }

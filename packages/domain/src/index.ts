@@ -27,6 +27,7 @@ export * from './services/nutritionMath.js';
 export * from './services/ingredientTerms.js';
 export * from './services/recipeLinks.js';
 export * from './services/draftPromotion.js';
+export * from './services/cleanRecipeTitle.js';
 
 // Export
 export * from './export/markdown.js';

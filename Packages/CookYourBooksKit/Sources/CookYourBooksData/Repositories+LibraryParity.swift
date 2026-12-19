@@ -58,6 +58,31 @@ public enum RecentlyMadeOrder {
     }
 }
 
+/// Groups empty collections (`recipeCount == 0`) at the bottom while preserving
+/// the caller's chosen sort order within both the non-empty and empty groups.
+public enum CollectionGrouping {
+    public static func partitionEmptyLast(
+        _ items: [CollectionSummary]
+    ) -> (nonEmpty: [CollectionSummary], empty: [CollectionSummary]) {
+        var nonEmpty: [CollectionSummary] = []
+        var empty: [CollectionSummary] = []
+        nonEmpty.reserveCapacity(items.count)
+        for item in items {
+            if item.recipeCount == 0 {
+                empty.append(item)
+            } else {
+                nonEmpty.append(item)
+            }
+        }
+        return (nonEmpty, empty)
+    }
+
+    public static func emptyLast(_ items: [CollectionSummary]) -> [CollectionSummary] {
+        let parts = partitionEmptyLast(items)
+        return parts.nonEmpty + parts.empty
+    }
+}
+
 public enum LibraryParityError: Error, Sendable, Equatable, LocalizedError {
     case recipeNotFound
     case collectionNotFound
@@ -227,6 +252,54 @@ extension LibraryRepository {
             rec.updatedAt = now
             try rec.update(db)
             try Self.enqueueOutbox(db, kind: .recipeSave, entityId: rec.id, collectionId: toCollectionId, now: now)
+        }
+    }
+
+    // MARK: - Bulk renaming recipes
+
+    /// Bulk-renames recipes inside a single writable collection in one SQLite
+    /// transaction, updating ONLY `title` and `updated_at` and enqueueing
+    /// `recipe_save` for each changed row.
+    ///
+    /// Safe for progressive-snapshot cards whose body hasn't arrived yet
+    /// (`isBodyLoaded == false`): `ingredients`, `instructions`, `ingredients_text`,
+    /// `has_content`, `cover_image_path`, `starred`, and tags are untouched, and
+    /// `SyncEngine` replays unloaded-body saves as a card-level PATCH rather than
+    /// `save_recipes_graph`.
+    ///
+    /// Returns the number of recipes actually renamed.
+    @discardableResult
+    public func renameRecipes(
+        collectionId: String,
+        renames: [(recipeId: String, title: String)],
+        ownerId: String? = nil
+    ) throws -> Int {
+        guard !renames.isEmpty else { return 0 }
+        let now = Self.nowMs()
+        return try writer.write { db in
+            let collection = try Self.writableCollection(db, id: collectionId)
+            guard ownerId == nil || ownerId == collection.ownerId else {
+                throw LibraryParityError.collectionNotWritable
+            }
+            var changed = 0
+            for entry in renames {
+                let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                guard let rec = try RecipeRecord.fetchOne(db, key: entry.recipeId),
+                      !rec.deleted,
+                      rec.collectionId == collectionId,
+                      rec.title != trimmed
+                else { continue }
+                try db.execute(
+                    sql: "UPDATE recipes SET title = ?, updated_at = ? WHERE id = ? AND collection_id = ? AND deleted = 0",
+                    arguments: [trimmed, now, entry.recipeId, collectionId]
+                )
+                if db.changesCount > 0 {
+                    try Self.enqueueOutbox(db, kind: .recipeSave, entityId: entry.recipeId, collectionId: collectionId, now: now)
+                    changed += 1
+                }
+            }
+            return changed
         }
     }
 

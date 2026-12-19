@@ -31,17 +31,21 @@ enum LibrarySort: String, CaseIterable, Identifiable {
     }
 
     /// `lastMade` is collection id → newest COOKED `YYYY-MM-DD` (web `lastMadeAt`).
+    /// Empty collections (`recipeCount == 0`) are always grouped at the bottom
+    /// while preserving the active sort order within each group.
     func sorted(_ items: [CollectionSummary], lastMade: [String: String] = [:]) -> [CollectionSummary] {
+        let ordered: [CollectionSummary]
         switch self {
         case .titleAscending:
-            items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            ordered = items.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .recentlyUpdated:
-            items.sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            ordered = items.sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         case .recentlyMade:
-            RecentlyMadeOrder.sorted(items, lastMade: lastMade, id: \.id, title: \.title)
+            ordered = RecentlyMadeOrder.sorted(items, lastMade: lastMade, id: \.id, title: \.title)
         case .mostRecipes:
-            items.sorted { $0.recipeCount != $1.recipeCount ? $0.recipeCount > $1.recipeCount : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            ordered = items.sorted { $0.recipeCount != $1.recipeCount ? $0.recipeCount > $1.recipeCount : $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
+        return CollectionGrouping.emptyLast(ordered)
     }
 }
 
@@ -114,17 +118,18 @@ struct LibraryView: View {
                             .padding(.top, 32)
                     }
                 } else {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(filtered) { summary in
-                            NavigationLink {
-                                CollectionDetailView(collectionId: summary.id)
-                            } label: {
-                                CollectionCardView(summary: summary)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    let grouped = CollectionGrouping.partitionEmptyLast(filtered)
+                    if !grouped.nonEmpty.isEmpty && !grouped.empty.isEmpty {
+                        collectionGrid(grouped.nonEmpty)
+                        Text("No Recipes Yet (\(grouped.empty.count))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal)
+                            .padding(.top, 8)
+                        collectionGrid(grouped.empty)
+                    } else {
+                        collectionGrid(filtered)
                     }
-                    .padding(.horizontal)
                 }
             }
             .padding(.vertical)
@@ -170,6 +175,20 @@ struct LibraryView: View {
         .onLibraryChanges(model, onError: { _ in }) { repo in
             lastMade = try repo.lastMadeByCollection(ownerId: model.currentOwnerId, householdId: model.session?.householdId)
         }
+    }
+
+    private func collectionGrid(_ items: [CollectionSummary]) -> some View {
+        LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(items) { summary in
+                NavigationLink {
+                    CollectionDetailView(collectionId: summary.id)
+                } label: {
+                    CollectionCardView(summary: summary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal)
     }
 }
 

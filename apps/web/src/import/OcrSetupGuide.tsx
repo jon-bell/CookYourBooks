@@ -13,8 +13,13 @@ export function OcrSetupGuide() {
     >
       <h2 className="text-base font-semibold">Set up importing first</h2>
       <p className="mt-1 text-amber-900 dark:text-amber-200">
-        To import recipes from photos and PDFs, connect a free key from Google — it takes about a
-        minute. Or, if you're in a household, ask the owner to share theirs.
+        To import recipes from photos and PDFs, connect a Gemini API key from Google AI Studio — it
+        takes about a minute. Or, if you're in a household, ask the owner to share theirs.
+      </p>
+      <p className="mt-1.5 text-xs text-amber-800 dark:text-amber-300">
+        When you use AI import, rewrite/remix, or cover generation, uploaded page photos, PDFs, or
+        recipe text are sent to the third-party AI provider you configure (Google Gemini or your
+        chosen OpenAI-compatible endpoint).
       </p>
       <div className="mt-3">
         <Link

@@ -59,9 +59,12 @@ struct LlmSettingsView: View {
                 }
             } else {
                 Section {
-                    Text("Saved keys are encrypted in Supabase Vault. The app displays a fingerprint for each key. OCR imports bill your provider account directly.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Saved keys are encrypted in Supabase Vault. The app displays a fingerprint for each key. AI requests bill your provider account directly.")
+                        Text("When you use AI import, rewrite/remix, or cover generation, uploaded page photos, PDFs, or recipe text are sent to the third-party AI provider you configure (Google Gemini or your chosen OpenAI-compatible endpoint).")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 }
                 if let error { Section { SettingsMessage(text: error) } }
                 if let notice { Section { SettingsMessage(text: notice, kind: .success) } }

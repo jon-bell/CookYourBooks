@@ -324,3 +324,27 @@ export function useReorderRecipes(collectionId: string) {
     },
   });
 }
+
+export function useRenameRecipes(collectionId: string) {
+  const qc = useQueryClient();
+  const { user } = useAuth();
+  const { syncNow } = useSync();
+  return useMutation({
+    mutationFn: (renames: ReadonlyArray<{ id: string; title: string }>) =>
+      collectionRepo(user!.id).renameRecipes(collectionId, renames),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['collection', collectionId] });
+      void qc.invalidateQueries({ queryKey: ['collection-recipes', collectionId] });
+      void qc.invalidateQueries({ queryKey: ['collections', user?.id] });
+      void qc.invalidateQueries({ queryKey: ['library-summaries', user?.id] });
+      void qc.invalidateQueries({ queryKey: ['gallery-recipes', user?.id] });
+      void qc.invalidateQueries({ queryKey: ['recipe-search'] });
+      void qc.invalidateQueries({ queryKey: ['recipes-by-ids'] });
+      void qc.invalidateQueries({ queryKey: ['recipe'] });
+      void qc.invalidateQueries({ queryKey: ['recipe-summary'] });
+      void qc.invalidateQueries({ queryKey: ['recipe-summaries'] });
+      void qc.invalidateQueries({ queryKey: ['adaptations'] });
+      void syncNow();
+    },
+  });
+}

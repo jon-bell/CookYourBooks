@@ -1,8 +1,14 @@
-import { useCallback, useDeferredValue, useMemo, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useLastMadeByRecipe } from '../cooking/queries.js';
 import type { CollectionRecipeSummary } from '../local/repositories.js';
+import {
+  type CollectionContentFilter,
+  defaultCollectionContentFilter,
+  hasRecipeContent,
+  matchesContentFilter,
+} from './collectionFilter.js';
 import { EmptyMadeHint } from './EmptyMadeHint.js';
 import { type GalleryCard, RecipeGalleryGrid } from './RecipeGalleryGrid.js';
 import {
@@ -52,6 +58,37 @@ export function CollectionRecipeBrowser({
 }) {
   const [filterQuery, setFilterQuery] = useState('');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [contentFilter, setContentFilter] = useState<CollectionContentFilter>(() =>
+    defaultCollectionContentFilter(recipes),
+  );
+  // Track per-collection default initialization so a user's manual filter tap
+  // is never overwritten on subsequent refreshes/syncs.
+  const initializedForRef = useRef<string | null>(recipes.length > 0 ? collectionId : null);
+  const userSelectedFilterRef = useRef(false);
+  const prevCollectionIdRef = useRef(collectionId);
+
+  useEffect(() => {
+    if (prevCollectionIdRef.current !== collectionId) {
+      prevCollectionIdRef.current = collectionId;
+      initializedForRef.current = null;
+      userSelectedFilterRef.current = false;
+    }
+    if (
+      recipes.length > 0 &&
+      !userSelectedFilterRef.current &&
+      initializedForRef.current !== collectionId
+    ) {
+      setContentFilter(defaultCollectionContentFilter(recipes));
+      initializedForRef.current = collectionId;
+    }
+  }, [collectionId, recipes]);
+
+  function selectContentFilter(next: CollectionContentFilter) {
+    userSelectedFilterRef.current = true;
+    initializedForRef.current = collectionId;
+    setContentFilter(next);
+  }
+
   const [viewMode, setViewMode] = useState<'list' | 'index' | 'gallery'>('gallery');
   // Persisted per-surface (one preference for all collections, not per-id).
   const [sortMode, setSortMode] = usePersistedState<RecipeSortMode>(
@@ -67,15 +104,24 @@ export function CollectionRecipeBrowser({
   const q = deferredQuery.trim().toLowerCase();
   const isFiltering = q !== '';
 
+  const fullCount = useMemo(() => recipes.filter(hasRecipeContent).length, [recipes]);
+  const placeholderCount = recipes.length - fullCount;
+
   const filtered = useMemo(() => {
-    const base = isFiltering ? recipes.filter((r) => recipeMatches(r, q)) : recipes;
+    let base = recipes.filter((r) => matchesContentFilter(r, contentFilter));
+    if (isFiltering) base = base.filter((r) => recipeMatches(r, q));
     return favoritesOnly ? base.filter((r) => r.starred) : base;
-  }, [recipes, q, isFiltering, favoritesOnly]);
+  }, [recipes, contentFilter, q, isFiltering, favoritesOnly]);
+
+  // Content filtering only narrows the list when placeholders actually exist.
+  const isContentFiltering =
+    contentFilter === 'placeholders' || (contentFilter === 'full' && placeholderCount > 0);
+  const isSubsetFiltered = isFiltering || favoritesOnly || isContentFiltering;
 
   // A filtered subset has no contiguous order to persist, so suppress manual
   // drag while filtering (name order is stable + takes the read-only branch).
   const effectiveSortMode: RecipeSortMode =
-    (isFiltering || favoritesOnly) && sortMode === 'manual' ? 'name' : sortMode;
+    isSubsetFiltered && sortMode === 'manual' ? 'name' : sortMode;
 
   const countLabel = `${recipes.length} ${recipes.length === 1 ? 'recipe' : 'recipes'}`;
 
@@ -150,12 +196,43 @@ export function CollectionRecipeBrowser({
         </select>
       </div>
 
+      {placeholderCount > 0 && (
+        <div
+          role="group"
+          aria-label="Filter by completeness"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {(
+            [
+              { id: 'full', label: `Full recipes (${fullCount})` },
+              { id: 'all', label: `All (${recipes.length})` },
+              { id: 'placeholders', label: `TOC placeholders (${placeholderCount})` },
+            ] as const
+          ).map((chip) => {
+            const active = contentFilter === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => selectContentFilter(chip.id)}
+                className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                  active
+                    ? 'bg-stone-900 text-white dark:bg-stone-100 dark:text-stone-900'
+                    : 'bg-stone-100 text-stone-600 hover:bg-stone-200 dark:bg-stone-800 dark:text-stone-300 dark:hover:bg-stone-700'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {sortMode === 'made' && (lastMade?.size ?? 0) === 0 && <EmptyMadeHint />}
 
       <div className="flex flex-wrap items-center justify-between gap-x-3 text-xs text-stone-400 dark:text-stone-500">
-        <span>
-          {isFiltering || favoritesOnly ? `${filtered.length} of ${countLabel}` : countLabel}
-        </span>
+        <span>{isSubsetFiltered ? `${filtered.length} of ${countLabel}` : countLabel}</span>
         {viewMode === 'list' && effectiveSortMode !== 'manual' && (
           <span>Drag-to-reorder is available in Manual order with no active filter.</span>
         )}
@@ -165,7 +242,9 @@ export function CollectionRecipeBrowser({
         <p className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 px-4 py-6 text-center text-sm text-stone-500 dark:text-stone-400">
           {favoritesOnly && !isFiltering
             ? 'No favorites yet — tap the ♡ on a recipe to add one.'
-            : `No recipes match “${filterQuery.trim()}”.`}
+            : isFiltering
+              ? `No recipes match “${filterQuery.trim()}”.`
+              : 'No recipes match this filter.'}
         </p>
       ) : viewMode === 'gallery' ? (
         <RecipeGallery
