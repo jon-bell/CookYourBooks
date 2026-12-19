@@ -716,6 +716,8 @@ struct ImportSyncTests {
 
     @Test("ImportGroupingModel derives groups, toggles splits, and builds finalize payloads")
     func groupingModel() {
+        #expect(ImportGroupingModel.initialRemovedSplits(joinsPrevious: []).isEmpty)
+        #expect(ImportGroupingModel.initialRemovedSplits(joinsPrevious: [true]).isEmpty)
         let initial = ImportGroupingModel.initialRemovedSplits(joinsPrevious: [true, true, false, true])
         #expect(initial == [0, 2])
         let items = [
@@ -863,14 +865,22 @@ struct ImportSyncTests {
         #expect(try await client(empty).fetchImportNote(itemId: "i") == nil)
     }
 
-    @Test("Rename, mark reviewed, and undo-restore PATCH the expected rows")
+    @Test("Rename, mark reviewed, and undo-restore PATCH the expected rows at the expected revision")
     func batchManagementPatches() async throws {
-        let transport = ImportTransport { _ in HTTPResponse(statusCode: 204) }
+        let transport = ImportTransport { req in
+            req.url.path == "/rest/v1/import_items"
+                ? ok([["id": "i", "status": "REVIEWED", "updated_at": "2026-07-12T02:00:00+00:00"]])
+                : HTTPResponse(statusCode: 204)
+        }
         let sb = client(transport)
         try await sb.renameImportBatch(batchId: "b", name: "  Jerusalem  ")
-        try await sb.markImportItemReviewed(itemId: "i", assignedCollectionId: "col")
+        let reviewed = try await sb.markImportItemReviewed(
+            itemId: "i", assignedCollectionId: "col", expectedStatus: .ocrDone, expectedUpdatedAt: "2026-07-12T01:00:00+00:00"
+        )
+        #expect(reviewed.updatedAt == "2026-07-12T02:00:00+00:00")
         try await sb.restoreImportItemAfterUndo(
-            itemId: "i2", drafts: [ImportRecipeDraft(draft: ParsedRecipeDraft(title: "Soup"))], createdRecipeIds: ["r0"]
+            itemId: "i2", drafts: [ImportRecipeDraft(draft: ParsedRecipeDraft(title: "Soup"))], createdRecipeIds: ["r0"],
+            acceptedStatus: .reviewed, acceptedUpdatedAt: "2026-07-12T03:00:00+00:00"
         )
         let reqs = await transport.requests
         #expect(reqs.map(\.method) == ["PATCH", "PATCH", "PATCH"])
@@ -879,12 +889,124 @@ struct ImportSyncTests {
         #expect(body(reqs[0]) as? [String: String] == ["name": "Jerusalem"])
         #expect(reqs[1].url.path == "/rest/v1/import_items")
         #expect(body(reqs[1]) as? [String: String] == ["status": "REVIEWED", "assigned_collection_id": "col"])
+        #expect(reqs[1].headers["Prefer"] == "return=representation")
+        let reviewFilter = URLComponents(url: reqs[1].url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(reviewFilter.contains(URLQueryItem(name: "status", value: "eq.OCR_DONE")))
+        #expect(reviewFilter.contains(URLQueryItem(name: "updated_at", value: "eq.2026-07-12T01:00:00+00:00")))
         let restore = try #require(body(reqs[2]) as? [String: Any])
         #expect(restore["status"] as? String == "OCR_DONE")
         #expect(restore["created_recipe_ids"] as? [String] == ["r0"])
         #expect(((restore["parsed_drafts_json"] as? [[String: Any]])?.first?["title"]) as? String == "Soup")
+        #expect(reqs[2].headers["Prefer"] == "return=representation")
         let filter = URLComponents(url: reqs[2].url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        #expect(filter.contains(URLQueryItem(name: "status", value: "in.(REVIEWED,OCR_DONE)")))
+        #expect(filter.contains(URLQueryItem(name: "id", value: "eq.i2")))
+        #expect(filter.contains(URLQueryItem(name: "status", value: "eq.REVIEWED")))
+        #expect(filter.contains(URLQueryItem(name: "updated_at", value: "eq.2026-07-12T03:00:00+00:00")))
+    }
+
+    @Test("Undo restore and review throw REVIEW_CHANGED when the row moved on (0 rows)")
+    func revisionCheckedUndoAndReview() async throws {
+        let transport = ImportTransport { _ in ok([]) }
+        let sb = client(transport)
+        do {
+            try await sb.restoreImportItemAfterUndo(
+                itemId: "i", drafts: [], createdRecipeIds: [], acceptedStatus: .reviewed, acceptedUpdatedAt: "rev-1"
+            )
+            Issue.record("expected REVIEW_CHANGED")
+        } catch let error as ImportFunctionError {
+            #expect(error.code == "REVIEW_CHANGED")
+        }
+        do {
+            try await sb.markImportItemReviewed(
+                itemId: "i", assignedCollectionId: nil, expectedStatus: .ocrDone, expectedUpdatedAt: "rev-1"
+            )
+            Issue.record("expected REVIEW_CHANGED")
+        } catch let error as ImportFunctionError {
+            #expect(error.code == "REVIEW_CHANGED")
+        }
+        // A page the worker owns can't be marked reviewed at all (no request).
+        let before = await transport.requests.count
+        await #expect(throws: ImportFunctionError.self) {
+            try await sb.markImportItemReviewed(
+                itemId: "i", assignedCollectionId: nil, expectedStatus: .pending, expectedUpdatedAt: nil
+            )
+        }
+        #expect(await transport.requests.count == before)
+        // An accept returns the post-accept row so Undo can pin its revision.
+        let accepting = ImportTransport { _ in
+            ok([["id": "i1", "status": "REVIEWED", "updated_at": "rev-after-accept"]])
+        }
+        let draft = try #require(ImportDraftDecoder.decodeDraft(sampleDraft()))
+        let item = ImportItem(id: "i1", batchId: "b", status: .ocrDone, parsedDrafts: [draft], updatedAt: "rev-0")
+        let accepted = try await client(accepting).markImportItemAccepted(item, acceptedDraftIndices: [0], recipeIds: ["r1"])
+        #expect(accepted.updatedAt == "rev-after-accept")
+        #expect(accepted.status == .reviewed)
+        #expect(await accepting.requests.first?.url.query?.contains("select=*") == true)
+    }
+
+    @Test("Batch ToC entries paginate past PostgREST's response limit")
+    func tocEntriesPaginate() async throws {
+        let transport = ImportTransport { req in
+            if req.url.query?.contains("offset=0") == true {
+                return ok((0..<500).map { ["id": "t\($0)", "batch_id": "b", "title": "Recipe \($0)", "page_number": $0 + 1] })
+            }
+            return ok([["id": "last", "batch_id": "b", "title": "Zucchini", "page_number": NSNull()]])
+        }
+        let entries = try await client(transport).listImportTocEntries(batchId: "b")
+        #expect(entries.count == 501)
+        #expect(entries.last?.id == "last")
+        let reqs = await transport.requests
+        #expect(reqs.count == 2)
+        #expect(reqs.last?.url.query?.contains("offset=500") == true)
+        #expect(reqs.allSatisfy { $0.url.query?.contains("order=page_number.asc.nullslast,title.asc,id.asc") == true })
+    }
+
+    @Test("Disabled fallback snapshots no fallback instead of defaulting to GPT-5.4")
+    func fallbackDisabled() async throws {
+        let transport = ImportTransport { req in
+            switch req.url.path {
+            case "/rest/v1/user_ocr_prefs": ok([["provider": "gemini", "model": "gemini-2.5-pro"]])
+            case "/rest/v1/user_ocr_keys": ok([["provider": "gemini", "endpoint": "default"]])
+            default: ok([])
+            }
+        }
+        let disabled = try #require(try await client(transport).getEffectiveOcrConfig(fallback: nil, fallbackDisabled: true))
+        #expect(disabled.fallbackProvider == nil)
+        #expect(disabled.fallbackModel == nil)
+        #expect(disabled.fallbackEndpoint == nil)
+        // Unset (not disabled) still resolves the default.
+        let unset = try #require(try await client(transport).getEffectiveOcrConfig(fallback: nil))
+        #expect(unset.fallbackModel == "gpt-5.4")
+        #expect(unset.fallbackProvider == "openai-compatible")
+    }
+
+    @Test("Grouped items can't be absorbed; Ungroup needs a discarded row per continuation")
+    func groupedMergeAndUngroupGuards() async throws {
+        let grouped = ImportItem(id: "b", batchId: "x", storagePath: "u/x/pages/b.jpg", extraStoragePaths: ["u/x/pages/c.jpg"])
+        let single = ImportItem(id: "d", batchId: "x", storagePath: "u/x/pages/d.jpg")
+        #expect(ImportGroupingModel.canAbsorb([single]))
+        #expect(!ImportGroupingModel.canAbsorb([single, grouped]))
+
+        let transport = ImportTransport { _ in ok(NSNull()) }
+        let sb = client(transport)
+        let primary = ImportItem(id: "a", batchId: "x")
+        do {
+            try await sb.mergeImportItems(primary: primary, absorbing: [grouped])
+            Issue.record("expected GROUPED_ITEM")
+        } catch let error as ImportFunctionError {
+            #expect(error.code == "GROUPED_ITEM")
+        }
+        #expect(await transport.requests.isEmpty)
+        try await sb.mergeImportItems(primary: primary, absorbing: [single])
+        #expect(await transport.requests.count == 1)
+
+        // Native upload without per-page rows: no discarded continuation → no Ungroup.
+        #expect(!ImportGroupingModel.canUngroup(grouped, batchItems: [grouped]))
+        let liveC = ImportItem(id: "c", batchId: "x", storagePath: "u/x/pages/c.jpg", status: .pending)
+        #expect(!ImportGroupingModel.canUngroup(grouped, batchItems: [grouped, liveC]))
+        let discardedC = ImportItem(id: "c", batchId: "x", storagePath: "u/x/pages/c.jpg", status: .discarded)
+        #expect(ImportGroupingModel.canUngroup(grouped, batchItems: [grouped, discardedC]))
+        #expect(!ImportGroupingModel.canUngroup(single, batchItems: [single]))
     }
 
     @Test("Clearing batch storage calls clear_my_import_storage then removes the returned paths only")

@@ -126,12 +126,19 @@ public enum TocMatcher {
     /// placeholder instead of duplicating it. On a score tie a placeholder
     /// (no content yet) beats a full recipe. `excluding` keeps sibling drafts
     /// from the same accept pass from folding into one recipe.
+    ///
+    /// `placeholdersOnly` restricts the match to ToC placeholders
+    /// (`hasContent == false`). The native accept path always sets it: a
+    /// fuzzy title match must never silently overwrite a recipe that already
+    /// has a body (a same-titled recipe elsewhere in the book, or a sibling
+    /// accepted earlier from another page).
     public static func resolveTarget(
-        draftTitle: String?, candidates: [TocMatchCandidate], excluding: Set<String> = []
+        draftTitle: String?, candidates: [TocMatchCandidate], excluding: Set<String> = [],
+        placeholdersOnly: Bool = false
     ) -> TocMatchCandidate? {
         guard let title = draftTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
         var best: (candidate: TocMatchCandidate, score: Double)?
-        for c in candidates where !excluding.contains(c.id) {
+        for c in candidates where !excluding.contains(c.id) && !(placeholdersOnly && c.hasContent) {
             let s = score(title, c.title)
             guard s >= sameRecipeThreshold else { continue }
             if let b = best {
@@ -144,10 +151,21 @@ public enum TocMatcher {
     }
 
     /// Parse a user-typed page field the way `TocReviewPanel.approve` does:
-    /// a finite number > 0 becomes a single page, anything else none.
+    /// a positive whole number that fits the `import_toc_entries.page_number`
+    /// / `recipes.page_number` Postgres `integer` column becomes a single page,
+    /// anything else none. Parsed as an `Int` directly — going through
+    /// `Double` let `1e100` pass the guards and then trap in `Int(_:)`, and
+    /// let `0.5` become page 0.
     public static func parsePage(_ raw: String) -> Int? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Double(trimmed), value.isFinite, value > 0 else { return nil }
-        return Int(value)
+        guard let page = Int(trimmed), page > 0, page <= Int(Int32.max) else { return nil }
+        return page
+    }
+
+    /// `true` when `raw` is non-empty but not a valid page (the review UI
+    /// surfaces this instead of silently dropping the input).
+    public static func isInvalidPageInput(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && parsePage(trimmed) == nil
     }
 }
