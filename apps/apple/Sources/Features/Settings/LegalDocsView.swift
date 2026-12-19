@@ -1,10 +1,16 @@
+import CookYourBooksSync
 import Foundation
 import SwiftUI
 
-/// Legal documents index (`/legal/{terms,aup,dmca,privacy}` on the web).
+/// Legal documents index (`/legal/{terms,aup,dmca,privacy}` on the web),
+/// plus the account's Terms of Service acceptance status so a user can
+/// accept the current terms up front instead of hitting `TOS_NOT_ACCEPTED`
+/// mid-share.
 struct LegalDocsView: View {
     var body: some View {
         List {
+            TosAcceptanceSection()
+
             Section {
                 ForEach(LegalContent.all) { doc in
                     NavigationLink {
@@ -22,6 +28,85 @@ struct LegalDocsView: View {
         }
         .navigationTitle("Legal")
         .settingsInlineTitle()
+    }
+}
+
+/// "Terms of Service Acceptance": `profiles.tos_version` vs
+/// `current_tos_version()`, with an explicit "Accept Current Terms" action
+/// (`accept_tos`). Hidden for the offline local workspace.
+struct TosAcceptanceSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var loaded: (owner: String, status: TosStatus)?
+    @State private var isLoading = false
+    @State private var showingGate = false
+    @State private var error: String?
+    @State private var reload = 0
+
+    private var isSignedIn: Bool { model.session?.accessToken.isEmpty == false }
+
+    private struct LoadKey: Hashable {
+        let owner: String
+        let reload: Int
+    }
+
+    var body: some View {
+        if isSignedIn {
+            Section {
+                if let status = loaded?.owner == model.currentOwnerId ? loaded?.status : nil {
+                    LabeledContent("Status") {
+                        Label(
+                            status.isCurrent ? "Accepted" : (status.acceptedVersion == 0 ? "Not accepted" : "Update required"),
+                            systemImage: status.isCurrent ? "checkmark.seal.fill" : "exclamationmark.circle"
+                        )
+                        .foregroundStyle(status.isCurrent ? Color.green : Color.orange)
+                    }
+                    LabeledContent("Accepted version", value: status.acceptedVersion == 0 ? "None" : "\(status.acceptedVersion)")
+                    LabeledContent("Current version", value: "\(status.currentVersion)")
+                    if let raw = status.acceptedAt, let date = parseSupabaseTimestamp(raw) {
+                        LabeledContent("Accepted on", value: date.formatted(date: .abbreviated, time: .omitted))
+                    }
+                    if !status.isCurrent {
+                        Button("Accept Current Terms…") { showingGate = true }
+                    }
+                } else if isLoading {
+                    ProgressView()
+                } else if error == nil {
+                    Button("Check Status") { reload += 1 }
+                }
+                if let error {
+                    SettingsMessage(text: error)
+                    Button("Retry") { reload += 1 }
+                }
+            } header: {
+                Text("Terms of Service Acceptance")
+            } footer: {
+                Text("Sharing with your household, publishing collections, and forking from Discover require accepting the current terms.")
+            }
+            .task(id: LoadKey(owner: model.currentOwnerId, reload: reload)) { await load() }
+            .sheet(isPresented: $showingGate) {
+                AcceptTosSheet {
+                    let owner = model.currentOwnerId
+                    try await model.supabaseClient.acceptCurrentTos(version: LegalContent.currentTosVersion)
+                    showingGate = false
+                    if owner == model.currentOwnerId { reload += 1 }
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        error = nil
+        defer { if !Task.isCancelled { isLoading = false } }
+        let owner = model.currentOwnerId
+        do {
+            let result = try await model.supabaseClient.fetchTosStatus()
+            if !Task.isCancelled, owner == model.currentOwnerId { loaded = (owner, result) }
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled { self.error = supabaseUserMessage(error) }
+        }
     }
 }
 
