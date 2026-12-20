@@ -849,4 +849,59 @@ struct SyncReviewFixesTests {
         #expect(try LibraryRepository(database: reopened).fetchCollection(id: "c1")?.title == "Before update")
     }
 
+    @Test("Delete reconciliation uses batched sync_entity_counts RPC without HEAD probes")
+    func reconcilesDeletesViaBatchedCountsRPC() async throws {
+        let db = try CookYourBooksDatabase.inMemory()
+        let repo = LibraryRepository(database: db)
+        try repo.upsertCollectionsBatch([CollectionRecord(id: "c1", ownerId: "user-42", title: "Mine")])
+        try repo.upsertRecipeCardsBatch([
+            RecipeRecord(id: "keep", collectionId: "c1", title: "Keep", ingredients: "[]", instructions: "[]"),
+            RecipeRecord(id: "gone", collectionId: "c1", title: "Deleted remotely", ingredients: "[]", instructions: "[]"),
+        ])
+        try repo.saveSyncState(SyncStateRecord(topic: "recipes:user-42", highWaterTs: "2026-12-06T00:00:00Z", highWaterId: "z"))
+
+        let transport = RoutingTransport { req in
+            let p = path(req)
+            if p.hasSuffix("rpc/sync_entity_counts") {
+                return json([
+                    "own": [
+                        "recipe_collections": 1,
+                        "recipes": 1,
+                        "recipe_tags": 0,
+                        "cooking_events": 0,
+                        "multicook_sessions": 0,
+                        "collection_notes": 0,
+                        "conversion_rules": 0,
+                    ],
+                    "household": NSNull(),
+                ] as [String: Any])
+            }
+            if p.hasSuffix("rest/v1/recipes"), query(req).contains("select=id") {
+                return json([["id": "keep"]])
+            }
+            return emptyServer(req)
+        }
+        let report = try await SyncEngine(client: makeClient(transport), repository: repo).syncNow()
+        #expect(report.rowsRemoved == 1)
+        #expect(try repo.fetchRecipe(id: "gone") == nil)
+        #expect(try repo.fetchRecipe(id: "keep") != nil)
+        #expect(report.warnings.isEmpty)
+        let reqs = await transport.requests
+        #expect(reqs.filter { $0.method == "HEAD" }.isEmpty)
+        #expect(reqs.filter { path($0).hasSuffix("rpc/sync_entity_counts") }.count == 1)
+    }
+
+    @Test("Embedding keyset pull uses smaller embeddingPageSize (250) to stay within statement timeout")
+    func embeddingPullUsesSmallerPageSize() async throws {
+        let db = try CookYourBooksDatabase.inMemory()
+        let repo = LibraryRepository(database: db)
+        try repo.saveSyncState(SyncStateRecord(topic: "recipes:user-42", highWaterTs: "2026-12-06T00:00:00Z", highWaterId: "z"))
+        let transport = RoutingTransport { req in emptyServer(req) }
+        _ = try await engine(transport, repo).syncNow()
+        let embedReq = await transport.requests.first { path($0).hasSuffix("rest/v1/recipe_embeddings") }
+        let q = try #require(embedReq.map(query))
+        #expect(q.contains("limit=\(SyncEngine.embeddingPageSize)"))
+        #expect(SyncEngine.embeddingPageSize == 250)
+    }
+
 }

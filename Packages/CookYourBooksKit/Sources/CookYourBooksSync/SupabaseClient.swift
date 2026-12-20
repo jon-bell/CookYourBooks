@@ -327,6 +327,37 @@ public actor SupabaseClient {
         return total
     }
 
+    /// Batched row counts returned by `public.sync_entity_counts(p_household_id, p_co_member_ids)`.
+    public struct SyncEntityCounts: Sendable, Equatable, Decodable {
+        public let own: [String: Int]
+        public let household: [String: Int]?
+
+        public init(own: [String: Int], household: [String: Int]?) {
+            self.own = own
+            self.household = household
+        }
+    }
+
+    /// Single-RPC alternative to 7-13 `HEAD count=exact` calls during delete reconciliation.
+    /// Returns `nil` if the server returned an unrecognized shape (e.g. a mock or pre-migration server).
+    public func syncEntityCounts(householdId: String?, coMemberIds: [String]) async throws -> SyncEntityCounts? {
+        var payload: [String: Any] = [:]
+        if let householdId, !householdId.isEmpty, !coMemberIds.isEmpty {
+            payload["p_household_id"] = householdId
+            payload["p_co_member_ids"] = coMemberIds
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await rpc("sync_entity_counts", jsonBody: body)
+        guard let decoded = try? JSONDecoder().decode(SyncEntityCounts.self, from: data),
+              !decoded.own.isEmpty,
+              decoded.own.values.allSatisfy({ $0 >= 0 }),
+              decoded.household?.values.allSatisfy({ $0 >= 0 }) ?? true
+        else {
+            return nil
+        }
+        return decoded
+    }
+
     @discardableResult
     public func restInsert(table: String, jsonBody: Data, returnRepresentation: Bool = true) async throws -> Data {
         let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: [])

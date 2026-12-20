@@ -81,6 +81,9 @@ public enum SyncPhase: String, Sendable {
 public actor SyncEngine {
     public static let recipeSaveChunkSize = 25
     public static let keysetPageSize = 500
+    /// Smaller page size for `recipe_embeddings` (each row carries a 768-float vector
+    /// ~4.5 KB JSON) so pages stay fast and never trip Micro's 8s statement timeout.
+    public static let embeddingPageSize = 250
     public static let idPageSize = 1000
     /// Default minimum spacing between delete reconciliations.
     public static let defaultReconcileIntervalMs: Int64 = 5 * 60 * 1000
@@ -431,31 +434,55 @@ public actor SyncEngine {
         phase = .reconcilingDeletes
         meterPhase(TransferMeter.Phase.reconcile)
         let own = [URLQueryItem(name: "owner_id", value: "eq.\(ownerId)")]
-        var specs: [(ReconcileScope, String, String, [URLQueryItem])] = [
-            (.ownCollections(ownerId: ownerId), "recipe_collections", "id", own),
-            (.ownRecipes(ownerId: ownerId), "recipes", "id", own),
-            (.ownRecipeTags(ownerId: ownerId), "recipe_tags", "id", own),
-            (.ownCookingEvents(ownerId: ownerId), "cooking_events", "id", own),
-            (.ownMulticookSessions(ownerId: ownerId), "multicook_sessions", "id", own),
-            (.ownCollectionNotes(ownerId: ownerId), "collection_notes", "id", own),
-            (.ownConversionRules(ownerId: ownerId), "conversion_rules", "id", own),
+        var specs: [(ReconcileScope, String, String, [URLQueryItem], Bool)] = [
+            (.ownCollections(ownerId: ownerId), "recipe_collections", "id", own, false),
+            (.ownRecipes(ownerId: ownerId), "recipes", "id", own, false),
+            (.ownRecipeTags(ownerId: ownerId), "recipe_tags", "id", own, false),
+            (.ownCookingEvents(ownerId: ownerId), "cooking_events", "id", own, false),
+            (.ownMulticookSessions(ownerId: ownerId), "multicook_sessions", "id", own, false),
+            (.ownCollectionNotes(ownerId: ownerId), "collection_notes", "id", own, false),
+            (.ownConversionRules(ownerId: ownerId), "conversion_rules", "id", own, false),
         ]
         if let household {
             let hh = household.householdId
             specs += [
-                (.householdCollections(householdId: hh), "recipe_collections", "id", household.filters),
-                (.householdRecipes(householdId: hh), "recipes", "id", household.filters),
-                (.householdRecipeTags(householdId: hh), "recipe_tags", "id", household.filters),
-                (.householdCookingEvents(householdId: hh), "cooking_events", "id", household.filters),
-                (.householdMulticookSessions(householdId: hh), "multicook_sessions", "id", household.filters),
-                (.householdCollectionNotes(householdId: hh), "collection_notes", "id", household.filters),
+                (.householdCollections(householdId: hh), "recipe_collections", "id", household.filters, true),
+                (.householdRecipes(householdId: hh), "recipes", "id", household.filters, true),
+                (.householdRecipeTags(householdId: hh), "recipe_tags", "id", household.filters, true),
+                (.householdCookingEvents(householdId: hh), "cooking_events", "id", household.filters, true),
+                (.householdMulticookSessions(householdId: hh), "multicook_sessions", "id", household.filters, true),
+                (.householdCollectionNotes(householdId: hh), "collection_notes", "id", household.filters, true),
             ]
         }
 
+        // Fast path: fetch all 7-13 exact counts in a single indexed RPC instead of
+        // per-table `HEAD Prefer: count=exact` probes. Fall back cleanly if the server
+        // doesn't expose `sync_entity_counts` yet.
+        let batchedCounts: SupabaseClient.SyncEntityCounts?
+        do {
+            batchedCounts = try await client.syncEntityCounts(
+                householdId: household?.householdId,
+                coMemberIds: household?.coMemberIds ?? []
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            batchedCounts = nil
+        }
+
         var allOk = true
-        for (scope, table, idColumn, filters) in specs {
+        for (scope, table, idColumn, filters, isHousehold) in specs {
+            let prefetched = isHousehold
+                ? batchedCounts?.household?[table]
+                : batchedCounts?.own[table]
             do {
-                tally.removed += try await reconcile(scope: scope, table: table, idColumn: idColumn, filters: filters)
+                tally.removed += try await reconcile(
+                    scope: scope,
+                    table: table,
+                    idColumn: idColumn,
+                    filters: filters,
+                    prefetchedServerCount: prefetched
+                )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -471,8 +498,19 @@ public actor SyncEngine {
     /// Cheap path: compare the server's exact row count with the local mirror. After an
     /// incremental pull local ⊇ server, so equal counts mean no zombies. Only on a
     /// mismatch do we page the server id set and drop locals missing from it.
-    private func reconcile(scope: ReconcileScope, table: String, idColumn: String, filters: [URLQueryItem]) async throws -> Int {
-        let serverCount = try await client.restCount(table: table, queryItems: filters)
+    private func reconcile(
+        scope: ReconcileScope,
+        table: String,
+        idColumn: String,
+        filters: [URLQueryItem],
+        prefetchedServerCount: Int?
+    ) async throws -> Int {
+        let serverCount: Int
+        if let prefetchedServerCount {
+            serverCount = prefetchedServerCount
+        } else {
+            serverCount = try await client.restCount(table: table, queryItems: filters)
+        }
         let localCount = try repository.countLocalRows(scope)
         guard serverCount != localCount else { return 0 }
 
@@ -601,6 +639,7 @@ public actor SyncEngine {
         filters: [URLQueryItem],
         topic: String,
         idColumn: String = "id",
+        pageSize: Int = SyncEngine.keysetPageSize,
         tally: inout PullTally,
         apply: ([[String: Any]]) throws -> Void
     ) async throws -> Int {
@@ -610,7 +649,7 @@ public actor SyncEngine {
             var q = filters
             q.append(URLQueryItem(name: "select", value: "*"))
             q.append(URLQueryItem(name: "order", value: "updated_at.asc,\(idColumn).asc"))
-            q.append(URLQueryItem(name: "limit", value: String(Self.keysetPageSize)))
+            q.append(URLQueryItem(name: "limit", value: String(pageSize)))
             if !state.highWaterTs.isEmpty {
                 let ts = Self.tsForFilter(state.highWaterTs)
                 if !state.highWaterId.isEmpty {
@@ -641,7 +680,7 @@ public actor SyncEngine {
             total += rows.count
             state = SyncStateRecord(topic: topic, highWaterMark: Self.parseTimestampMs(ts), highWaterTs: ts, highWaterId: id)
             try repository.saveSyncState(state)
-            if rows.count < Self.keysetPageSize { break }
+            if rows.count < pageSize { break }
         }
         return total
     }
@@ -712,7 +751,14 @@ public actor SyncEngine {
 
     private func pullEmbeddings(filters: [URLQueryItem], topic: String, tally: inout PullTally) async throws -> Int {
         let repo = repository
-        return try await keysetPull(table: "recipe_embeddings", filters: filters, topic: topic, idColumn: "recipe_id", tally: &tally) { rows in
+        return try await keysetPull(
+            table: "recipe_embeddings",
+            filters: filters,
+            topic: topic,
+            idColumn: "recipe_id",
+            pageSize: Self.embeddingPageSize,
+            tally: &tally
+        ) { rows in
             try repo.upsertEmbeddingsBatch(rows.compactMap { Self.embeddingRecord(fromJSON: $0) })
         }
     }
