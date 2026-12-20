@@ -126,4 +126,28 @@ describe('forEachPageByUpdatedKeyset', () => {
     expect(total).toBe(3);
     expect(seen).toEqual(['a', 'b', 'c']);
   });
+
+  it('aborts without writing or checkpointing when cancelled mid-fetch', async () => {
+    const ac = new AbortController();
+    const writes: string[] = [];
+
+    await expect(
+      forEachPageByUpdatedKeyset<{ id: string; updated_at: string }>(
+        () => {
+          ac.abort();
+          return Promise.resolve({
+            data: [{ id: 'a', updated_at: '2026-07-19T00:00:01Z' }],
+            error: null,
+          });
+        },
+        { ts: '', id: '' },
+        (rows) => {
+          writes.push(...rows.map((r) => r.id));
+        },
+        { pageSize: 2, signal: ac.signal },
+      ),
+    ).rejects.toThrow('pull aborted');
+
+    expect(writes).toEqual([]);
+  });
 });

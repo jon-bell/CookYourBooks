@@ -235,25 +235,32 @@ export async function runWithConcurrency(
   signal?: AbortSignal,
 ): Promise<void> {
   const limit = Math.max(1, Math.min(concurrency, tasks.length));
-  let nextIdx = 0;
-  let failure: { error: unknown } | null = null;
+  const state: { nextIdx: number; hasError: boolean; error: unknown } = {
+    nextIdx: 0,
+    hasError: false,
+    error: undefined,
+  };
 
   async function worker(): Promise<void> {
-    while (nextIdx < tasks.length) {
-      if (failure !== null || signal?.aborted) return;
-      const idx = nextIdx;
-      nextIdx += 1;
+    while (state.nextIdx < tasks.length) {
+      if (state.hasError || signal?.aborted) return;
+      const idx = state.nextIdx;
+      state.nextIdx += 1;
       try {
         await tasks[idx]!();
       } catch (err) {
-        failure ??= { error: err };
+        if (!state.hasError) {
+          state.hasError = true;
+          state.error = err;
+        }
         return;
       }
     }
   }
 
   await Promise.all(Array.from({ length: limit }, () => worker()));
-  if (failure !== null) throw failure.error;
+  if (state.hasError) throw state.error;
+  if (signal?.aborted) throw new Error('pull aborted');
 }
 
 /**
@@ -261,6 +268,8 @@ export async function runWithConcurrency(
  * page at a time to `onPage` so callers can persist and checkpoint the cursor
  * after every page. If a mid-pull page times out or the tab closes, the next
  * cycle resumes from the last completed page instead of restarting from 0.
+ * Checks `signal.aborted` both before and immediately after each fetch so a
+ * cancelled cycle never writes or overwrites a newer cycle's cursor.
  */
 export async function forEachPageByUpdatedKeyset<T>(
   build: (cur: RecipeCursor) => PromiseLike<PageResult>,
@@ -278,8 +287,10 @@ export async function forEachPageByUpdatedKeyset<T>(
   const tsOf = options?.tsOf ?? ((row: T) => (row as unknown as { updated_at: string }).updated_at);
   let cur = start;
   let total = 0;
-  while (!options?.signal?.aborted) {
+  for (;;) {
+    if (options?.signal?.aborted) throw new Error('pull aborted');
     const { data, error } = await build(cur);
+    if (options?.signal?.aborted) throw new Error('pull aborted');
     if (error) throw new Error(error.message, { cause: error });
     const rows = (data ?? []) as T[];
     if (rows.length === 0) break;
@@ -1071,15 +1082,29 @@ export async function pullAll(
     [
       async () => {
         const started = Date.now();
-        importCounts = await pullImports(client, ownerId, signal);
-        logSync('info', `pull imports done in ${Date.now() - started}ms`, { ...importCounts });
-        callbacks?.onPhaseComplete?.(
-          'imports',
-          importCounts.batches +
-            importCounts.items +
-            importCounts.attempts +
-            importCounts.tocEntries,
-        );
+        let committed = 0;
+        let reported = false;
+        try {
+          importCounts = await pullImports(client, ownerId, signal, (n) => {
+            committed += n;
+          });
+          logSync('info', `pull imports done in ${Date.now() - started}ms`, { ...importCounts });
+          reported = true;
+          callbacks?.onPhaseComplete?.(
+            'imports',
+            importCounts.batches +
+              importCounts.items +
+              importCounts.attempts +
+              importCounts.tocEntries,
+          );
+        } finally {
+          // If earlier pages persisted & checkpointed before a later page
+          // failed, notify the UI now so those rows aren't stranded when the
+          // retry resumes past them and returns 0 rows.
+          if (!reported && committed > 0) {
+            callbacks?.onPhaseComplete?.('imports', committed);
+          }
+        }
       },
       async () => {
         const started = Date.now();
@@ -1107,12 +1132,23 @@ export async function pullAll(
       },
       async () => {
         const started = Date.now();
-        recipeEmbeddingsPulled = await pullRecipeEmbeddings(client, ownerId, signal);
-        logSync(
-          'info',
-          `pull recipe_embeddings: ${recipeEmbeddingsPulled} rows in ${Date.now() - started}ms`,
-        );
-        callbacks?.onPhaseComplete?.('recipe_embeddings', recipeEmbeddingsPulled);
+        let committed = 0;
+        let reported = false;
+        try {
+          recipeEmbeddingsPulled = await pullRecipeEmbeddings(client, ownerId, signal, (n) => {
+            committed += n;
+          });
+          logSync(
+            'info',
+            `pull recipe_embeddings: ${recipeEmbeddingsPulled} rows in ${Date.now() - started}ms`,
+          );
+          reported = true;
+          callbacks?.onPhaseComplete?.('recipe_embeddings', recipeEmbeddingsPulled);
+        } finally {
+          if (!reported && committed > 0) {
+            callbacks?.onPhaseComplete?.('recipe_embeddings', committed);
+          }
+        }
       },
       async () => {
         const started = Date.now();
@@ -1170,7 +1206,7 @@ export async function pullAll(
     if (purged > 0) logSync('info', `household: evicted ${purged} stale shared collection(s)`);
   }
   const householdChanges = householdId
-    ? await pullHouseholdSharedContent(client, ownerId, householdId, signal)
+    ? await pullHouseholdSharedContent(client, ownerId, householdId, signal, callbacks)
     : 0;
   logSync(
     'info',
@@ -1226,6 +1262,7 @@ async function pullHouseholdSharedContent(
   ownerId: string,
   householdId: string,
   signal?: AbortSignal,
+  callbacks?: PullCallbacks,
 ): Promise<number> {
   const collectionTopic = `household_collections:${ownerId}:${householdId}`;
   const recipeTopic = `household_recipes:${ownerId}:${householdId}`;
@@ -1377,7 +1414,28 @@ async function pullHouseholdSharedContent(
     // searchable (not just literal-fallback). Tagged into the local mirror by
     // recipe_id; the collection's shared_with_household_id marker is what
     // listEmbeddingVectors joins on to surface them.
-    await pullHouseholdEmbeddings(client, ownerId, householdId, coMemberIds, signal),
+    await (async () => {
+      let committed = 0;
+      let completed = false;
+      try {
+        const count = await pullHouseholdEmbeddings(
+          client,
+          ownerId,
+          householdId,
+          coMemberIds,
+          signal,
+          (n) => {
+            committed += n;
+          },
+        );
+        completed = true;
+        return count;
+      } finally {
+        if (!completed && committed > 0) {
+          callbacks?.onPhaseComplete?.('recipe_embeddings', committed);
+        }
+      }
+    })(),
     await pullHouseholdMulticookSessions(client, ownerId, householdId, coMemberIds),
   ];
 
@@ -2225,6 +2283,7 @@ async function pullRecipeEmbeddings(
   client: CookbooksClient,
   ownerId: string,
   signal?: AbortSignal,
+  onPageCommitted?: (count: number) => void,
 ): Promise<number> {
   const topic = `recipe_embeddings:${ownerId}`;
   // Keyset by (updated_at, recipe_id), backed by recipe_embeddings_owner_pull_idx
@@ -2245,6 +2304,7 @@ async function pullRecipeEmbeddings(
     async (rows, next) => {
       await applyPulledEmbeddings(rows);
       if (next.ts) await setRecipeCursor(topic, next);
+      onPageCommitted?.(rows.length);
     },
     {
       pageSize: EMBEDDING_PAGE_SIZE,
@@ -2269,6 +2329,7 @@ async function pullHouseholdEmbeddings(
   householdId: string,
   coMemberIds: string[],
   signal?: AbortSignal,
+  onPageCommitted?: (count: number) => void,
 ): Promise<number> {
   const topic = `household_embeddings:${ownerId}:${householdId}`;
   // Keyset like the owner pull — backed by recipe_embeddings_household_pull_idx
@@ -2292,6 +2353,7 @@ async function pullHouseholdEmbeddings(
     async (rows, next) => {
       await applyPulledEmbeddings(rows);
       if (next.ts) await setRecipeCursor(topic, next);
+      onPageCommitted?.(rows.length);
     },
     {
       pageSize: EMBEDDING_PAGE_SIZE,
@@ -2761,6 +2823,7 @@ async function pullImports(
   client: CookbooksClient,
   ownerId: string,
   signal?: AbortSignal,
+  onPageCommitted?: (count: number) => void,
 ): Promise<ImportPullCounts> {
   // Run the four import tables serially inside this task (outer tail already
   // runs with TAIL_PULL_CONCURRENCY = 2) and persist + checkpoint each page so
@@ -2803,6 +2866,7 @@ async function pullImports(
         );
       });
       if (next.ts !== '') await setRecipeCursor(batchTopic, next);
+      onPageCommitted?.(rows.length);
     },
     { signal },
   );
@@ -2828,6 +2892,7 @@ async function pullImports(
         await bulkInsertOnConflictId('import_items', IMPORT_ITEM_COLS, fresh, importItemToParams);
       });
       if (next.ts !== '') await setRecipeCursor(itemTopic, next);
+      onPageCommitted?.(rows.length);
     },
     { signal },
   );
@@ -2856,6 +2921,7 @@ async function pullImports(
         );
       });
       if (next.ts !== '') await setRecipeCursor(attemptTopic, next);
+      onPageCommitted?.(rows.length);
     },
     {
       idOf: (r) => r.id,
@@ -2890,6 +2956,7 @@ async function pullImports(
         );
       });
       if (next.ts !== '') await setRecipeCursor(tocTopic, next);
+      onPageCommitted?.(rows.length);
     },
     { signal },
   );

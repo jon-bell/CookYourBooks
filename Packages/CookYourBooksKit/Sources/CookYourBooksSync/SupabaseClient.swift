@@ -328,7 +328,7 @@ public actor SupabaseClient {
     }
 
     /// Batched row counts returned by `public.sync_entity_counts(p_household_id, p_co_member_ids)`.
-    public struct SyncEntityCounts: Sendable, Equatable {
+    public struct SyncEntityCounts: Sendable, Equatable, Decodable {
         public let own: [String: Int]
         public let household: [String: Int]?
 
@@ -348,34 +348,14 @@ public actor SupabaseClient {
         }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let data = try await rpc("sync_entity_counts", jsonBody: body)
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let ownRaw = root["own"] as? [String: Any]
+        guard let decoded = try? JSONDecoder().decode(SyncEntityCounts.self, from: data),
+              !decoded.own.isEmpty,
+              decoded.own.values.allSatisfy({ $0 >= 0 }),
+              decoded.household?.values.allSatisfy({ $0 >= 0 }) ?? true
         else {
             return nil
         }
-        let own = Self.parseCountMap(ownRaw)
-        guard !own.isEmpty else { return nil }
-        let household: [String: Int]?
-        if let hhRaw = root["household"] as? [String: Any] {
-            household = Self.parseCountMap(hhRaw)
-        } else {
-            household = nil
-        }
-        return SyncEntityCounts(own: own, household: household)
-    }
-
-    private static func parseCountMap(_ raw: [String: Any]) -> [String: Int] {
-        var out: [String: Int] = [:]
-        out.reserveCapacity(raw.count)
-        for (key, value) in raw {
-            if value is Bool { continue }
-            if let n = value as? Int, n >= 0 {
-                out[key] = n
-            } else if let num = value as? NSNumber, num.intValue >= 0 {
-                out[key] = num.intValue
-            }
-        }
-        return out
+        return decoded
     }
 
     @discardableResult

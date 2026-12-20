@@ -88,13 +88,17 @@ create index multicook_plan_jobs_claim_idx
   where status in ('PENDING', 'CLAIMED');
 
 -- ============================================================
--- 3. Index-driven `prune_cron_job_run_details` & calmer cron
+-- 3. Bounded `prune_cron_job_run_details` & calmer cron
 -- ============================================================
 -- `cron.job_run_details` is owned by `supabase_admin` on hosted Supabase, so
--- migrations cannot add an index on `end_time`. Its primary key `runid` is
--- monotonic, however: checking the oldest row via `ORDER BY runid ASC LIMIT 1`
--- exits after 1 index page when nothing is expired, and bounded pruning via
--- `ORDER BY runid ASC LIMIT p_limit` avoids full-table sequential scans.
+-- migrations cannot add an index on `end_time`. Instead:
+--   1. Dial `worker-tick` from 30s to 2m (4x fewer log rows) and run pruning
+--      daily with 3-day retention (~2,160 rows / ~250 KB steady state).
+--   2. Prune both completed runs (`end_time < v_cutoff`) and restart-interrupted
+--      runs whose `end_time` pg_cron left NULL (`start_time < v_cutoff` and
+--      `status is distinct from 'running'`), filtering eligible rows BEFORE
+--      applying `LIMIT p_limit` so a NULL-`end_time` head row can never stall
+--      pruning and out-of-order completions are still collected cleanly.
 
 create or replace function public.prune_cron_job_run_details(
   p_retain interval default interval '3 days',
@@ -107,29 +111,20 @@ set search_path = public
 as $$
 declare
   v_cutoff timestamptz := now() - p_retain;
-  v_oldest_end timestamptz;
   removed integer;
 begin
-  select end_time
-    into v_oldest_end
-    from cron.job_run_details
-    order by runid asc
-    limit 1;
-
-  if v_oldest_end is null or v_oldest_end >= v_cutoff then
-    return 0;
-  end if;
-
-  with oldest as (
-    select runid, end_time
+  with to_delete as (
+    select runid
       from cron.job_run_details
+      where (end_time is not null and end_time < v_cutoff)
+         or (
+           end_time is null
+           and start_time is not null
+           and start_time < v_cutoff
+           and status is distinct from 'running'
+         )
       order by runid asc
       limit p_limit
-  ),
-  to_delete as (
-    select runid
-      from oldest
-      where end_time < v_cutoff
   )
   delete from cron.job_run_details d
     using to_delete t
@@ -556,14 +551,17 @@ create policy nutrition_mappings_self_delete on public.ingredient_nutrition_mapp
 
 -- `global_cookbooks`: split admin write out of SELECT
 drop policy if exists global_cookbooks_admin_write on public.global_cookbooks;
+drop policy if exists global_cookbooks_admin_insert on public.global_cookbooks;
 create policy global_cookbooks_admin_insert on public.global_cookbooks
   for insert with check (
     exists (select 1 from public.admins a where a.user_id = (select auth.uid()))
   );
+drop policy if exists global_cookbooks_admin_update on public.global_cookbooks;
 create policy global_cookbooks_admin_update on public.global_cookbooks
   for update
   using (exists (select 1 from public.admins a where a.user_id = (select auth.uid())))
   with check (exists (select 1 from public.admins a where a.user_id = (select auth.uid())));
+drop policy if exists global_cookbooks_admin_delete on public.global_cookbooks;
 create policy global_cookbooks_admin_delete on public.global_cookbooks
   for delete using (
     exists (select 1 from public.admins a where a.user_id = (select auth.uid()))
@@ -571,14 +569,17 @@ create policy global_cookbooks_admin_delete on public.global_cookbooks
 
 -- `global_toc_entries`: split admin write out of SELECT
 drop policy if exists global_toc_entries_admin_write on public.global_toc_entries;
+drop policy if exists global_toc_entries_admin_insert on public.global_toc_entries;
 create policy global_toc_entries_admin_insert on public.global_toc_entries
   for insert with check (
     exists (select 1 from public.admins a where a.user_id = (select auth.uid()))
   );
+drop policy if exists global_toc_entries_admin_update on public.global_toc_entries;
 create policy global_toc_entries_admin_update on public.global_toc_entries
   for update
   using (exists (select 1 from public.admins a where a.user_id = (select auth.uid())))
   with check (exists (select 1 from public.admins a where a.user_id = (select auth.uid())));
+drop policy if exists global_toc_entries_admin_delete on public.global_toc_entries;
 create policy global_toc_entries_admin_delete on public.global_toc_entries
   for delete using (
     exists (select 1 from public.admins a where a.user_id = (select auth.uid()))
@@ -589,6 +590,7 @@ create policy global_toc_entries_admin_delete on public.global_toc_entries
 drop policy if exists profiles_self_read on public.profiles;
 drop policy if exists profiles_self_update on public.profiles;
 drop policy if exists profiles_admin_update on public.profiles;
+drop policy if exists profiles_update on public.profiles;
 create policy profiles_update on public.profiles
   for update using (
     (select auth.uid()) = id
