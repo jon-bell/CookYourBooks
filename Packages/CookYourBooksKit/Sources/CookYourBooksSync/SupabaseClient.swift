@@ -327,6 +327,57 @@ public actor SupabaseClient {
         return total
     }
 
+    /// Batched row counts returned by `public.sync_entity_counts(p_household_id, p_co_member_ids)`.
+    public struct SyncEntityCounts: Sendable, Equatable {
+        public let own: [String: Int]
+        public let household: [String: Int]?
+
+        public init(own: [String: Int], household: [String: Int]?) {
+            self.own = own
+            self.household = household
+        }
+    }
+
+    /// Single-RPC alternative to 7-13 `HEAD count=exact` calls during delete reconciliation.
+    /// Returns `nil` if the server returned an unrecognized shape (e.g. a mock or pre-migration server).
+    public func syncEntityCounts(householdId: String?, coMemberIds: [String]) async throws -> SyncEntityCounts? {
+        var payload: [String: Any] = [:]
+        if let householdId, !householdId.isEmpty, !coMemberIds.isEmpty {
+            payload["p_household_id"] = householdId
+            payload["p_co_member_ids"] = coMemberIds
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await rpc("sync_entity_counts", jsonBody: body)
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ownRaw = root["own"] as? [String: Any]
+        else {
+            return nil
+        }
+        let own = Self.parseCountMap(ownRaw)
+        guard !own.isEmpty else { return nil }
+        let household: [String: Int]?
+        if let hhRaw = root["household"] as? [String: Any] {
+            household = Self.parseCountMap(hhRaw)
+        } else {
+            household = nil
+        }
+        return SyncEntityCounts(own: own, household: household)
+    }
+
+    private static func parseCountMap(_ raw: [String: Any]) -> [String: Int] {
+        var out: [String: Int] = [:]
+        out.reserveCapacity(raw.count)
+        for (key, value) in raw {
+            if value is Bool { continue }
+            if let n = value as? Int, n >= 0 {
+                out[key] = n
+            } else if let num = value as? NSNumber, num.intValue >= 0 {
+                out[key] = num.intValue
+            }
+        }
+        return out
+    }
+
     @discardableResult
     public func restInsert(table: String, jsonBody: Data, returnRepresentation: Bool = true) async throws -> Data {
         let url = Self.restURL(base: config.url, path: "rest/v1/\(table)", queryItems: [])
