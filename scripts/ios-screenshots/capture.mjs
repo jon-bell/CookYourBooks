@@ -31,7 +31,7 @@
 // instead of the native iOS simulator — handy for iterating on steps.json on Linux.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -199,10 +199,13 @@ function runDevice(prefix, capture, timeoutMs = 15 * 60_000) {
       count: 0,
       resolve: () => {
         clearTimeout(timer);
-        resolve(current.count);
+        const count = current.count;
+        current = null;
+        resolve(count);
       },
       reject: (e) => {
         clearTimeout(timer);
+        current = null;
         reject(e);
       },
     };
@@ -305,10 +308,7 @@ function latestIosRuntime() {
   return ios.at(-1);
 }
 
-async function shootSimulator(candidates, runtime) {
-  const type = resolveDeviceType(candidates);
-  const prefix = type.name.replace(/[^A-Za-z0-9]+/g, '_');
-  log(`${type.name} (${runtime.name})`);
+async function shootSimulatorOnce(type, prefix, runtime) {
   const udid = shOut('xcrun', [
     'simctl',
     'create',
@@ -319,6 +319,9 @@ async function shootSimulator(candidates, runtime) {
   try {
     sh('xcrun', ['simctl', 'boot', udid]);
     sh('xcrun', ['simctl', 'bootstatus', udid, '-b'], { stdio: 'ignore' });
+    // Freshly created iOS 26 simulators occasionally race trustd initialization
+    // right after bootstatus; give system daemons a brief moment to settle.
+    await new Promise((r) => setTimeout(r, 5000));
     sh('xcrun', ['simctl', 'ui', udid, 'appearance', 'light']);
     // Apple's marketing status bar: 9:41, full signal, full battery.
     sh('xcrun', [
@@ -364,6 +367,33 @@ async function shootSimulator(candidates, runtime) {
       /* already down */
     }
     sh('xcrun', ['simctl', 'delete', udid], { stdio: 'ignore' });
+  }
+}
+
+async function shootSimulator(candidates, runtime) {
+  const type = resolveDeviceType(candidates);
+  const prefix = type.name.replace(/[^A-Za-z0-9]+/g, '_');
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    log(`${type.name} (${runtime.name})${attempt > 1 ? ` — attempt ${attempt}/${maxAttempts}` : ''}`);
+    try {
+      await shootSimulatorOnce(type, prefix, runtime);
+      return;
+    } catch (err) {
+      if (attempt >= maxAttempts) throw err;
+      log(`${type.name}: attempt ${attempt} failed (${err instanceof Error ? err.message : String(err)}); recreating simulator`);
+      // Remove any partial screenshots from the failed attempt before retrying.
+      for (const file of readdirSync(OUT)) {
+        if (file.startsWith(`${prefix}-`) && file.endsWith('.png')) {
+          try {
+            unlinkSync(join(OUT, file));
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
   }
 }
 
