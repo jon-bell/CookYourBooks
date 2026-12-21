@@ -66,6 +66,11 @@ public final class AppModel {
     public var pendingSharedRecipeId: String?
     public var pendingDeepLinkCollectionId: String?
     public var pendingDeepLinkRecipeId: String?
+    /// Staged `cookyourbooks://auth/recovery` deep link captured at app level so cold launches
+    /// (while session restore is still running) and signed-in/offline states never drop it.
+    public var pendingPasswordRecoveryURL: URL?
+    /// Shown on `AuthView` after a password reset completes while signed out.
+    public var passwordRecoveryNotice: String?
     /// Re-opens a shared recipe after a signed-out user taps "Sign in to save" and completes auth.
     @ObservationIgnored private var deferredSharedRecipeIdForSignIn: String?
     public var appearanceMode: AppearanceMode = AppearanceMode.load() {
@@ -832,6 +837,10 @@ public final class AppModel {
     }
 
     public func handleDeepLink(_ url: URL) {
+        if PasswordRecovery.handles(url) {
+            pendingPasswordRecoveryURL = url
+            return
+        }
         guard let parsed = DeepLinkRoute(url: url) else { return }
         switch parsed {
         case .householdInvite(let token):

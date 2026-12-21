@@ -20,7 +20,6 @@ struct AuthView: View {
     @State private var errorMessage: String?
     @State private var infoMessage: String?
     @State private var showingForgotPassword = false
-    @State private var recoveryGrant: PasswordRecoveryGrant?
     @State private var appleNonce: String?
     @State private var authorizingApple = false
     @State private var authorizingGoogle = false
@@ -99,29 +98,15 @@ struct AuthView: View {
                 errorMessage = nil
             }
         }
-        .sheet(item: $recoveryGrant) { grant in
-            NewPasswordSheet(recovery: recovery, grant: grant) {
-                mode = .signIn
-                password = ""
-                confirmPassword = ""
-                infoMessage = "Your password was updated. Sign in with your new password."
-                focus = .email
-            }
-        }
-        .onOpenURL { url in
-            guard PasswordRecovery.handles(url), !credentialsLocked, recoveryGrant == nil else { return }
-            isBusy = true
+        .onChange(of: model.passwordRecoveryNotice, initial: true) { _, notice in
+            guard let notice else { return }
+            mode = .signIn
+            password = ""
+            confirmPassword = ""
+            infoMessage = notice
             errorMessage = nil
-            infoMessage = nil
-            Task {
-                defer { isBusy = false }
-                do {
-                    recoveryGrant = try await recovery.exchange(url)
-                    showingForgotPassword = false
-                } catch {
-                    errorMessage = error.localizedDescription
-                }
-            }
+            focus = .email
+            model.passwordRecoveryNotice = nil
         }
         .onChange(of: email) { _, _ in errorMessage = nil }
         .onChange(of: password) { _, _ in errorMessage = nil }
@@ -477,7 +462,7 @@ private struct ForgotPasswordSheet: View {
     }
 }
 
-private struct NewPasswordSheet: View {
+struct NewPasswordSheet: View {
     @Environment(\.dismiss) private var dismiss
     let recovery: PasswordRecovery
     let grant: PasswordRecoveryGrant

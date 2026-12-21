@@ -1,9 +1,10 @@
 import type { Session, User } from '@supabase/supabase-js';
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 import { setSentryUser } from '../sentry.js';
 import { supabase } from '../supabase.js';
 import { claimsFromSession } from './claims.js';
+import { hasRecoveryParams } from './recoveryHelpers.js';
 
 interface AuthState {
   session: Session | null;
@@ -13,14 +14,27 @@ interface AuthState {
   householdId: string | null;
   /** `is_admin` JWT claim. */
   isAdmin: boolean;
+  /** True after landing from a Supabase password-recovery link until cleared. */
+  passwordRecoveryPending: boolean;
+  clearPasswordRecovery: () => void;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthState | undefined>(undefined);
 
+function initialRecoveryFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  return hasRecoveryParams(window.location.search, window.location.hash);
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const [passwordRecoveryPending, setPasswordRecoveryPending] = useState(initialRecoveryFlag);
+
+  const clearPasswordRecovery = useCallback(() => {
+    setPasswordRecoveryPending(false);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -30,11 +44,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSentryUser(data.session?.user?.id ?? null);
       setLoading(false);
     });
-    const { data } = supabase.auth.onAuthStateChange((_event, next) => {
+    const { data } = supabase.auth.onAuthStateChange((event, next) => {
       setSession(next);
       // Identify the user to Sentry for every subsequent event. UUID
       // only — no email — see sentry.ts:setSentryUser.
       setSentryUser(next?.user?.id ?? null);
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryPending(true);
+      } else if (event === 'SIGNED_OUT') {
+        setPasswordRecoveryPending(false);
+      }
     });
     return () => {
       cancelled = true;
@@ -50,11 +69,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading,
       householdId,
       isAdmin,
+      passwordRecoveryPending,
+      clearPasswordRecovery,
       signOut: async () => {
+        setPasswordRecoveryPending(false);
         await supabase.auth.signOut();
       },
     };
-  }, [session, loading]);
+  }, [session, loading, passwordRecoveryPending, clearPasswordRecovery]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

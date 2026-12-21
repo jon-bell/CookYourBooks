@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
+import { AppStoreBadge } from '../components/AppStoreBadge.js';
 import { supabase } from '../supabase.js';
 import { AppleLogo } from './AppleLogo.js';
 import { isCapacitorIOS, signInWithAppleNative } from './appleSignIn.js';
@@ -69,8 +70,15 @@ export function SignInPage() {
           />
         </label>
         <label className="block">
-          <span className="mb-1 block text-sm font-medium text-stone-700 dark:text-stone-300">
-            Password
+          <span className="mb-1 flex items-center justify-between text-sm font-medium text-stone-700 dark:text-stone-300">
+            <span>Password</span>
+            <Link
+              to="/forgot-password"
+              state={{ email }}
+              className="text-xs font-normal text-stone-600 dark:text-stone-400 underline hover:text-stone-900 dark:hover:text-stone-100"
+            >
+              Forgot password?
+            </Link>
           </span>
           <input
             type="password"
@@ -127,6 +135,9 @@ export function SignInPage() {
           Create one
         </Link>
       </p>
+      <div className="flex justify-center pt-2">
+        <AppStoreBadge />
+      </div>
     </div>
   );
 }

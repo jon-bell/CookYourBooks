@@ -12,8 +12,9 @@ import Foundation
 /// | `/share?type=<mime>&url=…[&url=…]`          | `.share(mimeType:values:)`    |
 ///
 /// `cookyourbooks://auth/*` (OAuth callback, password recovery) is
-/// deliberately *not* a route: `ASWebAuthenticationSession` and `AuthView`
-/// consume those URLs themselves.
+/// deliberately *not* a `DeepLinkRoute`: `ASWebAuthenticationSession` handles
+/// OAuth callbacks and `AppModel.handleDeepLink` stages `cookyourbooks://auth/recovery`
+/// for `RootView` directly.
 ///
 /// Parsing is pure and side-effect free so `AppModel.handleDeepLink` can
 /// `switch` over the result. Share payload validation (app-group file
