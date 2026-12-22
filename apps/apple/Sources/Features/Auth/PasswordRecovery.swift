@@ -60,21 +60,44 @@ struct PasswordRecovery {
     }
 
     static func handles(_ url: URL) -> Bool {
-        url.scheme == "cookyourbooks" && url.host == "auth" && url.path == "/recovery"
+        url.scheme?.lowercased() == "cookyourbooks"
+            && url.host?.lowercased() == "auth"
+            && url.path.lowercased() == "/recovery"
     }
 
     func exchange(_ url: URL) async throws -> PasswordRecoveryGrant {
-        let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "code" })?.value
-        guard Self.handles(url), let code, !code.isEmpty, let verifier = loadVerifier() else {
+        guard Self.handles(url), let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw PasswordRecoveryError.invalidLink
         }
-        let data = try await request(
-            "POST", "token", query: [URLQueryItem(name: "grant_type", value: "pkce")],
-            payload: ["auth_code": code, "code_verifier": verifier]
-        )
-        _ = SecItemDelete(keychainQuery as CFDictionary)
-        return try JSONDecoder().decode(PasswordRecoveryGrant.self, from: data)
+
+        // Primary flow: PKCE (`?code=...`) with the verifier stored in Keychain when this
+        // device requested the reset link.
+        if let code = components.queryItems?.first(where: { $0.name == "code" })?.value, !code.isEmpty {
+            guard let verifier = loadVerifier() else {
+                throw PasswordRecoveryError.invalidLink
+            }
+            let data = try await request(
+                "POST", "token", query: [URLQueryItem(name: "grant_type", value: "pkce")],
+                payload: ["auth_code": code, "code_verifier": verifier]
+            )
+            _ = SecItemDelete(keychainQuery as CFDictionary)
+            return try JSONDecoder().decode(PasswordRecoveryGrant.self, from: data)
+        }
+
+        // Fallback flow: implicit recovery links (`#access_token=...&type=recovery`),
+        // e.g. generated from Supabase Dashboard or redirected from another device.
+        if let fragment = components.percentEncodedFragment, !fragment.isEmpty {
+            var fragComponents = URLComponents()
+            fragComponents.percentEncodedQuery = fragment
+            let items = fragComponents.queryItems ?? []
+            let type = items.first(where: { $0.name == "type" })?.value
+            let token = items.first(where: { $0.name == "access_token" })?.value
+            if type == "recovery", let token, !token.isEmpty {
+                return PasswordRecoveryGrant(accessToken: token)
+            }
+        }
+
+        throw PasswordRecoveryError.invalidLink
     }
 
     func updatePassword(_ password: String, grant: PasswordRecoveryGrant) async throws {

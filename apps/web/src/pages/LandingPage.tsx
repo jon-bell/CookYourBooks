@@ -1,5 +1,7 @@
 import { Link } from 'react-router-dom';
 
+import { APP_STORE_URL, AppStoreBadge } from '../components/AppStoreBadge.js';
+
 // Shown at `/` when no user is signed in. The router renders `LibraryPage`
 // instead for authenticated users — see App.tsx's `<RootRoute />` wrapper.
 export function LandingPage() {
@@ -32,6 +34,9 @@ export function LandingPage() {
           >
             Browse public recipes →
           </Link>
+        </div>
+        <div className="pt-2">
+          <AppStoreBadge />
         </div>
       </section>
 
@@ -107,14 +112,23 @@ export function LandingPage() {
         </div>
       </section>
 
-      <section className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-6 text-sm text-stone-600 dark:text-stone-400">
-        <p>
+      <section className="rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-6 flex flex-wrap items-center justify-between gap-4 text-sm text-stone-600 dark:text-stone-400">
+        <p className="max-w-2xl">
           Built as a native Swift app for iPhone, iPad, and Mac alongside a local-first web app.
           Backed by Supabase for auth, sync, and storage — your keys and your recipes stay yours.
         </p>
+        <AppStoreBadge />
       </section>
 
       <footer className="border-t border-stone-200 dark:border-stone-700 pt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-stone-600 dark:text-stone-400">
+        <a
+          href={APP_STORE_URL}
+          target="_blank"
+          rel="noreferrer"
+          className="hover:text-stone-900 dark:hover:text-stone-100 underline"
+        >
+          App Store
+        </a>
         <Link to="/support" className="hover:text-stone-900 dark:hover:text-stone-100 underline">
           Support
         </Link>

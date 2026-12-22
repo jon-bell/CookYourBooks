@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from './auth/AuthProvider.js';
+import { ForgotPasswordPage } from './auth/ForgotPasswordPage.js';
 import { RequireAuth } from './auth/RequireAuth.js';
+import { ResetPasswordPage } from './auth/ResetPasswordPage.js';
 import { SignInPage } from './auth/SignInPage.js';
 import { SignUpPage } from './auth/SignUpPage.js';
 import { LoadingState } from './components/LoadingState.js';
@@ -83,6 +85,7 @@ export function App() {
           viewport after rotation/keyboard, independent of any body-height
           adjustments the Capacitor Keyboard plugin makes. */}
       <div className="min-h-dvh flex flex-col">
+        <PasswordRecoveryRedirect />
         <ShareIntentListener />
         {/* Pulls the account-level interaction-signal opt-out into the
             synchronous gate that capture.ts reads. */}
@@ -145,6 +148,8 @@ export function App() {
           <Routes>
             <Route path="/sign-in" element={<SignInPage />} />
             <Route path="/sign-up" element={<SignUpPage />} />
+            <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
             <Route path="/discover" element={<DiscoverPage />} />
             {/* Bare-uuid recipe share links. Deliberately NOT behind
               RequireAuth — RLS decides what (if anything) the visitor sees. */}
@@ -649,6 +654,18 @@ function ShareIntentListener() {
     });
   }, [navigate, showToast]);
 
+  return null;
+}
+
+function PasswordRecoveryRedirect() {
+  const { passwordRecoveryPending } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (passwordRecoveryPending && location.pathname !== '/reset-password') {
+      void navigate('/reset-password', { replace: true });
+    }
+  }, [passwordRecoveryPending, location.pathname, navigate]);
   return null;
 }
 

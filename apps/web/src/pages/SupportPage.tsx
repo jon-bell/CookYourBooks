@@ -1,5 +1,7 @@
 import { Link } from 'react-router-dom';
 
+import { APP_STORE_URL } from '../components/AppStoreBadge.js';
+
 export function SupportPage() {
   return (
     <article data-testid="support-page" className="max-w-3xl space-y-8">
@@ -78,6 +80,9 @@ export function SupportPage() {
       </section>
 
       <footer className="pt-4 border-t border-stone-200 dark:border-stone-700 flex flex-wrap gap-4 text-sm text-stone-600 dark:text-stone-400">
+        <a href={APP_STORE_URL} target="_blank" rel="noreferrer" className="underline">
+          App Store
+        </a>
         <Link to="/legal/privacy" className="underline">
           Privacy Policy
         </Link>

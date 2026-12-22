@@ -4,9 +4,14 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @State private var recoveryGrant: PasswordRecoveryGrant?
+    @State private var recoveryAlertMessage: String?
+    @State private var exchangingRecovery = false
     #if CYB_SCREENSHOT_MODE
     @State private var screenshotDriver = ScreenshotDriver()
     #endif
+
+    private var recovery: PasswordRecovery { PasswordRecovery(config: model.supabaseClient.config) }
 
     var body: some View {
         Group {
@@ -66,6 +71,39 @@ struct RootView: View {
                             model.pendingDeepLinkCollectionId = nil
                         }
                     }
+                }
+            }
+        }
+        .sheet(item: $recoveryGrant) { grant in
+            NewPasswordSheet(recovery: recovery, grant: grant) {
+                if model.session == nil {
+                    model.passwordRecoveryNotice = "Your password was updated. Sign in with your new password."
+                } else {
+                    recoveryAlertMessage = "Your password was updated."
+                }
+            }
+        }
+        .alert(
+            "Password Reset",
+            isPresented: Binding(
+                get: { recoveryAlertMessage != nil },
+                set: { if !$0 { recoveryAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { recoveryAlertMessage = nil }
+        } message: {
+            Text(recoveryAlertMessage ?? "")
+        }
+        .onChange(of: model.pendingPasswordRecoveryURL, initial: true) { _, url in
+            guard let url, !exchangingRecovery, recoveryGrant == nil else { return }
+            model.pendingPasswordRecoveryURL = nil
+            exchangingRecovery = true
+            Task {
+                defer { exchangingRecovery = false }
+                do {
+                    recoveryGrant = try await recovery.exchange(url)
+                } catch {
+                    recoveryAlertMessage = error.localizedDescription
                 }
             }
         }
